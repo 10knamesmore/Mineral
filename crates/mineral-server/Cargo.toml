@@ -1,6 +1,6 @@
 [package]
 name        = "mineral-server"
-description = "Mineral 后台 server:收纳 audio engine + task scheduler + channels,对外发 ClientHandle"
+description = "Mineral 后台播放服务，管理音乐来源、曲库和 IPC 连接"
 version.workspace      = true
 edition.workspace      = true
 license.workspace      = true

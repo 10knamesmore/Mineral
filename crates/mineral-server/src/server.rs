@@ -13,7 +13,6 @@ use mineral_task::Scheduler;
 use tokio::net::UnixListener;
 use tokio::sync::{Notify, broadcast};
 
-use crate::client::ClientHandle;
 use crate::config::ServerConfig;
 use crate::ipc::{ConnectionCounters, SessionServices};
 use crate::media_cache::MediaCache;
@@ -39,8 +38,7 @@ impl SourceBackends {
     }
 }
 
-/// 后台 server。`spawn` 启动 audio engine + scheduler + PlayerCore + PCM puller,
-/// 投递初始任务,对外发 [`ClientHandle`]。
+/// 后台 server。`spawn` 启动播放、调度和 PCM 发布，预加载曲库。
 pub struct Server {
     /// PlayerCore — 业务状态 + 自治 auto-next + events 中继。
     player: PlayerCore,
@@ -126,8 +124,7 @@ impl Server {
             .inner
             .stats
             .daemon_started(audio_backend, session_restored);
-        // 第一次 initial loads — 为「daemon 起来无 client 也能后台 prefetch」考虑。
-        player.refresh_initial_loads();
+        player.load_library();
         let pcm = PcmRelay::spawn(spectrum_tap, player.audio().clone());
         let publishers = crate::publisher::spawn(&player, events.clone(), pcm);
         let connections = Arc::new(ConnectionCounters::new());
@@ -162,11 +159,6 @@ impl Server {
         pumps.start(self.player.clone(), self.events.clone())
     }
 
-    /// 拿一个 client handle。clone 廉价(全 Arc 内部),可任意复制给多处调用。
-    pub fn client(&self) -> ClientHandle {
-        ClientHandle::new(self.player.clone())
-    }
-
     /// 接入系统媒体服务(Linux MPRIS):上报当前播放、响应媒体键 / 桌面控件。
     ///
     /// 仅 daemon 模式调用 —— 控制的是常驻播放。注册失败(无 D-Bus session 等)
@@ -194,20 +186,13 @@ impl Server {
     /// IPC accept loop:每条新 connection 走会话握手 + 结构化消息管线(请求合批
     /// 配对 + 按订阅主题的状态发布)。多 client:连接数不设限,每条独立 task /
     /// writer / 订阅泵。
-    ///
-    /// 每条新 connection 接受后,内部重跑 `PlayerCore::refresh_initial_loads`
-    /// ——数据现状已由订阅初始快照兜底,这里是连接时顺手保鲜远端数据。
     pub async fn serve(&self, listener: UnixListener) -> Result<(), crate::Error> {
-        let player = self.player.clone();
-        let on_connect = move || player.refresh_initial_loads();
         let services = Arc::new(SessionServices {
-            client: self.client(),
             connections: Arc::clone(&self.connections),
             publishers: self.publishers.clone(),
             shutdown: Arc::clone(&self.shutdown),
-            on_connect: Arc::new(on_connect),
         });
-        crate::ipc::run(listener, services).await
+        crate::ipc::run(listener, &self.player, services).await
     }
 }
 

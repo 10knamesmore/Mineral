@@ -16,6 +16,7 @@ use super::connections::{ConnectionCounters, ConnectionLifetime};
 use super::dispatch;
 use super::subscriptions::Subscriptions;
 use crate::client::ClientHandle;
+use crate::player::PlayerCore;
 use crate::publisher::DomainPublishers;
 
 /// Connection failure after the listener accepts a client.
@@ -34,9 +35,6 @@ const OUTBOUND_BATCH: usize = 64;
 
 /// 会话处理所需的服务集合。
 pub(crate) struct SessionServices {
-    /// 业务句柄。
-    pub(crate) client: ClientHandle,
-
     /// 连接 ID 分配与在线数量。
     pub(crate) connections: Arc<ConnectionCounters>,
 
@@ -45,21 +43,18 @@ pub(crate) struct SessionServices {
 
     /// daemon 级关停通知。
     pub(crate) shutdown: Arc<Notify>,
-
-    /// 新连接接入后的刷新回调。
-    pub(crate) on_connect: Arc<dyn Fn() + Send + Sync>,
 }
 
 /// Accept loop。返回 `Ok(())` 仅在 listener 被外部关闭时;否则一直循环。
 pub(crate) async fn run(
     listener: UnixListener,
+    player: &PlayerCore,
     services: Arc<SessionServices>,
 ) -> Result<(), crate::Error> {
     loop {
         let (stream, _addr) = listener.accept().await?;
-        let mut connection = services.connections.connect(&services.client);
+        let mut connection = services.connections.connect(player);
         let conn_id = connection.id;
-        (services.on_connect)();
         mineral_log::info!(target: "ipc", conn_id, "client connected");
         let services = Arc::clone(&services);
         tokio::spawn(async move {
@@ -77,16 +72,14 @@ async fn handle_connection(
     services: &SessionServices,
 ) -> Result<(), ConnectionError> {
     let mut wire = Box::new(SocketWire::from_stream(stream));
-    let Some(info) = handshake(&mut *wire, &services.client).await? else {
+    let Some(info) = handshake(&mut *wire, &connection.client).await? else {
         return Ok(());
     };
     connection.identity = Some(info);
     let (sink, source) = wire.split();
     let (out_tx, out_rx) = mpsc::channel(OUTBOUND_CAPACITY);
     let writer = tokio::spawn(writer_loop(sink, out_rx));
-    read_loop(source, &services.client, services, &out_tx).await;
-    // client 断开:清本连接的终端上报与 PCM 游标。
-    services.client.connection_closed();
+    read_loop(source, &connection.client, services, &out_tx).await;
     drop(out_tx);
     // writer 在全部发送端放掉后自行排空退出;不无限等待(慢 client 的写可能阻塞)。
     writer.abort();

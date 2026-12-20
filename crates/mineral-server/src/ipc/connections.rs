@@ -7,6 +7,7 @@ use std::time::Instant;
 use mineral_protocol::ClientInfo;
 
 use crate::client::ClientHandle;
+use crate::player::PlayerCore;
 
 /// 接入任务共享 ID 分配器，连接任务与心跳共享在线计数。
 pub(crate) struct ConnectionCounters {
@@ -27,12 +28,12 @@ impl ConnectionCounters {
     }
 
     /// 将新连接计入在线数，返回随连接任务持有的生命周期对象。
-    pub(super) fn connect(self: &Arc<Self>, client: &ClientHandle) -> ConnectionLifetime {
+    pub(super) fn connect(self: &Arc<Self>, player: &PlayerCore) -> ConnectionLifetime {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         ConnectionLifetime {
             id,
             counters: Arc::clone(self),
-            client: client.for_connection(id),
+            client: ClientHandle::new(player.clone(), id),
             identity: None,
             concurrent_at_connect: self.online.fetch_add(1, Ordering::Relaxed) + 1,
             connected_at: Instant::now(),
@@ -55,7 +56,7 @@ pub(super) struct ConnectionLifetime {
 
     counters: Arc<ConnectionCounters>,
 
-    client: ClientHandle,
+    pub(super) client: ClientHandle,
 
     connected_at: Instant,
 
@@ -69,6 +70,7 @@ impl Drop for ConnectionLifetime {
         let Some(identity) = self.identity.take() else {
             return;
         };
+        self.client.connection_closed();
         let duration_ms =
             i64::try_from(self.connected_at.elapsed().as_millis()).unwrap_or(i64::MAX);
         let concurrent = i64::try_from(self.concurrent_at_connect).unwrap_or(i64::MAX);

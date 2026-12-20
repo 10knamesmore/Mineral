@@ -151,7 +151,8 @@ pub enum Request {
     /// 提交一个任务。返回 [`Response::Ok`]，不等待任务完成。
     SubmitTask(TaskKind, Priority),
 
-    /// Invalidate collection read state without fetching; the caller submits ordinary reads after success.
+    /// Invalidate collection reads. Refreshing the playlist list also imports remote favorites.
+    /// The caller submits ordinary collection reads after acknowledgement.
     RefreshCollections(RefreshScope),
 
     // ---- Player 业务 ----(server 持权威 PlayerState)

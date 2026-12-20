@@ -5,7 +5,7 @@
 //! 取消收藏只由本地 toggle/set 触发。
 //!
 //! 串行:所有 persist 读改写 + canonical 推送都在 [`Inner::favorites_lock`](crate::player) 内,
-//! 让 toggle 与 connect 期并发的 sync 互斥(否则陈旧远端快照会复活刚取消的收藏、或乐观收藏被整源
+//! 让 toggle 与并发的 sync 互斥(否则陈旧远端快照会复活刚取消的收藏、或乐观收藏被整源
 //! 桶替换清掉);远端网络调用(镜像 / fetch)一律在锁外,不阻塞其它收藏操作。
 
 use std::sync::Arc;
@@ -186,14 +186,25 @@ impl PlayerCore {
         Ok(new)
     }
 
-    /// 同步某源的收藏(connect 时触发):先按本地 persist 推一次 canonical(所有源立即出 ♥,含无
+    /// daemon 启动和用户刷新歌单目录时，从各来源导入收藏。
+    pub(crate) fn sync_all_favorites(&self) {
+        for channel in self.channels() {
+            let player = self.clone();
+            let channel = Arc::clone(channel);
+            tokio::spawn(async move {
+                player.sync_favorites(channel.as_ref()).await;
+            });
+        }
+    }
+
+    /// 同步某源的收藏:先按本地 persist 推一次 canonical(所有源立即出 ♥,含无
     /// 远端能力的源);若该 channel 有远端红心,拉取(锁外)并 add-only 导入 persist(守卫见
     /// [`should_import`]),再推合并 canonical。远端不支持 / 未登录 / 失败:本地那次已推,静默返回。
     ///
     /// # Params:
-    ///   - `source`: 目标源。
     ///   - `channel`: 该源 channel(远端红心来源)。
-    pub(crate) async fn sync_favorites(&self, source: SourceKind, channel: Arc<dyn MusicChannel>) {
+    pub(crate) async fn sync_favorites(&self, channel: &dyn MusicChannel) {
+        let source = channel.source();
         // step1(锁内):记 before 快照 + 立即推本地 canonical。
         let before = {
             let _guard = self.inner.favorites_lock.lock().await;

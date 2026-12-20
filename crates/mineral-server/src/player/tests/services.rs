@@ -7,6 +7,7 @@ use mineral_script::{ScriptHost, ScriptRuntime, ScriptSender, WatchdogConfig, in
 use mineral_test::song;
 
 use super::fixtures::core_with_events;
+use crate::client::ClientHandle;
 use crate::media_cache::MediaCache;
 use crate::persistence::ServerStore;
 
@@ -70,7 +71,7 @@ async fn service_names_dispatch_stably_across_reload_and_disappear_on_detach()
         updates.try_recv()?,
         Event::ServiceInfoChanged { info: info.clone() }
     );
-    let client = crate::ClientHandle::new(core.clone());
+    let client = ClientHandle::new(core.clone(), 1);
     assert_eq!(
         client.replay_frames(&[Subscription::ServiceInfo]).await,
         vec![Event::ServiceInfoChanged { info }]

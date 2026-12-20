@@ -14,15 +14,13 @@ use super::wire::{edited_song_id, queue_context_from_wire, stats_queue_op};
 use crate::download::StopError;
 use crate::player::PlayerCore;
 
-/// 同进程 client handle:持 `PlayerCore` 的 Arc 句柄,所有调用直接 forward。
-/// `Clone` 廉价。
+/// 同一条 IPC 连接的请求和订阅共用一个连接 ID。
 #[derive(Clone)]
-pub struct ClientHandle {
+pub(crate) struct ClientHandle {
     /// Player 业务核心(队列/播放模式/任务调度)。
     player: PlayerCore,
 
-    /// 本 handle 归属的连接 id:wire 接入经 [`Self::for_connection`] 每连接
-    /// 唯一,per-conn 状态(终端上报)以它归属。
+    /// 终端上报按连接 ID 保存和清理。
     conn: u64,
 }
 
@@ -50,19 +48,8 @@ impl ClientHandle {
         self.player.audio().select_output(target).await
     }
 
-    /// 同进程构造,Server 启动后用持有的 `player` 直接拼成 handle。
-    pub(crate) fn new(player: PlayerCore) -> Self {
-        Self { player, conn: 0 }
-    }
-
-    /// 派生某条 wire 连接专属的 handle(serve 层 accept 时调)。
-    ///
-    /// # Params:
-    ///   - `conn`: 连接 ID，由接入任务分配、进程内唯一
-    pub(crate) fn for_connection(&self, conn: u64) -> Self {
-        let mut handle = self.clone();
-        handle.conn = conn;
-        handle
+    pub(crate) fn new(player: PlayerCore, conn: u64) -> Self {
+        Self { player, conn }
     }
 
     /// 切换一首歌的 love(♥)状态:本地 persist 事实来源必写 + 尽力镜像远端,返回切换后的新态。

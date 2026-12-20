@@ -184,7 +184,6 @@ async fn replacement_envelope_is_instance_only() -> color_eyre::Result<()> {
             cached
         );
 
-        core.refresh_initial_loads();
         let reconnect = core
             .sync(PlayerVersions::default())
             .current
@@ -231,7 +230,6 @@ async fn reconnect_does_not_replay_original_envelope_for_replacement() -> color_
         }))
         .await
     );
-    core.refresh_initial_loads();
     assert!(
         !wait_until(|| {
             core.sync(PlayerVersions::default())
@@ -390,7 +388,6 @@ async fn prefetched_replacement_envelope_follows_gapless_instance() -> color_eyr
     assert!(!core.with_state(|state| {
         state.adopt_envelope(old_slot.instance_id, &target.id, fingerprint.clone())
     }));
-    core.refresh_initial_loads();
     assert_eq!(wait_envelope(&core).await?.1, envelope);
     assert_eq!(
         persist

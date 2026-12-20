@@ -227,23 +227,36 @@ fn apply_curated(originals: Vec<Playlist>, entries: Vec<CuratedEntry>) -> Vec<Pl
 }
 
 impl PlayerCore {
-    /// Invalidates only the requested collection family; details remain lazy for list refreshes.
+    /// daemon 启动时加载各来源目录。后续订阅直接读取已发布的快照。
+    pub(crate) fn load_library(&self) {
+        for channel in self.channels() {
+            let source = channel.source();
+            self.submit_my_playlists(source);
+            self.inner.scheduler.submit(
+                TaskKind::ChannelFetch(ChannelFetchKind::MyAlbums { source }),
+                Priority::User,
+            );
+        }
+        self.sync_all_favorites();
+        self.spawn_meta_backfill();
+    }
+
+    /// 刷新歌单时保留各来源最后一次成功的列表，只有新列表能替换它，包括空列表。
     pub fn refresh_collections(&self, scope: &RefreshScope) {
         let _publication = self.inner.collection_publication.lock();
         self.inner.scheduler.invalidate(scope);
-        {
-            let mut state = self.library().state.lock();
-            match scope {
-                RefreshScope::Collections(CollectionCategory::Playlists) => {
-                    state.generation = state.generation.next();
-                    state.raw.clear();
-                    state.curated.clear();
-                    state.snapshot.clear();
-                    state.pending = self.library().order.iter().copied().collect();
-                }
-                RefreshScope::Collections(CollectionCategory::Albums) => state.saved_albums.clear(),
-                RefreshScope::Playlist(_) | RefreshScope::Album(_) => {}
+        match scope {
+            RefreshScope::Collections(CollectionCategory::Playlists) => {
+                let mut state = self.library().state.lock();
+                state.generation = state.generation.next();
+                state.pending = self.library().order.iter().copied().collect();
+                drop(state);
+                self.sync_all_favorites();
             }
+            RefreshScope::Collections(CollectionCategory::Albums) => {
+                self.library().state.lock().saved_albums.clear();
+            }
+            RefreshScope::Playlist(_) | RefreshScope::Album(_) => {}
         }
     }
 
@@ -291,18 +304,6 @@ impl PlayerCore {
     /// 时刻由管线统一 resolve。
     pub(crate) fn library_snapshot_or_park(&self, query: QueryId) -> Option<Vec<Playlist>> {
         self.library().snapshot_or_park(query)
-    }
-
-    /// 新 client 接入的即时快照(有缓存才推,避免连接瞬间显示空库假象)。
-    pub(crate) fn push_cached_library_snapshot(&self) {
-        if let Some(albums) = self.library().cached_saved_albums() {
-            self.notify()
-                .task_event(TaskEvent::SavedAlbumsSnapshot { albums });
-        }
-        if let Some(playlists) = self.library().cached_snapshot() {
-            self.notify()
-                .task_event(TaskEvent::LibrarySnapshot { playlists });
-        }
     }
 
     /// 出口变换管线:落结论 → 补算 per-source curate → 注册序 concat → 跨源

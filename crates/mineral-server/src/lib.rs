@@ -1,13 +1,6 @@
 //! 承载 Mineral 的后台播放、取数、任务调度与 client 接入。
 //!
-//! [`Server`] 持有进程内资源,可通过 [`Server::client`] 创建本地 [`ClientHandle`],
-//! 也可通过 [`Server::serve`] 在 Unix socket 上接入独立 client。
-//!
-//! ## 角色边界
-//!
-//! - **Server**:拥有 audio engine、task worker、channels、playback providers 与事件 hub,
-//!   并提供本地 handle、IPC accept loop 与关停入口。
-//! - **ClientHandle**:`Clone`,只暴露命令、snapshot 与事件接口,不泄漏 server 内部句柄。
+//! [`Server`] 持有音频引擎、来源和事件发布器，通过 [`Server::serve`] 接受 Unix socket 连接。
 
 mod client;
 pub mod config;
@@ -42,7 +35,6 @@ mod state;
 mod stats;
 mod tagging;
 
-pub use client::ClientHandle;
 pub use config::{ServerConfig, resolve_audio_mode};
 pub use error::Error;
 pub use mineral_audio::AudioMode;

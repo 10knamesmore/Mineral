@@ -3,4 +3,4 @@
 mod handle;
 mod wire;
 
-pub use handle::ClientHandle;
+pub(crate) use handle::ClientHandle;

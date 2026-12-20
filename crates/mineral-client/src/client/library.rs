@@ -10,7 +10,8 @@ use super::Client;
 use crate::operation::{Outcome, Pending, SubmitError, decode_applied};
 
 impl Client {
-    /// Invalidate server cache state without fetching. After success, discard local data and load normally.
+    /// Invalidate server reads and start favorites sync for a playlist list refresh.
+    /// After acknowledgement, discard stale reads and request fresh data.
     pub fn refresh_collections(&self, scope: RefreshScope) -> Result<Pending<()>, SubmitError> {
         self.submit(Request::RefreshCollections(scope), decode_applied)
     }

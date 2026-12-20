@@ -39,7 +39,6 @@ impl AppState {
         let library = &mut self.models.library;
         match scope {
             RefreshScope::Collections(CollectionCategory::Playlists) => {
-                library.playlists.clear();
                 library.tracks.clear();
             }
             RefreshScope::Collections(CollectionCategory::Albums) => {

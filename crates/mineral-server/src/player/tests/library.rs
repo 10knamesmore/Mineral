@@ -665,9 +665,8 @@ async fn sync_favorites_imports_remote_add_only_and_emits() -> color_eyre::Resul
         recorder.clone(),
     )?;
     let mut rx = core.notify().subscribe();
-    core.sync_favorites(SourceKind::NETEASE, Arc::clone(&channel))
-        .await;
-    core.sync_favorites(SourceKind::NETEASE, channel).await;
+    core.sync_favorites(channel.as_ref()).await;
+    core.sync_favorites(channel.as_ref()).await;
 
     let ids = persist.scope(SourceKind::NETEASE).loved_ids().await?;
     assert!(ids.contains(&remote_only), "远端 A 应导入本地");

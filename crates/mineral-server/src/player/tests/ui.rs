@@ -12,6 +12,7 @@ use pretty_assertions::assert_eq;
 
 use super::backends::RecordingChannel;
 use super::fixtures::{core_with_events, core_with_events_stats, test_core};
+use crate::client::ClientHandle;
 use crate::media_cache::MediaCache;
 use crate::player::PlayerCore;
 
@@ -50,7 +51,7 @@ async fn rpc_failure_categories_follow_operation_state() -> color_eyre::Result<(
     use mineral_protocol::{DownloadId, FailureKind, OperationResult};
 
     let (core, _events_rx) = core_with_hub()?;
-    let client = crate::ClientHandle::new(core);
+    let client = ClientHandle::new(core, 1);
 
     let stop = crate::ipc::dispatch::execute_stop_download(
         &client,
@@ -81,7 +82,7 @@ async fn rpc_failure_categories_follow_operation_state() -> color_eyre::Result<(
 async fn service_info_request_matches_subscription_replay() -> color_eyre::Result<()> {
     use mineral_protocol::{Event, OperationResult, Request, Response, Subscription};
     let (core, _events_rx) = core_with_hub()?;
-    let client = crate::ClientHandle::new(core);
+    let client = ClientHandle::new(core, 1);
     let OperationResult::Query(response) =
         crate::ipc::dispatch::execute_sync(&client, Request::ServiceInfo)
     else {
