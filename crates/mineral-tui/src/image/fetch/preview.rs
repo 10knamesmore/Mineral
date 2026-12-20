@@ -83,8 +83,10 @@ pub(super) async fn fetch_preview(
                     let resident = preview.resident_bytes();
                     Ok((preview, resident))
                 };
-                if matches!(image::guess_format(&bytes), Ok(image::ImageFormat::Jpeg)) {
-                    // JPEG 走低档位 IDCT 缩小解码,preview 很便宜;显示图仍需单独 decode,不带 full。
+                if matches!(target, PreviewTarget::Thumbnail { .. })
+                    || matches!(image::guess_format(&bytes), Ok(image::ImageFormat::Jpeg))
+                {
+                    // 非 JPEG 缩略图也要解码原图，但只保留采样结果，打开主图时再取色。
                     let image = crate::image::decode::preview(&bytes, cells)?;
                     let (preview, resident) = sample(&image)?;
                     return Ok(PreviewResult {

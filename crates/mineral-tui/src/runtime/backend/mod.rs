@@ -17,5 +17,7 @@ mod task_submissions;
 mod tests;
 
 pub(crate) use client::ClientBackend;
-pub(crate) use completion::{Completion, CompletionQueue};
-pub(crate) use port::Backend;
+pub(crate) use completion::Completion;
+#[cfg(test)]
+pub(crate) use completion::CompletionQueue;
+pub(crate) use port::{Backend, PlaybackCommand};

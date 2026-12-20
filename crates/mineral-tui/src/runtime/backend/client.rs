@@ -13,7 +13,7 @@ use mineral_protocol::{
 use mineral_task::{Priority, Snapshot, TaskKind};
 
 use super::completion::{Completion, CompletionQueue};
-use super::port::Backend;
+use super::port::{Backend, PlaybackCommand};
 use super::task_submissions::TaskSubmissions;
 
 /// 持有 TUI 会话，管理待提交任务和操作回执。
@@ -173,36 +173,21 @@ impl Backend for ClientBackend {
         self.client.mirror().take_pcm_discontinuity()
     }
 
-    fn pause(&self) {
-        self.client.fire(Request::Pause);
-    }
-
-    fn resume(&self) {
-        self.client.fire(Request::Resume);
-    }
-
-    fn seek(&self, position_ms: u64) {
-        self.client.fire(Request::Seek(position_ms));
-    }
-
-    fn set_volume(&self, pct: u8) {
-        self.client.fire(Request::SetVolume(pct));
-    }
-
-    fn cycle_play_mode(&self) {
-        self.client.fire(Request::CyclePlayMode);
-    }
-
-    fn prev_or_restart(&self) {
-        self.client.fire(Request::PrevOrRestart);
-    }
-
-    fn next_song(&self) {
-        self.client.fire(Request::NextSong);
-    }
-
-    fn play_song(&self, song: Song) {
-        self.client.fire(Request::PlaySong(Box::new(song)));
+    fn playback(&self, command: PlaybackCommand) {
+        self.client.fire(match command {
+            PlaybackCommand::Pause => Request::Pause,
+            PlaybackCommand::Resume => Request::Resume,
+            PlaybackCommand::Seek(ms) => Request::Seek(ms),
+            PlaybackCommand::SetVolume(pct) => Request::SetVolume(pct),
+            PlaybackCommand::CyclePlayMode => Request::CyclePlayMode,
+            PlaybackCommand::PrevOrRestart => Request::PrevOrRestart,
+            PlaybackCommand::NextSong => Request::NextSong,
+            PlaybackCommand::PlaySong(song) => Request::PlaySong(song),
+            PlaybackCommand::InsertNext(songs, context) => {
+                Request::QueueInsertNext { songs, context }
+            }
+            PlaybackCommand::Append(songs, context) => Request::QueueAppend { songs, context },
+        });
     }
 
     fn play_queue(&self, songs: Vec<Song>, target: usize, context: QueueContextWire) {
@@ -210,15 +195,6 @@ impl Backend for ClientBackend {
             self.client.play_queue(songs, target, context),
             Completion::PlayQueue,
         );
-    }
-
-    fn queue_insert_next(&self, songs: Vec<Song>, context: QueueContextWire) {
-        self.client
-            .fire(Request::QueueInsertNext { songs, context });
-    }
-
-    fn queue_append(&self, songs: Vec<Song>, context: QueueContextWire) {
-        self.client.fire(Request::QueueAppend { songs, context });
     }
 
     fn queue_edit(&self, op: QueueOp) {

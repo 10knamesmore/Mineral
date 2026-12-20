@@ -1,11 +1,13 @@
 //! 歌单与专辑各自保留过滤词、光标和视口；类型抽屉只负责选择。
 
-use rustc_hash::FxHashMap;
+use mineral_common::revision::Revision;
+use std::sync::Arc;
 
 use super::drawer::TypeDrawer;
 use crate::config::TuiConfig;
 use crate::runtime::collection::{CollectionGroup, CollectionId, CollectionRef};
 use crate::runtime::deep_search::{self, DeepHit};
+use crate::runtime::filter::RowOrder;
 use crate::runtime::scroll::list::ScrollList;
 use crate::runtime::state::{LibraryData, ListExpansionState, SearchState};
 
@@ -17,8 +19,10 @@ pub(super) struct CollectionItems {
     /// 当前过滤与输入焦点。
     pub(super) search: SearchState,
 
-    /// 按匹配分排列的集合身份；无查询时直接使用曲库顺序。
-    search_results: Option<Vec<CollectionSearchResult>>,
+    /// 按匹配分排列的曲库下标，曲库变更与重排在同一批次提交。
+    search_results: Option<Arc<[usize]>>,
+
+    pub(super) revision: Revision,
 
     /// 清词时保留的旧显示输入。
     pub(super) expansion: ListExpansionState<CollectionId>,
@@ -27,11 +31,42 @@ pub(super) struct CollectionItems {
     pub(super) stable: bool,
 }
 
-/// 搜索命中的集合与得分，不依赖它在曲库列表中的位置。
-struct CollectionSearchResult {
-    collection: CollectionId,
+pub(crate) struct CollectionRows<'a> {
+    library: &'a LibraryData,
+    group: CollectionGroup,
+    order: RowOrder,
+}
 
-    score: f64,
+impl<'a> CollectionRows<'a> {
+    fn all(library: &'a LibraryData, group: CollectionGroup) -> Self {
+        let len = match group {
+            CollectionGroup::Playlists => library.playlists.len(),
+            CollectionGroup::Albums => library.albums.len(),
+        };
+        Self {
+            library,
+            group,
+            order: RowOrder::All(len),
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.order.len()
+    }
+
+    pub(crate) fn get(&self, index: usize) -> Option<CollectionRef<'a>> {
+        let raw = self.order.get(index)?;
+        match self.group {
+            CollectionGroup::Playlists => {
+                self.library.playlists.get(raw).map(CollectionRef::Playlist)
+            }
+            CollectionGroup::Albums => self.library.albums.get(raw).map(CollectionRef::Album),
+        }
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = CollectionRef<'a>> + '_ {
+        (0..self.len()).filter_map(|index| self.get(index))
+    }
 }
 
 impl CollectionItems {
@@ -41,6 +76,7 @@ impl CollectionItems {
             scroll: ScrollList::new(),
             search: SearchState::new(),
             search_results: None,
+            revision: Revision::default(),
             expansion: ListExpansionState::default(),
             stable: false,
         }
@@ -110,81 +146,58 @@ impl CollectionList {
     }
 
     /// 输入、配置或一批曲库数据变化后刷新；读取列表不会运行匹配器。
-    pub(crate) fn refresh(&mut self, library: &LibraryData, config: &TuiConfig) {
-        for group in [CollectionGroup::Playlists, CollectionGroup::Albums] {
-            let state = self.state_for_mut(group);
-            deep_search::refresh(&state.search, library, config, group);
-            if state.search.query().is_empty() {
-                state.search_results = None;
-                continue;
-            }
-            let deep = state.search.deep_cache.borrow();
-            let mut results: Vec<_> = collection_items(library, group)
-                .into_iter()
-                .filter_map(|item| {
-                    let own = state.search.score_for(item.name()).map(f64::from);
-                    let artist = item
-                        .artists()
-                        .iter()
-                        .filter_map(|artist| state.search.score_for(&artist.name))
-                        .max()
-                        .map(f64::from);
-                    let score = own
-                        .into_iter()
-                        .chain(artist)
-                        .chain(deep.score_of(item.id()))
-                        .max_by(f64::total_cmp)?;
-                    Some(CollectionSearchResult {
-                        collection: item.id(),
-                        score,
-                    })
-                })
-                .collect();
-            results.sort_by(|a, b| b.score.total_cmp(&a.score));
-            state.search_results = Some(results);
+    pub(crate) fn refresh(
+        &mut self,
+        library: &LibraryData,
+        config: &TuiConfig,
+        group: CollectionGroup,
+    ) {
+        let state = self.state_for_mut(group);
+        state.revision = state.revision.next();
+        deep_search::refresh(&state.search, library, config, group);
+        if state.search.query().is_empty() {
+            state.search_results = None;
+            return;
         }
+        let deep = state.search.deep_cache.borrow();
+        let mut results: Vec<_> = CollectionRows::all(library, group)
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| {
+                let own = state.search.score_for(item.name()).map(f64::from);
+                let artist = item
+                    .artists()
+                    .iter()
+                    .filter_map(|artist| state.search.score_for(&artist.name))
+                    .max()
+                    .map(f64::from);
+                let score = own
+                    .into_iter()
+                    .chain(artist)
+                    .chain(deep.score_of(item.id()))
+                    .max_by(f64::total_cmp)?;
+                Some((index, score))
+            })
+            .collect();
+        results.sort_by(|a, b| b.1.total_cmp(&a.1));
+        state.search_results = Some(results.into_iter().map(|(index, _)| index).collect());
     }
 
-    /// 批量解析搜索命中的集合身份，只借出曲库中仍存在的项目。
-    /// 临时身份表使解析为 O(曲库项目数 + 命中数)，不逐项扫描曲库。
+    /// 展示、导航和预取共用排序结果，实时读取曲库中的项目。
     pub(crate) fn items<'a>(
         &self,
         library: &'a LibraryData,
         group: CollectionGroup,
-    ) -> Vec<CollectionRef<'a>> {
-        let Some(results) = &self.state_for(group).search_results else {
-            return collection_items(library, group);
-        };
-        let by_id: FxHashMap<_, _> = match group {
-            CollectionGroup::Playlists => library
-                .playlists
-                .iter()
-                .map(|item| {
-                    (
-                        CollectionId::from(&item.data.id),
-                        CollectionRef::Playlist(item),
-                    )
-                })
-                .collect(),
-            CollectionGroup::Albums => library
-                .albums
-                .iter()
-                .map(|item| {
-                    (
-                        CollectionId::from(&item.data.id),
-                        CollectionRef::Album(item),
-                    )
-                })
-                .collect(),
-        };
-        results
-            .iter()
-            .filter_map(|result| by_id.get(&result.collection).copied())
-            .collect()
+    ) -> CollectionRows<'a> {
+        let mut rows = CollectionRows::all(library, group);
+        if let Some(order) = &self.state_for(group).search_results {
+            rows.order = RowOrder::Ranked(Arc::clone(order));
+        }
+        rows
     }
 
     /// 当前列表只含真实项目，列名固定在滚动区域之外。
-    pub(crate) fn rows<'a>(&self, library: &'a LibraryData) -> Vec<CollectionRef<'a>> {
+    pub(crate) fn rows<'a>(&self, library: &'a LibraryData) -> CollectionRows<'a> {
         self.items(library, self.group)
     }
 
@@ -200,16 +213,5 @@ impl CollectionList {
     pub(crate) fn has_deep_hits(&self) -> bool {
         !self.active().search.query().is_empty()
             && self.active().search.deep_cache.borrow().has_hits()
-    }
-}
-
-fn collection_items(library: &LibraryData, group: CollectionGroup) -> Vec<CollectionRef<'_>> {
-    match group {
-        CollectionGroup::Playlists => library
-            .playlists
-            .iter()
-            .map(CollectionRef::Playlist)
-            .collect(),
-        CollectionGroup::Albums => library.albums.iter().map(CollectionRef::Album).collect(),
     }
 }

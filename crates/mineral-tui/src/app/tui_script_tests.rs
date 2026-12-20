@@ -450,7 +450,7 @@ fn local_copy_callbacks_validate_effects_before_committing() -> color_eyre::Resu
     assert_eq!(app.tui_script.title, title);
     assert!(!app.notifications.has_live_card("copy-failed"));
     assert!(app.clipboard.worker.is_none());
-    assert!(app.completions.drain().is_empty());
+    assert!(app.client.completions().drain().is_empty());
     Ok(())
 }
 

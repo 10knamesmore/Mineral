@@ -13,11 +13,12 @@ impl QueueOverlay {
         }
         let visible = self.visible(ctx);
         let selected = self.list.sel();
-        let radius = *ctx.cfg.prefetch().radius();
+        let radius = (*ctx.cfg.prefetch().radius()).min(visible.len());
         let mut covers = Vec::new();
         let mut consider = |index: usize| {
-            if let Some(song) = visible.get(index).and_then(|&raw| ctx.queue.get(raw))
+            if let Some(song) = visible.get(index).and_then(|raw| ctx.queue.get(raw))
                 && let Some(url) = song.cover_url.as_ref()
+                && !ctx.images.has_source(url)
             {
                 covers.push((song.source(), url.clone()));
             }

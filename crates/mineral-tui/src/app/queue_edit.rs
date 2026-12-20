@@ -84,15 +84,14 @@ impl App {
         }
     }
 
-    /// 切换队列第 `idx` 项的收藏态(乐观翻转 + 转发)。
+    /// 请求切换队列第 `idx` 项的收藏态。
     ///
     /// 不复用 browse 页那条路径:那条按「当前 View 的选中曲」取歌,而浮层自持光标。
     fn toggle_love_queue_index(&mut self, idx: usize) {
         let Some(song) = self.state.models.queue.songs.get(idx).cloned() else {
             return;
         };
-        self.client.toggle_love(song.clone());
-        self.state.toggle_loved_local(&song);
+        self.client.toggle_love(song);
     }
 
     /// 下载队列第 `idx` 项。

@@ -1,8 +1,8 @@
-//! 视口 prefetch:按 `sel ± prefetch.radius` 提前 fetch 用户即将看到的数据。
+//! 视口预取：封面按显示需求采样，集合详情只为当前选择和深度搜索加载。
 //!
 //! 三件:
 //! - **cover**:供主图与 Kitty 列表缩略图显示
-//! - **tracks**:歌单和专辑的 length 标签在 sidebar 列表上直接可见(`—` vs 真值)
+//! - **tracks**:补齐所选歌单或专辑的曲目和时长
 //! - **local play count**:Selected 展示当前歌曲在 Mineral 中自然播完的次数
 //!
 //! 封面路径只选择候选并做单批 URL 去重，请求生命周期由图片引擎管理；其余路径用各自的
@@ -15,7 +15,7 @@ use mineral_model::{ArtistId, MediaUrl, PlaylistId, SearchKind, Song, SongId, So
 use mineral_protocol::{AdvanceSubscription, SubscriptionDemand, SubscriptionTopic};
 use mineral_task::{ChannelFetchKind, Priority, TaskKind};
 
-use crate::runtime::collection::{CollectionGroup, CollectionId, CollectionRef};
+use crate::runtime::collection::{CollectionGroup, CollectionRef};
 use crate::runtime::state::{AppState, DetailFetch, LibraryData, SearchPage, View};
 
 /// 每 tick 调一次:封面 + 歌单/专辑 tracks + 选中歌本地完整播放次数三路 prefetch,
@@ -154,7 +154,7 @@ pub(crate) fn request_artist_albums(
 /// 来源随封面一起带出，决定图片引擎使用的落盘子目录。
 fn request_covers(state: &mut AppState, queue_covers: Vec<(SourceKind, MediaUrl)>) {
     let items = collect_cover_candidates(state, queue_covers);
-    state.resources.images.prefetch(items);
+    state.resources.images.register_sources(items);
 }
 
 /// 合并队列光标、Browse 光标与在播位置的候选,单批按 URL 去重。
@@ -166,12 +166,17 @@ fn collect_cover_candidates(
     state: &AppState,
     queue_covers: Vec<(SourceKind, MediaUrl)>,
 ) -> Vec<(SourceKind, MediaUrl)> {
-    let radius = *state.cfg.prefetch().radius();
+    let radius = if state.resources.images.supports_thumbnails() {
+        (*state.cfg.prefetch().radius()).min(usize::from(state.ui.frame_area.height))
+    } else {
+        0
+    };
     let playback_radius = *state.cfg.prefetch().playback_cover_radius();
     let mut out = Vec::<(SourceKind, MediaUrl)>::new();
     let push_if_new = |item: Option<(SourceKind, &MediaUrl)>,
                        out: &mut Vec<(SourceKind, MediaUrl)>| {
         if let Some((source, u)) = item
+            && !state.resources.images.has_source(u)
             && !out.iter().any(|(_, existing)| existing == u)
         {
             out.push((source, u.clone()));
@@ -201,7 +206,6 @@ fn collect_cover_candidates(
             // remembered-pos / deep-hit 的其他入口按常规取图路径加载。
             if let Some(first) = filtered
                 .get(sel)
-                .copied()
                 .and_then(|item| item.id().tracks(&state.models.library))
                 .and_then(|tracks| tracks.first())
             {
@@ -282,78 +286,86 @@ fn request_playback_cover_decodes(state: &mut AppState) {
     state.resources.images.load(covers);
 }
 
-/// 邻近歌单预取首批；仅在 tracks 光标接近已加载末行时请求下一批。
+fn deep_searching(state: &AppState, group: CollectionGroup) -> bool {
+    state.ui.browse.view == View::Collections
+        && state.ui.browse.collections.group() == group
+        && state.ui.browse.collections.filtering(group)
+        && *state.cfg.search().deep().enabled()
+}
+
+/// 普通浏览只读所选歌单；深度搜索每拍补一张，清词或离开列表即停止提交。
 fn request_playlist_tracks(state: &mut AppState, client: &dyn Backend) {
-    if state.ui.channel_search.active.on() {
+    if state.ui.channel_search.active.on() || state.ui.browse.fullscreen.on() {
         return;
     }
-    let selected = state
-        .selected_playlist()
-        .map(|playlist| playlist.data.id.clone());
-    if state.ui.browse.view == View::Tracks {
-        let Some(id) = selected else { return };
-        if let Some(tracks) = state
+    let selected = state.selected_playlist().map(|playlist| &playlist.data.id);
+    if deep_searching(state, CollectionGroup::Playlists) {
+        let library = &state.models.library;
+        let demand = SubscriptionDemand::Complete;
+        let next = selected
+            .into_iter()
+            .chain(library.playlists.iter().map(|p| &p.data.id))
+            .find(|id| library.needs_playlist(id, demand, false));
+        if let Some(id) = next {
+            let priority = if selected == Some(id) {
+                Priority::User
+            } else {
+                Priority::Background
+            };
+            let id = id.clone();
+            let _ = request_playlist(client, &mut state.models.library, id, demand, priority);
+        }
+        return;
+    }
+    let Some(id) = selected.cloned() else {
+        return;
+    };
+    let opened = state.ui.browse.view == View::Tracks;
+    let needed = if opened
+        && let Some(tracks) = state
             .models
             .library
             .tracks
             .get(&id)
             .filter(|tracks| tracks.fresh)
+    {
+        if tracks.complete {
+            return;
+        }
+        let visible = state.filtered_tracks();
+        let rows_to_bottom = visible
+            .len()
+            .saturating_sub(1)
+            .saturating_sub(state.ui.browse.tracks.scroll().sel());
+        if visible.is_empty()
+            || rows_to_bottom > usize::from(*state.cfg.behavior().search_prefetch_rows())
         {
-            if tracks.complete {
-                return;
-            }
-            let visible = state.filtered_tracks();
-            let rows_to_bottom = visible
-                .len()
-                .saturating_sub(1)
-                .saturating_sub(state.ui.browse.tracks.scroll().sel());
-            if visible.is_empty()
-                || rows_to_bottom > usize::from(*state.cfg.behavior().search_prefetch_rows())
-            {
-                return;
-            }
-            if !state
-                .models
-                .library
-                .needs_playlist_page(&id, state.ui.browse.nav.last_sel_change)
-            {
-                return;
-            }
+            return;
+        }
+        state
+            .models
+            .library
+            .needs_playlist_page(&id, state.ui.browse.nav.last_sel_change)
+    } else {
+        state
+            .models
+            .library
+            .needs_playlist(&id, SubscriptionDemand::Next, false)
+    };
+    if needed {
+        let priority = if opened {
+            Priority::User
         } else {
-            if !state
-                .models
-                .library
-                .needs_playlist(&id, SubscriptionDemand::Next, false)
-            {
-                return;
-            }
-        }
-        if request_playlist(
+            Priority::Background
+        };
+        mineral_log::debug!(target: "prefetch", playlist_id = %id, ?priority, "request playlist page");
+        let _ = request_playlist(
             client,
             &mut state.models.library,
             id,
             SubscriptionDemand::Next,
-            Priority::User,
-        )
-        .is_err()
-        {
-            return;
-        }
-        return;
-    }
-    for id in collect_pending_tracks(state) {
-        mineral_log::debug!(target: "prefetch", playlist_id = %id, "request playlist preview");
-        if request_playlist(
-            client,
-            &mut state.models.library,
-            id,
-            SubscriptionDemand::Next,
-            Priority::Background,
-        )
-        .is_err()
-        {
-            return;
-        }
+            priority,
+        );
     }
 }
 
@@ -490,7 +502,7 @@ fn request_detail(state: &mut AppState, client: &dyn Backend) {
         frame.mark_requested();
     }
     if let Some(url) = cover {
-        state.resources.images.prefetch([(source, url)]);
+        state.resources.images.register_sources([(source, url)]);
     }
 }
 
@@ -500,7 +512,7 @@ fn request_detail(state: &mut AppState, client: &dyn Backend) {
 ///   - `state`: 当前配置、detail 列表与图片引擎
 fn request_detail_covers(state: &mut AppState) {
     let items = collect_detail_cover_candidates(state, state.resources.images.graphics_protocol());
-    state.resources.images.prefetch(items);
+    state.resources.images.register_sources(items);
 }
 
 /// 驻留超过 detail 防抖窗后，按选中行优先、向两侧外扩的顺序收集封面并按 URL 去重。
@@ -538,6 +550,7 @@ fn collect_detail_cover_candidates(
     let mut out = Vec::<(SourceKind, MediaUrl)>::new();
     let mut consider = |index| {
         if let Some((source, url)) = frame.row_cover(index)
+            && !state.resources.images.has_source(url)
             && !out.iter().any(|(_, existing)| existing == url)
         {
             out.push((source, url.clone()));
@@ -590,96 +603,44 @@ fn selected_track_id(state: &AppState) -> Option<SongId> {
         .map(|entry| entry.data.song.id.clone())
 }
 
-/// 邻近专辑预取详情；深度搜索时补齐全部专辑，曲目页只加载当前专辑。
+/// 所选专辑优先；仅在专辑深度搜索时补齐其余专辑。
 fn request_album_tracks(state: &mut AppState, client: &dyn Backend) {
-    if state.ui.channel_search.active.on() {
+    if state.ui.channel_search.active.on() || state.ui.browse.fullscreen.on() {
         return;
     }
-    let selected = state.selected_collection().map(CollectionRef::id);
-    let deep = state.ui.browse.view == View::Collections
-        && state.ui.browse.collections.group() == CollectionGroup::Albums
-        && !state.ui.browse.collections.search().query().is_empty()
-        && *state.cfg.search().deep().enabled();
-    let ids: Vec<_> = if deep {
-        state
+    let changed = state.ui.browse.nav.last_sel_change;
+    if let Some(CollectionRef::Album(selected)) = state.selected_collection()
+        && state
             .models
             .library
-            .albums
-            .iter()
-            .map(|a| a.data.id.clone())
-            .collect()
-    } else if state.ui.browse.view == View::Collections {
-        nearby_collections(state)
-            .into_iter()
-            .filter_map(|item| match item {
-                CollectionRef::Album(album) => Some(album.data.id.clone()),
-                CollectionRef::Playlist(_) => None,
-            })
-            .collect()
-    } else if let Some(CollectionId::Album(id)) = &selected {
-        vec![id.clone()]
-    } else {
-        Vec::new()
-    };
-    for id in ids {
-        let priority = if selected.as_ref() == Some(&CollectionId::Album(id.clone())) {
-            Priority::User
-        } else {
-            Priority::Background
-        };
-        if !state
-            .models
-            .library
-            .needs_album(&id, priority, state.ui.browse.nav.last_sel_change)
-        {
-            continue;
-        }
-        mineral_log::debug!(target: "prefetch", album = %id, ?priority, "request library album tracks");
-        client.submit_task(
-            TaskKind::ChannelFetch(ChannelFetchKind::AlbumDetail { id: id.clone() }),
-            priority,
+            .needs_album(&selected.data.id, Priority::User, changed)
+    {
+        let id = selected.data.id.clone();
+        let _ = submit_detail_tasks(
+            client,
+            &mut state.models.library,
+            DetailFetch::AlbumDetail(id),
+            Priority::User,
         );
-        state.models.library.request_album(id, priority);
     }
-}
-
-/// sel 周围 `prefetch.radius` 内、既未 cache 也未请求过的歌单(sel 优先,再向两侧外扩)。
-fn collect_pending_tracks(state: &AppState) -> Vec<PlaylistId> {
-    nearby_collections(state)
-        .into_iter()
-        .filter_map(|item| {
-            let CollectionRef::Playlist(playlist) = item else {
-                return None;
-            };
-            let id = &playlist.data.id;
-            state
-                .models
-                .library
-                .needs_playlist(id, SubscriptionDemand::Next, false)
-                .then(|| id.clone())
-        })
-        .collect()
-}
-
-/// 按过滤后的列表选择预取候选：光标优先，再向两侧扩展 `prefetch.radius` 行。
-fn nearby_collections(state: &AppState) -> Vec<CollectionRef<'_>> {
-    let radius = *state.cfg.prefetch().radius();
-    let filtered = state.ui.browse.collections.rows(&state.models.library);
-    let sel = state.ui.browse.collections.scroll().sel();
-    let mut out = Vec::new();
-    let mut consider = |idx: usize| {
-        if let Some(item) = filtered.get(idx).copied() {
-            out.push(item);
-        }
-    };
-    consider(sel);
-    for d in 1..=radius {
-        if let Some(idx) = sel.checked_sub(d) {
-            consider(idx);
-        }
-        consider(sel.saturating_add(d));
+    if !deep_searching(state, CollectionGroup::Albums) {
+        return;
     }
-    out
+    let library = &mut state.models.library;
+    if let Some(id) = library
+        .albums
+        .iter()
+        .map(|album| &album.data.id)
+        .find(|id| library.needs_album(id, Priority::Background, changed))
+        .cloned()
+    {
+        let _ = submit_detail_tasks(
+            client,
+            library,
+            DetailFetch::AlbumDetail(id),
+            Priority::Background,
+        );
+    }
 }
 
 #[cfg(test)]
@@ -716,7 +677,7 @@ mod tests {
         };
         super::request_playlist_tracks(&mut state, &client);
         let initial = tasks()?;
-        assert_eq!(initial.len(), 3);
+        assert_eq!(initial.len(), 1);
         assert!(
             initial
                 .iter()
@@ -736,7 +697,7 @@ mod tests {
         state.ui.browse.tracks.select(10);
         super::request_playlist_tracks(&mut state, &client);
         let page_tasks = tasks()?;
-        assert_eq!(page_tasks.len(), 4);
+        assert_eq!(page_tasks.len(), 2);
         let first_subscription = state
             .models
             .library
@@ -759,7 +720,7 @@ mod tests {
         assert_eq!(tasks()?, page_tasks, "新一批到达后不自动继续拉满");
         state.ui.browse.tracks.select(38);
         super::request_playlist_tracks(&mut state, &client);
-        assert_eq!(tasks()?.len(), 5);
+        assert_eq!(tasks()?.len(), 3);
         assert_eq!(
             tasks()?.last().map(|request| request.subscription),
             first_subscription
@@ -767,7 +728,7 @@ mod tests {
         deliver_playlist_page(&mut state, &id, 45, true);
         state.ui.browse.tracks.select(44);
         super::request_playlist_tracks(&mut state, &client);
-        assert_eq!(tasks()?.len(), 5, "完整结果停止续页");
+        assert_eq!(tasks()?.len(), 3, "完整结果停止续页");
         assert_eq!(
             state
                 .models

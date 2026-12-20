@@ -21,6 +21,7 @@ pub(crate) fn environment<'a>(state: &'a AppState, theme: &'a Theme) -> OverlayE
 pub(crate) fn queue(state: &AppState) -> QueueInput<'_> {
     QueueInput {
         queue: &state.models.queue.songs,
+        version: state.models.versions.queue,
         current: state.queue_current_index(),
         attached: state.models.queue.cursor.is_attached(),
         position_ms: state.models.playback.position_ms,

@@ -21,7 +21,7 @@ use super::ImageEngine;
 use super::geometry::{fitted_area, square_subarea};
 use super::graphics::GraphicsProtocol;
 use super::halfblock::{render_pixels, sample_pixels};
-use super::key::{ImageIdentity, PixelSize, TerminalImageKey};
+use super::key::{ImageIdentity, PixelSize, PreviewTarget, TerminalImageKey};
 
 /// 双图合成方式。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -208,11 +208,18 @@ impl ImageEngine {
             self.cache.observe_visible(url);
         }
         let target = square_subarea(area, self.cell_pixels());
-        if matches!(
-            phase,
-            ImageRenderPhase::Stable | ImageRenderPhase::Scrolling
-        ) {
-            self.observe_preview_target(target);
+        if phase == ImageRenderPhase::Scrolling
+            && let Some(url) = url
+            && !target.is_empty()
+        {
+            self.request_preview(
+                url,
+                PreviewTarget::cover(
+                    (target.width, target.height),
+                    self.cell_pixels(),
+                    self.cell_fit(),
+                ),
+            );
         }
         if phase == ImageRenderPhase::Stable
             && let Some(url) = url

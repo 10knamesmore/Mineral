@@ -9,7 +9,9 @@ use mineral_task::{Priority, TaskEvent};
 use crate::app::App;
 use crate::components::popup::{ContainerRef, MenuAction};
 use crate::components::toast::notifications::{TextTint, tinted_text_item};
-use crate::runtime::state::{DetailFetch, EntityRef, PageKind, View};
+use crate::runtime::backend::PlaybackCommand;
+use crate::runtime::prefetch::submit_detail_tasks;
+use crate::runtime::state::{DetailFetch, EntityRef, PageKind, SearchState, View};
 
 /// 容器入队模式:替换队列起播 / 追加到队尾 / 按序插播(由 `PlayContainer` /
 /// `AppendContainer` / `PlayNextContainer` 决定)。
@@ -25,13 +27,31 @@ pub(crate) enum PlayMode {
     InsertNext,
 }
 
+pub(crate) enum PlaybackIntent {
+    Container(DetailFetch, PlayMode),
+    Selection(Box<PendingPlaylistPlay>),
+    Ready(PlaybackCommand),
+}
+
+impl PlaybackIntent {
+    fn matches(&self, fetch: &DetailFetch) -> bool {
+        match self {
+            Self::Container(key, _) => key == fetch,
+            Self::Selection(pending) => {
+                matches!(fetch, DetailFetch::PlaylistDetail(id) if *id == pending.playlist)
+            }
+            Self::Ready(_) => false,
+        }
+    }
+}
+
 /// 等待补齐后执行的歌单起播；位置使用原始 relation index，过滤词在发起时固定。
 pub(crate) struct PendingPlaylistPlay {
     /// 发起起播的歌单。
     playlist: mineral_model::PlaylistId,
 
     /// 发起操作时的条目；补齐后同时核对原始位置和歌曲身份。
-    target: mineral_model::PlaylistEntry,
+    target: PlaylistEntry,
 
     /// 仅播放匹配项时使用的查询词；None 表示整张歌单。
     query: Option<String>,
@@ -42,30 +62,17 @@ pub(crate) struct PendingPlaylistPlay {
 
 impl PendingPlaylistPlay {
     /// 在完整结果中按原位置定位，并复用本地搜索的匹配和稳定排序语义。
-    fn resolve(&self, entries: &[mineral_model::PlaylistEntry]) -> Option<(Vec<Song>, usize)> {
-        let mut selected = entries.iter().collect::<Vec<_>>();
+    fn resolve(&self, entries: &[PlaylistEntry]) -> Option<(Vec<Song>, usize)> {
+        let mut search = SearchState::new();
         if let Some(query) = &self.query {
-            let mut search = crate::runtime::state::SearchState::new();
-            for character in query.chars() {
-                search.edit(crate::runtime::line_input::InputRequest::Insert(character));
-            }
-            let mut scored = selected
-                .into_iter()
-                .filter_map(|entry| search.song_score(&entry.song).map(|score| (score, entry)))
-                .collect::<Vec<_>>();
-            scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
-            selected = scored.into_iter().map(|(_, entry)| entry).collect();
+            search.insert_text(query);
         }
-        let target = selected.iter().position(|entry| {
+        let order = search.song_order(entries.iter().map(|entry| &entry.song));
+        let selected = order.iter().filter_map(|i| entries.get(i));
+        let target = selected.clone().position(|entry| {
             entry.index == self.target.index && entry.song.id == self.target.song.id
         })?;
-        Some((
-            selected
-                .into_iter()
-                .map(|entry| entry.song.clone())
-                .collect(),
-            target,
-        ))
+        Some((selected.map(|entry| entry.song.clone()).collect(), target))
     }
 }
 
@@ -76,9 +83,9 @@ impl App {
             return;
         }
         if self.state.models.playback.playing {
-            self.client.pause();
+            self.client.playback(PlaybackCommand::Pause);
         } else {
-            self.client.resume();
+            self.client.playback(PlaybackCommand::Resume);
         }
     }
 
@@ -87,7 +94,7 @@ impl App {
         let cur = i16::from(self.state.models.playback.volume_pct);
         let new = cur.saturating_add(delta).clamp(0, 100);
         let pct = u8::try_from(new).unwrap_or(self.state.models.playback.volume_pct);
-        self.client.set_volume(pct);
+        self.client.playback(PlaybackCommand::SetVolume(pct));
     }
 
     /// 相对当前位置跳 `delta_s` 秒,clamp 到 [0, duration];时长未知时无法 clamp,不跳。
@@ -106,11 +113,11 @@ impl App {
 
     /// 发出 seek 请求并反馈操作，进度与歌词位置仍等待后端确认。
     pub(crate) fn seek_to(&mut self, position_ms: u64) {
-        self.client.seek(position_ms);
+        self.client.playback(PlaybackCommand::Seek(position_ms));
         self.state.ui.transport.on_seek(self.state.cfg.animation());
     }
 
-    /// 持久化并乐观切换当前页面选中歌曲的喜欢态。Search 取结果或详情曲目，Browse 取
+    /// 请求切换当前页面选中歌曲的喜欢态。Search 取结果或详情曲目，Browse 取
     /// Library 曲目；容器行、空行和全屏态不操作。
     pub(crate) fn toggle_love_selection(&mut self) {
         let song = match self.state.page_kind() {
@@ -140,9 +147,7 @@ impl App {
             page = ?self.state.page_kind(),
             "切换当前页面选中歌曲的喜欢状态"
         );
-        // 整首交给 daemon 持久化歌曲元信息及喜欢态，界面不等待异步回执。
-        self.client.toggle_love(song.clone());
-        self.state.toggle_loved_local(&song);
+        self.client.toggle_love(song);
     }
 
     /// 执行 PopMenu 确认的动作(队列操作转 client;复制走系统剪贴板)。
@@ -159,10 +164,10 @@ impl App {
                 context,
             } => self.play_queue(queue, target, context),
             MenuAction::PlayNext { song, context } => {
-                self.client.queue_insert_next(vec![*song], context);
+                self.enqueue_songs(vec![*song], PlayMode::InsertNext, context);
             }
             MenuAction::Append { song, context } => {
-                self.client.queue_append(vec![*song], context);
+                self.enqueue_songs(vec![*song], PlayMode::Append, context);
             }
             MenuAction::Download(song) => {
                 self.client.download(DownloadTarget::Song(song));
@@ -226,7 +231,7 @@ impl App {
     /// 登记待兑现意图,`*Fetched` 到货由 [`Self::fulfill_pending_container`] 入队。
     fn start_container_play(&mut self, container: &ContainerRef, mode: PlayMode) {
         if mode == PlayMode::Replace {
-            self.pending_playlist_play = None;
+            self.cancel_pending_play();
         }
         // 先 owned 取出已加载曲目(释放对 state 的借用),再碰 client / pending。
         if let Some(songs) = self.container_loaded_songs(container) {
@@ -234,7 +239,7 @@ impl App {
             return;
         }
         let fetch = container_fetch(container);
-        if let Err(error) = crate::runtime::prefetch::submit_detail_tasks(
+        if let Err(error) = submit_detail_tasks(
             &*self.client,
             &mut self.state.models.library,
             fetch.clone(),
@@ -243,7 +248,12 @@ impl App {
             self.report_submit_error(error);
             return;
         }
-        self.pending_container.insert(fetch, mode);
+        let intent = PlaybackIntent::Container(fetch, mode);
+        if mode == PlayMode::Replace {
+            self.pending_playback.push_front(intent);
+        } else {
+            self.pending_playback.push_back(intent);
+        }
     }
 
     /// 整张操作复用曲库中完整的歌单或专辑曲目；艺人热曲由详情任务获取。
@@ -275,7 +285,7 @@ impl App {
         target: usize,
         context: mineral_protocol::QueueContextWire,
     ) {
-        self.pending_playlist_play = None;
+        self.cancel_pending_play();
         if let mineral_protocol::QueueContextWire::Playlist { id, name } = &context
             && let Some(tracks) = self
                 .state
@@ -300,7 +310,7 @@ impl App {
                 let query = (self.state.cfg.behavior().filter_play_scope().matches_only()
                     && !self.state.ui.browse.active_search().query().is_empty())
                 .then(|| self.state.ui.browse.active_search().query().to_owned());
-                self.pending_playlist_play = Some(PendingPlaylistPlay {
+                let pending = PendingPlaylistPlay {
                     playlist: id.clone(),
                     target: PlaylistEntry::builder()
                         .index(entry.data.index)
@@ -308,17 +318,18 @@ impl App {
                         .build(),
                     query,
                     name: name.clone(),
-                });
-                if let Err(error) = crate::runtime::prefetch::submit_detail_tasks(
+                };
+                if let Err(error) = submit_detail_tasks(
                     &*self.client,
                     &mut self.state.models.library,
                     DetailFetch::PlaylistDetail(id.clone()),
                     Priority::User,
                 ) {
-                    self.pending_playlist_play = None;
                     self.report_submit_error(error);
                     return;
                 }
+                self.pending_playback
+                    .push_front(PlaybackIntent::Selection(Box::new(pending)));
                 mineral_log::info!(target: "tui", playlist = %id, "等待完整歌单后起播");
                 return;
             }
@@ -345,128 +356,166 @@ impl App {
             context = ?context,
             "enqueue container songs"
         );
-        match mode {
-            PlayMode::Replace => self.play_queue(songs, 0, context),
-            PlayMode::Append => self.client.queue_append(songs, context),
-            PlayMode::InsertNext => self.client.queue_insert_next(songs, context),
+        let command = match mode {
+            PlayMode::Replace => return self.client.play_queue(songs, 0, context),
+            PlayMode::Append => PlaybackCommand::Append(songs, context),
+            PlayMode::InsertNext => PlaybackCommand::InsertNext(songs, context),
+        };
+        self.pending_playback
+            .push_back(PlaybackIntent::Ready(command));
+        self.flush_additions();
+    }
+
+    fn cancel_pending_play(&mut self) {
+        if matches!(
+            self.pending_playback.front(),
+            Some(PlaybackIntent::Container(_, PlayMode::Replace) | PlaybackIntent::Selection(_))
+        ) {
+            self.pending_playback.pop_front();
+            self.flush_additions();
         }
     }
 
-    /// 容器播放意图兑现:`*Fetched` 事件按 [`DetailFetch`] 与登记意图配对,命中则从
-    /// **事件载荷**(非 detail 帧——帧可能已切走)取曲目入队、清意图。artist 只认热门曲那路
-    /// (`ArtistDetailFetched`),`ArtistAlbumsFetched` 是专辑壳、与播放无关,不响应。
+    pub(crate) fn switch_track(&mut self, command: PlaybackCommand) {
+        self.cancel_pending_play();
+        self.client.playback(command);
+    }
+
+    fn flush_additions(&mut self) {
+        while matches!(
+            self.pending_playback.front(),
+            Some(PlaybackIntent::Ready(_))
+        ) {
+            if let Some(PlaybackIntent::Ready(command)) = self.pending_playback.pop_front() {
+                self.client.playback(command);
+            }
+        }
+    }
+
+    /// 同一份详情可以满足多次入队。只在仍有对应操作时复制曲目，追加与插播按提交顺序发出。
     pub(crate) fn fulfill_pending_container(&mut self, ev: &TaskEvent) {
-        if let TaskEvent::PlaylistDetailFailed { id } = ev {
-            let container = self
-                .pending_container
-                .remove(&DetailFetch::PlaylistDetail(id.clone()))
-                .is_some();
-            let selection = self
-                .pending_playlist_play
-                .as_ref()
-                .is_some_and(|pending| pending.playlist == *id);
-            if selection {
-                self.pending_playlist_play = None;
-            }
-            if container || selection {
-                self.notifications.flash(tinted_text_item(
-                    "Could not load the complete playlist".to_owned(),
-                    TextTint::Error,
-                ));
-            }
+        if self.pending_playback.is_empty() {
             return;
         }
-        if let TaskEvent::PlaylistDetailFetched {
-            id,
-            detail,
-            fresh: true,
-            ..
-        } = ev
-            && detail.complete
-            && self
-                .pending_playlist_play
-                .as_ref()
-                .is_some_and(|pending| pending.playlist == *id)
-            && let Some(pending) = self.pending_playlist_play.take()
-        {
-            if let Some((songs, target)) = pending.resolve(&detail.playlist.entries) {
-                self.client.play_queue(
-                    songs,
-                    target,
-                    QueueContextWire::Playlist {
-                        id: id.clone(),
-                        name: pending.name,
-                    },
-                );
-            } else {
-                mineral_log::warn!(target: "tui", playlist = %id, song = %pending.target.song.id, "歌单补齐后起播目标已变化");
-                self.notifications.flash(tinted_text_item(
-                    "The selected playlist entry has changed".to_owned(),
-                    TextTint::Error,
-                ));
-            }
-        }
-        // 语境由到货事件的实体 id 直接定出(专辑 / 歌单 / artist),与登记意图时的容器同一身份。
-        let (key, songs, context) = match ev {
-            TaskEvent::AlbumDetailFetched {
-                id,
-                album,
-                fresh: true,
-            } => (
-                DetailFetch::AlbumDetail(id.clone()),
-                album
-                    .tracks
-                    .iter()
-                    .map(|track| track.song.clone())
-                    .collect(),
-                QueueContextWire::Album {
-                    id: id.clone(),
-                    name: Some(album.name.clone()),
-                },
-            ),
+        let key = match ev {
             TaskEvent::PlaylistDetailFetched {
                 id,
                 detail,
                 fresh: true,
-                ..
-            } if detail.complete => (
-                DetailFetch::PlaylistDetail(id.clone()),
-                detail
-                    .playlist
-                    .entries
-                    .iter()
-                    .map(|entry| entry.song.clone())
-                    .collect(),
-                QueueContextWire::Playlist {
-                    id: id.clone(),
-                    name: Some(detail.playlist.name.clone()),
-                },
-            ),
-            TaskEvent::ArtistDetailFetched { id, artist } => (
-                DetailFetch::Artist(id.clone()),
-                artist.songs.clone(),
-                QueueContextWire::Artist {
-                    id: id.clone(),
-                    name: Some(artist.name.clone()),
-                },
-            ),
-            // 其余事件(含 ArtistAlbumsFetched)不兑现容器播放意图。
+            } if detail.complete => DetailFetch::PlaylistDetail(id.clone()),
+            TaskEvent::PlaylistDetailFailed { id } => DetailFetch::PlaylistDetail(id.clone()),
+            TaskEvent::AlbumDetailFetched {
+                id, fresh: true, ..
+            }
+            | TaskEvent::AlbumDetailFailed { id } => DetailFetch::AlbumDetail(id.clone()),
+            TaskEvent::ArtistDetailFetched { id, .. } => DetailFetch::Artist(id.clone()),
             _ => return,
         };
-        if let Some(mode) = self.pending_container.remove(&key) {
-            self.enqueue_songs(songs, mode, context);
+        if !self
+            .pending_playback
+            .iter()
+            .any(|intent| intent.matches(&key))
+        {
+            return;
         }
+        if matches!(
+            ev,
+            TaskEvent::PlaylistDetailFailed { .. } | TaskEvent::AlbumDetailFailed { .. }
+        ) {
+            self.pending_playback.retain(|intent| !intent.matches(&key));
+            self.notifications.flash(tinted_text_item(
+                "Could not load tracks".to_owned(),
+                TextTint::Error,
+            ));
+            self.flush_additions();
+            return;
+        }
+        self.pending_playback.retain_mut(|intent| {
+            if !intent.matches(&key) {
+                return true;
+            }
+            if let PlaybackIntent::Selection(pending) = intent
+                && let TaskEvent::PlaylistDetailFetched { id, detail, .. } = ev
+            {
+                if let Some((songs, target)) = pending.resolve(&detail.playlist.entries) {
+                    self.client.play_queue(
+                        songs,
+                        target,
+                        QueueContextWire::Playlist {
+                            id: id.clone(),
+                            name: pending.name.take(),
+                        },
+                    );
+                } else {
+                    self.notifications.flash(tinted_text_item(
+                        "The selected playlist entry has changed".to_owned(),
+                        TextTint::Error,
+                    ));
+                }
+                return false;
+            }
+            let PlaybackIntent::Container(_, mode) = intent else {
+                return true;
+            };
+            let (songs, context) = match ev {
+                TaskEvent::AlbumDetailFetched { id, album, .. } => (
+                    album
+                        .tracks
+                        .iter()
+                        .map(|track| track.song.clone())
+                        .collect(),
+                    QueueContextWire::Album {
+                        id: id.clone(),
+                        name: Some(album.name.clone()),
+                    },
+                ),
+                TaskEvent::PlaylistDetailFetched { id, detail, .. } => (
+                    detail
+                        .playlist
+                        .entries
+                        .iter()
+                        .map(|entry| entry.song.clone())
+                        .collect(),
+                    QueueContextWire::Playlist {
+                        id: id.clone(),
+                        name: Some(detail.playlist.name.clone()),
+                    },
+                ),
+                TaskEvent::ArtistDetailFetched { id, artist } => (
+                    artist.songs.clone(),
+                    QueueContextWire::Artist {
+                        id: id.clone(),
+                        name: Some(artist.name.clone()),
+                    },
+                ),
+                _ => return false,
+            };
+            if songs.is_empty() {
+                return false;
+            }
+            *intent = PlaybackIntent::Ready(match mode {
+                PlayMode::Replace => {
+                    self.client.play_queue(songs, 0, context);
+                    return false;
+                }
+                PlayMode::Append => PlaybackCommand::Append(songs, context),
+                PlayMode::InsertNext => PlaybackCommand::InsertNext(songs, context),
+            });
+            true
+        });
+        self.flush_additions();
     }
 
     /// A refreshed detail must not fulfill a playback intent attached to the discarded read.
     pub(crate) fn invalidate_pending_collection_playback(&mut self, scope: &RefreshScope) {
-        self.pending_container
-            .retain(|fetch, _| !fetch.affected_by(scope));
-        if self.pending_playlist_play.as_ref().is_some_and(|pending| {
-            DetailFetch::PlaylistDetail(pending.playlist.clone()).affected_by(scope)
-        }) {
-            self.pending_playlist_play = None;
-        }
+        self.pending_playback.retain(|intent| match intent {
+            PlaybackIntent::Container(fetch, _) => !fetch.affected_by(scope),
+            PlaybackIntent::Selection(pending) => {
+                !DetailFetch::PlaylistDetail(pending.playlist.clone()).affected_by(scope)
+            }
+            PlaybackIntent::Ready(_) => true,
+        });
+        self.flush_additions();
     }
 }
 
@@ -505,7 +554,7 @@ mod tests {
     use mineral_protocol::QueueContextWire;
     use mineral_task::TaskEvent;
 
-    use super::PlayMode;
+    use super::{PlayMode, PlaybackIntent};
     use crate::components::popup::{ContainerRef, MenuAction};
     use crate::runtime::state::DetailFetch;
     use crate::test_support::{app_with_library_probed, endserenading};
@@ -584,7 +633,7 @@ mod tests {
                 .map_err(|e| color_eyre::eyre::eyre!("{e}"))?,
             vec![("play_queue", format!("3:2:{}", repeated.id.qualified()))]
         );
-        assert!(app.pending_playlist_play.is_none());
+        assert!(app.pending_playback.is_empty());
         Ok(())
     }
 
@@ -624,8 +673,9 @@ mod tests {
             "拉取前不入队"
         );
         assert!(
-            app.pending_container
-                .contains_key(&DetailFetch::AlbumDetail(album.id.clone())),
+            app.pending_playback
+                .front()
+                .is_some_and(|intent| intent.matches(&DetailFetch::AlbumDetail(album.id.clone()))),
             "已挂 pending 意图"
         );
         app.fulfill_pending_container(&TaskEvent::AlbumDetailFetched {
@@ -641,7 +691,7 @@ mod tests {
             vec![("play_queue", format!("3:0:{first_id}"))],
             "到货后整专辑与 target 0 原子提交"
         );
-        assert!(app.pending_container.is_empty(), "兑现后意图清除");
+        assert!(app.pending_playback.is_empty(), "兑现后意图清除");
         Ok(())
     }
 
@@ -655,8 +705,10 @@ mod tests {
             .iter()
             .map(|track| ("append", track.song.id.qualified()))
             .collect();
-        app.pending_container
-            .insert(DetailFetch::AlbumDetail(album.id.clone()), PlayMode::Append);
+        app.start_container_play(
+            &ContainerRef::Album(Box::new(album.clone())),
+            PlayMode::Append,
+        );
         app.fulfill_pending_container(&TaskEvent::AlbumDetailFetched {
             fresh: true,
             id: album.id.clone(),
@@ -743,8 +795,8 @@ mod tests {
     fn container_intent_matches_by_id() -> color_eyre::Result<()> {
         let (mut app, queue_ops) = app_with_library_probed(/*len*/ 1, /*sel_track*/ 0)?;
         let key1 = DetailFetch::AlbumDetail(AlbumId::new(SourceKind::NETEASE, "al1"));
-        app.pending_container
-            .insert(key1.clone(), PlayMode::Replace);
+        app.pending_playback
+            .push_back(PlaybackIntent::Container(key1.clone(), PlayMode::Replace));
         let al2 = album_with_songs("al2", 2);
         app.fulfill_pending_container(&TaskEvent::AlbumDetailFetched {
             fresh: true,
@@ -758,7 +810,12 @@ mod tests {
                 .is_empty(),
             "非匹配 id 不入队"
         );
-        assert!(app.pending_container.contains_key(&key1), "al1 意图仍在");
+        assert!(
+            app.pending_playback
+                .front()
+                .is_some_and(|intent| intent.matches(&key1)),
+            "al1 意图仍在"
+        );
         Ok(())
     }
 
@@ -767,8 +824,10 @@ mod tests {
     fn artist_play_only_fulfills_detail_path() -> color_eyre::Result<()> {
         let (mut app, queue_ops) = app_with_library_probed(/*len*/ 1, /*sel_track*/ 0)?;
         let aid = ArtistId::new(SourceKind::NETEASE, "ar1");
-        app.pending_container
-            .insert(DetailFetch::Artist(aid.clone()), PlayMode::Replace);
+        app.pending_playback.push_back(PlaybackIntent::Container(
+            DetailFetch::Artist(aid.clone()),
+            PlayMode::Replace,
+        ));
         // 专辑那路到货:不兑现。
         app.fulfill_pending_container(&TaskEvent::ArtistAlbumsFetched {
             id: aid.clone(),
@@ -867,8 +926,8 @@ mod tests {
             .iter()
             .map(|track| ("insert_next", track.song.id.qualified()))
             .collect::<Vec<_>>();
-        app.pending_container.insert(
-            DetailFetch::AlbumDetail(album.id.clone()),
+        app.start_container_play(
+            &ContainerRef::Album(Box::new(album.clone())),
             PlayMode::InsertNext,
         );
         app.fulfill_pending_container(&TaskEvent::AlbumDetailFetched {
@@ -911,8 +970,8 @@ mod tests {
             .iter()
             .map(|track| ("insert_next", track.song.id.qualified()))
             .collect::<Vec<_>>();
-        app.pending_container.insert(
-            DetailFetch::AlbumDetail(album.id.clone()),
+        app.start_container_play(
+            &ContainerRef::Album(Box::new(album.clone())),
             PlayMode::InsertNext,
         );
         app.fulfill_pending_container(&TaskEvent::AlbumDetailFetched {

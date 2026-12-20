@@ -13,6 +13,26 @@ pub(crate) struct ReadyImages<'a> {
 }
 
 impl ReadyImages<'_> {
+    /// 行内只绘制终端缩略图；同一封面的其他尺寸和提色结果无需使列表失效。
+    pub(crate) fn thumbnail_dependency(
+        self,
+        inputs: &mut crate::render::memo::Dependencies<'_>,
+        url: Option<&MediaUrl>,
+    ) {
+        if self.supports_thumbnails() {
+            let revision = url.and_then(|url| {
+                self.engine
+                    .terminal_images
+                    .revision(&self.engine.thumbnail_preview_key(url))
+            });
+            inputs.observe(&revision);
+        }
+    }
+
+    pub(crate) fn has_source(self, url: &MediaUrl) -> bool {
+        self.engine.has_source(url)
+    }
+
     /// 声明本组件实际使用的图片；其他图片的回填与 LRU 记账不使它失效。
     pub(crate) fn dependencies(
         self,

@@ -1,6 +1,7 @@
 //! 浮动 queue 面板:展示当前播放队列,vim 风格导航 + Enter 播放。
 
 use super::QueueInput;
+use std::cell::OnceCell;
 use std::time::Instant;
 
 use crossterm::event::KeyEvent;
@@ -8,14 +9,15 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Paragraph, Row, Table, Widget};
+use ratatui::widgets::{Block, Paragraph, Row, StatefulWidget, Table, TableState, Widget};
 
 use super::columns::QueueColumns;
 use super::footer::remaining_label;
 use super::row::{RowDecor, build_row};
 use crate::components::layout::shared::list_expansion;
+use crate::components::layout::shared::list_minimap::{MinimapCursor, MinimapEntry};
 use crate::components::layout::shared::marquee::{MarqueeCtx, resolve_column_rects, row_marquee};
-use crate::components::layout::shared::scroll_table::render_scroll_table;
+use crate::components::layout::shared::scroll_table::{PreparedMinimap, PreparedTable};
 use crate::components::layout::shared::thumbnails::{render_table_thumbnails, thumbnail_phase};
 use crate::components::popup::component::{
     Chrome, Overlay, OverlayAction, OverlayResponse, base_block,
@@ -24,9 +26,10 @@ use crate::image::ImageRenderPhase;
 use crate::render::color::lerp_color;
 use crate::render::theme::Theme;
 use crate::runtime::action::{Action, SelectionMove};
+use crate::runtime::filter::RowOrder;
 use crate::runtime::scroll;
 use crate::runtime::scroll::list::{ScrollList, ScrollMotion};
-use crate::runtime::state::{ListExpansionState, OverlayReveal};
+use crate::runtime::state::{FilteredListFrame, ListExpansionState, OverlayReveal};
 
 /// 浮动 queue 浮层。
 ///
@@ -47,6 +50,8 @@ pub(crate) struct QueueOverlay {
     /// 内含 nucleo matcher + 多份缓存体量大,直接嵌入会让 `AppOverlay` 各变体尺寸悬殊。
     pub(super) search: Box<crate::runtime::state::SearchState>,
 
+    pub(super) order: OnceCell<RowOrder>,
+
     /// 清除过滤的可见帧与展开进度；装箱避免增大整个浮层枚举。
     pub(super) expansion: Box<ListExpansionState<usize>>,
 
@@ -64,6 +69,7 @@ impl QueueOverlay {
             list: ScrollList::at(sel),
             title: crate::runtime::marquee::Marquee::default(),
             search: Box::new(crate::runtime::state::SearchState::new()),
+            order: OnceCell::new(),
             expansion: Box::default(),
             last_sel_change: Instant::now(),
             reveal: OverlayReveal::default(),
@@ -72,6 +78,7 @@ impl QueueOverlay {
 
     /// 队列快照替换后钳制光标，并丢弃不再对应当前队列的画面坐标。
     pub(crate) fn clamp(&mut self, len: usize) {
+        self.order.take();
         self.expansion.invalidate();
         let selected = self.list.sel();
         self.list.clamp(len);
@@ -115,7 +122,7 @@ impl QueueOverlay {
             full.width.saturating_sub(2),
             full.height.saturating_sub(2),
         );
-        let len = ctx.queue.len();
+        let len = self.visible(ctx).len();
         let viewport = usize::from(inner.height.saturating_sub(1));
         let offset = self.list.offset(len, viewport);
         let pinned = scroll::viewport::pin_cursor(self.list.sel(), offset, viewport);
@@ -184,7 +191,7 @@ impl QueueOverlay {
         let build_table = |window: std::ops::Range<usize>| {
             let rows: Vec<Row<'_>> = window
                 .filter_map(|view_i| visible.get(view_i).map(|raw_i| (view_i, raw_i)))
-                .filter_map(|(view_i, &raw_i)| {
+                .filter_map(|(view_i, raw_i)| {
                     let s = ctx.queue.get(raw_i)?;
                     let decor = RowDecor {
                         // 在播样式按队列真实下标定位,不随过滤重排漂移。
@@ -225,7 +232,7 @@ impl Overlay for QueueOverlay {
         env: crate::components::frame::FrameEnv<'_>,
         inputs: &mut crate::render::memo::Dependencies<'_>,
     ) {
-        inputs.borrowed(ctx.queue);
+        inputs.observe(&ctx.version);
         inputs.observe(ctx.liked);
         inputs.observe(&(ctx.current, ctx.attached, ctx.playing));
         inputs.observe(&(self.reveal.own, self.reveal.above));
@@ -244,14 +251,13 @@ impl Overlay for QueueOverlay {
             inputs.time(env.now);
         }
         let offset = self.list.offset(visible.len(), viewport);
-        ctx.images.dependencies(
-            inputs,
-            visible.iter().skip(offset).take(viewport).map(|index| {
-                ctx.queue
-                    .get(*index)
-                    .and_then(|song| song.cover_url.clone())
-            }),
-        );
+        for index in offset..offset.saturating_add(viewport).min(visible.len()) {
+            let url = visible
+                .get(index)
+                .and_then(|raw| ctx.queue.get(raw))
+                .and_then(|song| song.cover_url.as_ref());
+            ctx.images.thumbnail_dependency(inputs, url);
+        }
     }
 
     type Input<'a> = QueueInput<'a>;
@@ -302,7 +308,6 @@ impl Overlay for QueueOverlay {
         cx: &mut crate::components::frame::PrepareCx<'_>,
         reveal: OverlayReveal,
     ) {
-        let theme = cx.frame.theme;
         let advance = cx.advance;
         self.reveal = reveal;
         let visible = self.visible(ctx);
@@ -315,16 +320,13 @@ impl Overlay for QueueOverlay {
         self.list
             .prepare(visible.len(), viewport, motion, ticks, advance);
         let current = ctx.current;
-        let playing = visible
-            .iter()
-            .enumerate()
-            .filter_map(|(index, raw)| (Some(*raw) == current).then_some(index));
+        let playing = current.and_then(|raw| visible.iter().position(|index| index == raw));
         let track = Rect::new(inner.right(), inner.y, 1, inner.height);
         crate::components::layout::shared::list_minimap::prepare_minimap(
             &mut self.list,
             visible.len(),
             track,
-            playing,
+            playing.into_iter(),
             motion,
             ticks,
             ctx.cfg.minimap(),
@@ -337,9 +339,7 @@ impl Overlay for QueueOverlay {
         let window = offset..offset.saturating_add(viewport).min(visible.len());
         let selected = self.list.sel();
         if window.contains(&selected)
-            && let Some(song) = visible
-                .get(selected)
-                .and_then(|index| ctx.queue.get(*index))
+            && let Some(song) = visible.get(selected).and_then(|index| ctx.queue.get(index))
         {
             let width = columns
                 .get(cols.title_index())
@@ -368,7 +368,7 @@ impl Overlay for QueueOverlay {
             let covers = window.map(|index| {
                 visible
                     .get(index)
-                    .and_then(|index| ctx.queue.get(*index))
+                    .and_then(|index| ctx.queue.get(index))
                     .and_then(|song| song.cover_url.as_ref())
             });
             crate::components::layout::shared::thumbnails::declare_table_thumbnails(
@@ -381,100 +381,24 @@ impl Overlay for QueueOverlay {
         if reveal.own != OverlayReveal::FULL || reveal.yielded() != 0 {
             self.expansion.invalidate();
         } else {
-            use crate::components::layout::shared::list_minimap::{MinimapCursor, MinimapEntry};
-            use crate::components::layout::shared::scroll_table::{PreparedMinimap, PreparedTable};
-            let area = Rect::new(
-                inner.x.saturating_sub(1),
-                inner.y.saturating_sub(1),
-                inner.width.saturating_add(2),
-                inner.height.saturating_add(2),
-            );
-            let body = Rect::new(
-                inner.x,
-                inner.y.saturating_add(1),
-                inner.width,
-                inner.height.saturating_sub(1),
-            );
-            let filtered = self.is_filtering().then(|| {
-                let range = offset..offset.saturating_add(viewport).min(visible.len());
-                let (table, columns, cols) = self.table(inner, ctx, theme, range.clone());
-                let images =
-                    columns
-                        .get(1)
-                        .filter(|_| cols.thumbnails)
-                        .map_or_else(Vec::new, |column| {
-                            crate::components::layout::shared::thumbnails::snapshot_thumbnails(
-                                ctx.images,
-                                *column,
-                                range.clone().map(|index| {
-                                    visible
-                                        .get(index)
-                                        .and_then(|raw| ctx.queue.get(*raw))
-                                        .and_then(|song| song.cover_url.as_ref())
-                                }),
-                            )
-                        });
-                let rows = range
-                    .filter_map(|index| visible.get(index).copied())
-                    .collect();
-                let entries = visible
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, &raw)| {
-                        let song = ctx.queue.get(raw)?;
-                        let loved = ctx.is_liked(song);
-                        let playing = current == Some(raw);
-                        (loved || playing).then_some(MinimapEntry {
-                            index,
-                            loved,
-                            playing,
-                        })
-                    })
-                    .collect();
-                let content = PreparedTable {
-                    table,
-                    area: inner,
-                    border: Some((area, self.block(ctx, theme, true))),
-                    images,
-                    selected: (!visible.is_empty()).then(|| {
-                        scroll::viewport::pin_cursor(self.list.sel(), offset, viewport)
-                            .saturating_sub(offset)
-                    }),
-                    minimap: Some(PreparedMinimap {
-                        area: track,
-                        total: visible.len(),
-                        cursor: MinimapCursor::new(&self.list, visible.len(), ctx.cfg.minimap()),
-                        entries,
-                        theme: *theme,
-                    }),
-                };
-                crate::runtime::state::FilteredListFrame {
-                    area,
-                    body,
-                    content,
-                    rows,
-                }
-            });
-            self.expansion.prepare(area, body, filtered);
+            let (area, body) = expansion_areas(inner);
+            if self.is_filtering()
+                && (self.expansion.inputs.changed(area, cx.frame, |inputs| {
+                    self.dependencies(ctx, cx.frame, inputs)
+                }) || self.expansion.filtered_frame.is_none())
+            {
+                self.expansion.filtered_frame =
+                    Some(self.filtered_frame(inner, ctx, cx.frame.theme));
+            }
+            self.expansion.prepare(area, body);
             self.expansion.declare_images(&mut cx.images);
         }
     }
 
     fn render_content(&self, buf: &mut Buffer, inner: Rect, ctx: &QueueInput<'_>, theme: &Theme) {
         let reveal = self.reveal;
+        let (area, body) = expansion_areas(inner);
         let surface = if reveal.own == OverlayReveal::FULL && reveal.yielded() == 0 {
-            let area = Rect::new(
-                inner.x.saturating_sub(1),
-                inner.y.saturating_sub(1),
-                inner.width.saturating_add(2),
-                inner.height.saturating_add(2),
-            );
-            let body = Rect::new(
-                inner.x,
-                inner.y.saturating_add(1),
-                inner.width,
-                inner.height.saturating_sub(1),
-            );
             Some(list_expansion::begin_list(
                 buf,
                 area,
@@ -489,28 +413,35 @@ impl Overlay for QueueOverlay {
             self.render_no_matches(buf, inner, theme);
             return;
         }
+        if self.is_filtering()
+            && let Some(frame) = &self.expansion.filtered_frame
+            && frame.area == area
+        {
+            frame.content.paint_rows(buf);
+            return;
+        }
         // 视口行数 = 内区高 - 表头(边框归浮层 chrome);offset 跨帧持久 + 缓动平移。
         // 行数按过滤视图长度(而非队列全长),视口 / offset 才与实际画的行数对齐。
         let viewport = usize::from(inner.height.saturating_sub(1));
         let offset = self.list.offset(visible.len(), viewport);
-        let range = offset..offset.saturating_add(viewport).min(visible.len());
-        let (table, columns, cols) = self.table(inner, ctx, theme, range);
-        let window =
-            render_scroll_table(buf, inner, |_| table, &self.list, visible.len(), viewport);
-        if cols.thumbnails
-            && let Some(column) = columns.get(1)
-        {
-            render_table_thumbnails(
-                buf,
-                ctx.images,
-                *column,
-                window.clone().map(|view_index| {
-                    visible
-                        .get(view_index)
-                        .and_then(|&raw_index| ctx.queue.get(raw_index))
-                        .and_then(|song| song.cover_url.as_ref())
-                }),
-            );
+        let window = offset..offset.saturating_add(viewport).min(visible.len());
+        let (table, columns, cols) = self.table(inner, ctx, theme, window.clone());
+        let selected =
+            scroll::viewport::pin_cursor(self.list.sel(), offset, viewport).saturating_sub(offset);
+        StatefulWidget::render(
+            &table,
+            inner,
+            buf,
+            &mut TableState::default().with_selected(Some(selected)),
+        );
+        let column = columns.get(1).filter(|_| cols.thumbnails);
+        let covers = || {
+            window
+                .clone()
+                .map(|index| ctx.queue.get(visible.get(index)?)?.cover_url.as_ref())
+        };
+        if let Some(column) = column {
+            render_table_thumbnails(buf, ctx.images, *column, covers());
         }
         if let Some(surface) = surface {
             list_expansion::finish_list(
@@ -556,7 +487,7 @@ impl Overlay for QueueOverlay {
         self.list.clamp(visible.len());
         let len = visible.len();
         let sel = self.list.sel();
-        let raw = visible.get(sel).copied();
+        let raw = visible.get(sel);
         let response = match action {
             Action::MoveSelection(mv) => {
                 self.list.move_by(mv, len);
@@ -632,7 +563,7 @@ impl Overlay for QueueOverlay {
             // 不碰视口——视口交给渲染端 Advancing 缓动滚过去,故是「滚动到那里」而非瞬移。
             Action::JumpToCurrent => {
                 if let Some(cur) = ctx.current
-                    && let Some(view_i) = visible.iter().position(|&r| r == cur)
+                    && let Some(view_i) = visible.iter().position(|r| r == cur)
                 {
                     self.list.set_sel(view_i);
                 }
@@ -646,6 +577,85 @@ impl Overlay for QueueOverlay {
         }
         response
     }
+}
+
+impl QueueOverlay {
+    fn filtered_frame(
+        &self,
+        inner: Rect,
+        ctx: &QueueInput<'_>,
+        theme: &Theme,
+    ) -> FilteredListFrame<usize> {
+        let (area, body) = expansion_areas(inner);
+        let visible = self.visible(ctx);
+        let viewport = usize::from(body.height);
+        let offset = self.list.offset(visible.len(), viewport);
+        let window = offset..offset.saturating_add(viewport).min(visible.len());
+        let (table, columns, cols) = self.table(inner, ctx, theme, window.clone());
+        let images = columns
+            .get(1)
+            .filter(|_| cols.thumbnails)
+            .map_or_else(Vec::new, |column| {
+                crate::components::layout::shared::thumbnails::snapshot_thumbnails(
+                    ctx.images,
+                    *column,
+                    window
+                        .clone()
+                        .map(|i| ctx.queue.get(visible.get(i)?)?.cover_url.as_ref()),
+                )
+            });
+        let entries = visible
+            .iter()
+            .enumerate()
+            .filter_map(|(index, raw)| {
+                let loved = ctx.is_liked(ctx.queue.get(raw)?);
+                let playing = ctx.current == Some(raw);
+                (loved || playing).then_some(MinimapEntry {
+                    index,
+                    loved,
+                    playing,
+                })
+            })
+            .collect();
+        FilteredListFrame {
+            area,
+            body,
+            rows: window.filter_map(|i| visible.get(i)).collect(),
+            content: PreparedTable {
+                table,
+                area: inner,
+                border: Some((area, self.block(ctx, theme, true))),
+                images,
+                selected: Some(
+                    scroll::viewport::pin_cursor(self.list.sel(), offset, viewport)
+                        .saturating_sub(offset),
+                ),
+                minimap: Some(PreparedMinimap {
+                    area: Rect::new(inner.right(), inner.y, 1, inner.height),
+                    total: visible.len(),
+                    cursor: MinimapCursor::new(&self.list, visible.len(), ctx.cfg.minimap()),
+                    entries,
+                    theme: *theme,
+                }),
+            },
+        }
+    }
+}
+
+fn expansion_areas(inner: Rect) -> (Rect, Rect) {
+    let area = Rect::new(
+        inner.x.saturating_sub(1),
+        inner.y.saturating_sub(1),
+        inner.width.saturating_add(2),
+        inner.height.saturating_add(2),
+    );
+    let body = Rect::new(
+        inner.x,
+        inner.y.saturating_add(1),
+        inner.width,
+        inner.height.saturating_sub(1),
+    );
+    (area, body)
 }
 
 #[cfg(test)]
@@ -718,13 +728,13 @@ mod tests {
             let mut overlay = QueueOverlay::new(0);
             overlay.search.set_query("keep");
             let visible = overlay.visible(&crate::app::overlays::input::queue(&ctx));
-            assert_eq!(visible, vec![0, 2, 4, 6, 8, 10]);
+            assert_eq!(visible.iter().collect::<Vec<_>>(), vec![0, 2, 4, 6, 8, 10]);
 
             // 当前窗口每行:标题完整、封面身份对应过滤后的队列真实下标、缺图行留空。
             let assert_window = |offset: usize, buffer: &Buffer| -> color_eyre::Result<()> {
                 let first_song = visible
                     .get(offset)
-                    .and_then(|index| ctx.models.queue.songs.get(*index))
+                    .and_then(|index| ctx.models.queue.songs.get(index))
                     .ok_or_else(|| color_eyre::eyre::eyre!("窗口首行应在过滤视图内"))?;
                 let first_row = area.y + 1;
                 let title_x = (area.left()..area.right())
@@ -738,7 +748,7 @@ mod tests {
                         })
                     })
                     .ok_or_else(|| color_eyre::eyre::eyre!("缺少队列曲目名称"))?;
-                for (row, &raw_index) in visible.iter().skip(offset).take(viewport).enumerate() {
+                for (row, raw_index) in visible.iter().skip(offset).take(viewport).enumerate() {
                     let y = first_row + u16::try_from(row)?;
                     let song = ctx
                         .models
@@ -1019,7 +1029,10 @@ mod tests {
         ctx.models.queue.songs = named(&["alpha", "beta", "gamma", "alba"]);
         let mut o = QueueOverlay::new(0);
         o.search.set_query("al");
-        let visible = o.visible(&crate::app::overlays::input::queue(&ctx));
+        let visible = o
+            .visible(&crate::app::overlays::input::queue(&ctx))
+            .iter()
+            .collect::<Vec<_>>();
         assert_eq!(visible.len(), 2, "只 alpha/alba 命中");
         assert!(
             visible.contains(&0) && visible.contains(&3),
@@ -1155,7 +1168,9 @@ mod tests {
         let mut o = QueueOverlay::new(0);
         o.search.set_query("cry");
         assert_eq!(
-            o.visible(&crate::app::overlays::input::queue(&ctx)),
+            o.visible(&crate::app::overlays::input::queue(&ctx))
+                .iter()
+                .collect::<Vec<_>>(),
             vec![0],
             "cry 命中春日影(首字母),MyGO 落选"
         );
@@ -1172,7 +1187,9 @@ mod tests {
         let mut o = QueueOverlay::new(0);
         o.search.set_query("mayo");
         assert_eq!(
-            o.visible(&crate::app::overlays::input::queue(&ctx)),
+            o.visible(&crate::app::overlays::input::queue(&ctx))
+                .iter()
+                .collect::<Vec<_>>(),
             vec![0],
             "按别名命中,该曲进视图"
         );
@@ -1201,7 +1218,7 @@ mod tests {
         let visible = o.visible(&crate::app::overlays::input::queue(&ctx));
         let want = visible
             .iter()
-            .position(|&r| r == 3)
+            .position(|r| r == 3)
             .ok_or_else(|| color_eyre::eyre::eyre!("alba 应在过滤视图内"))?;
         o.on_action(
             Action::JumpToCurrent,

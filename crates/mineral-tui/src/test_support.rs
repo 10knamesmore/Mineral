@@ -27,7 +27,7 @@ use crate::config::TuiConfig;
 use crate::image::ImageEngine;
 use crate::render::anim::Toggle;
 use crate::render::theme::Theme;
-use crate::runtime::backend::{Backend, Completion, CompletionQueue};
+use crate::runtime::backend::{Backend, Completion, CompletionQueue, PlaybackCommand};
 use crate::runtime::state::{AppState, ArtistAlbums, LyricExtra, View};
 use crate::runtime::view_model::{CollectionTrackView, PlaylistView};
 use crate::terminal::ColorReplies;
@@ -411,51 +411,48 @@ impl Backend for TestClient {
         Some(self.playback.anchor().sample_rate_hz).filter(|rate| *rate != 0)
     }
 
-    fn pause(&self) {
+    fn playback(&self, command: PlaybackCommand) {
+        let record_songs = |operation: &'static str, songs: &[Song], context| {
+            if let Ok(mut v) = self.queue_ops.lock() {
+                v.extend(songs.iter().map(|song| (operation, song.id.qualified())));
+            }
+            if let Ok(mut v) = self.queue_contexts.lock() {
+                v.push((operation, context));
+            }
+        };
+        let operation = match command {
+            PlaybackCommand::Pause => "pause",
+            PlaybackCommand::Resume => "resume",
+            PlaybackCommand::CyclePlayMode => "cycle_play_mode",
+            PlaybackCommand::PrevOrRestart => "prev_or_restart",
+            PlaybackCommand::NextSong => "next_song",
+            PlaybackCommand::Seek(ms) => {
+                if let Ok(mut v) = self.seeks.lock() {
+                    v.push(ms);
+                }
+                return;
+            }
+            PlaybackCommand::SetVolume(pct) => {
+                if let Ok(mut v) = self.volumes.lock() {
+                    v.push(pct);
+                }
+                return;
+            }
+            PlaybackCommand::PlaySong(song) => {
+                if let Ok(mut v) = self.queue_ops.lock() {
+                    v.push(("play_song", song.id.qualified()));
+                }
+                return;
+            }
+            PlaybackCommand::InsertNext(songs, context) => {
+                return record_songs("insert_next", &songs, context);
+            }
+            PlaybackCommand::Append(songs, context) => {
+                return record_songs("append", &songs, context);
+            }
+        };
         if let Ok(mut calls) = self.playback_controls.lock() {
-            calls.push("pause");
-        }
-    }
-
-    fn resume(&self) {
-        if let Ok(mut calls) = self.playback_controls.lock() {
-            calls.push("resume");
-        }
-    }
-
-    fn seek(&self, position_ms: u64) {
-        if let Ok(mut v) = self.seeks.lock() {
-            v.push(position_ms);
-        }
-    }
-
-    fn set_volume(&self, pct: u8) {
-        if let Ok(mut v) = self.volumes.lock() {
-            v.push(pct);
-        }
-    }
-
-    fn cycle_play_mode(&self) {
-        if let Ok(mut calls) = self.playback_controls.lock() {
-            calls.push("cycle_play_mode");
-        }
-    }
-
-    fn prev_or_restart(&self) {
-        if let Ok(mut calls) = self.playback_controls.lock() {
-            calls.push("prev_or_restart");
-        }
-    }
-
-    fn next_song(&self) {
-        if let Ok(mut calls) = self.playback_controls.lock() {
-            calls.push("next_song");
-        }
-    }
-
-    fn play_song(&self, song: Song) {
-        if let Ok(mut v) = self.queue_ops.lock() {
-            v.push(("play_song", song.id.qualified()));
+            calls.push(operation);
         }
     }
 
@@ -485,28 +482,6 @@ impl Backend for TestClient {
             },
         };
         self.completions.push(Completion::PlayQueue(outcome));
-    }
-
-    fn queue_insert_next(&self, songs: Vec<Song>, context: QueueContextWire) {
-        if let Ok(mut v) = self.queue_ops.lock() {
-            v.extend(
-                songs
-                    .iter()
-                    .map(|song| ("insert_next", song.id.qualified())),
-            );
-        }
-        if let Ok(mut v) = self.queue_contexts.lock() {
-            v.push(("insert_next", context));
-        }
-    }
-
-    fn queue_append(&self, songs: Vec<Song>, context: QueueContextWire) {
-        if let Ok(mut v) = self.queue_ops.lock() {
-            v.extend(songs.iter().map(|song| ("append", song.id.qualified())));
-        }
-        if let Ok(mut v) = self.queue_contexts.lock() {
-            v.push(("append", context));
-        }
     }
 
     fn queue_edit(&self, op: QueueOp) {
@@ -547,12 +522,18 @@ impl Backend for TestClient {
 
     fn toggle_love(&self, song: Song) {
         if let Ok(mut requests) = self.love_requests.lock() {
-            requests.push(song.clone());
+            let song_id = song.id.clone();
+            let loved = requests
+                .iter()
+                .filter(|s| s.id == song_id)
+                .count()
+                .is_multiple_of(2);
+            requests.push(song);
+            self.completions.push(Completion::Love {
+                song_id,
+                outcome: Outcome::Applied(loved),
+            });
         }
-        self.completions.push(Completion::Love {
-            song_id: song.id.clone(),
-            outcome: Outcome::Applied(false),
-        });
     }
 
     fn request_song_stats(&self, id: SongId) {

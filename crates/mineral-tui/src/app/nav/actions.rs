@@ -7,12 +7,9 @@
 
 use std::time::Instant;
 
-use crate::runtime::collection::{CollectionGroup, CollectionRef};
-use crate::runtime::prefetch::request_playlist;
+use crate::runtime::collection::CollectionRef;
 use crossterm::event::{KeyCode, KeyEvent};
-use mineral_model::{PlaylistId, Song};
-use mineral_protocol::SubscriptionDemand;
-use mineral_task::Priority;
+use mineral_model::Song;
 
 use crate::render::anim::ticks16_from_ms;
 use crate::runtime::action::{Action, ScrollStep, SelectionMove};
@@ -48,9 +45,6 @@ pub(crate) enum BrowseEffect {
 
     /// 把当前 track_pos 记忆表落盘(persist 档;表本身已在 Browse 内更新)。
     PersistTrackPos,
-
-    /// 进搜索态时补拉这些歌单的曲目(Background 优先级);落地时提任务 + 标记已请求。
-    SubmitDeepSearch(Vec<PlaylistId>),
 
     /// 非 Browse 自管的动词回落全局 dispatch(transport / 菜单 / 全屏切换等)。
     Dispatch(Action),
@@ -170,7 +164,7 @@ impl BrowsePage {
         BrowseEffect::None
     }
 
-    /// 进入搜索输入态并清词;全屏态屏蔽(屏上无列表可滤)。同时吐出待补拉歌单(深度搜索数据保障)。
+    /// 进入搜索输入态并清词；输入查询后由预取入口补齐深度搜索数据。
     fn enter_search(&mut self, model: BrowseModel<'_>) -> BrowseEffect {
         if self.fullscreen.on() || self.collections.choosing_type() {
             return BrowseEffect::None;
@@ -180,35 +174,7 @@ impl BrowsePage {
             View::Collections => self.collections.set_typing(true),
             View::Tracks => self.tracks.set_typing(true),
         }
-        let pending = self.deep_search_pending(model);
-        if pending.is_empty() {
-            BrowseEffect::None
-        } else {
-            BrowseEffect::SubmitDeepSearch(pending)
-        }
-    }
-
-    /// 深度搜索数据保障:Playlists 视图 + deep 开启时,列出所有未拉取 / 未请求的歌单(待补拉);
-    /// 非该状态返回空；落地端交给统一提交层并去重，容量不足由提交层重试。
-    fn deep_search_pending(&self, model: BrowseModel<'_>) -> Vec<PlaylistId> {
-        if self.view != View::Collections
-            || self.collections.group() != CollectionGroup::Playlists
-            || !*model.cfg.search().deep().enabled()
-        {
-            return Vec::new();
-        }
-        model
-            .library
-            .playlists
-            .iter()
-            .map(|p| &p.data.id)
-            .filter(|id| {
-                model
-                    .library
-                    .needs_playlist(id, SubscriptionDemand::Complete, true)
-            })
-            .cloned()
-            .collect()
+        BrowseEffect::None
     }
 
     /// 页面将输入交给当前列表，列表自己更新过滤词、光标和展开动画。
@@ -255,7 +221,7 @@ impl BrowsePage {
                 let rows = self.collections.rows(model.library);
                 let Some(target_id) = rows
                     .get(self.collections.scroll().sel())
-                    .map(|item| item.id())
+                    .map(CollectionRef::id)
                 else {
                     return BrowseEffect::None;
                 };
@@ -477,29 +443,6 @@ impl App {
             BrowseEffect::PersistTrackPos => self
                 .ui_prefs
                 .save_track_positions(&self.state.ui.browse.nav.track_pos),
-            BrowseEffect::SubmitDeepSearch(ids) => {
-                let selected = self
-                    .state
-                    .selected_playlist_in_list()
-                    .map(|playlist| playlist.data.id.clone());
-                for id in ids {
-                    let priority = if selected.as_ref() == Some(&id) {
-                        Priority::User
-                    } else {
-                        Priority::Background
-                    };
-                    if let Err(error) = request_playlist(
-                        self.client.as_ref(),
-                        &mut self.state.models.library,
-                        id,
-                        SubscriptionDemand::Complete,
-                        priority,
-                    ) {
-                        self.report_submit_error(error);
-                        break;
-                    }
-                }
-            }
             BrowseEffect::Dispatch(action) => self.dispatch(action),
             BrowseEffect::None => {}
         }
@@ -1093,12 +1036,18 @@ mod tests {
         Ok(())
     }
 
-    /// 深度搜索数据保障:Playlists 视图按 `/`,所有未缓存歌单的 PlaylistDetail 一次性
-    /// 提交;再次进搜索态不重复提交(`tracks_requested` 去重);Library 视图按 `/` 不提交。
+    /// 非空查询逐步补齐歌单；再次搜索不重复提交，曲目页不触发补齐。
     #[test]
-    fn slash_in_playlists_requests_uncached_tracks() -> color_eyre::Result<()> {
+    fn playlist_filter_requests_uncached_tracks() -> color_eyre::Result<()> {
         let (mut app, submitted) = crate::test_support::app_with_playlists_probed()?;
+        let advance = |app: &mut App| {
+            crate::runtime::prefetch::tick(&mut app.state, app.client.as_ref(), Vec::new())
+        };
         press(&mut app, KeyCode::Char('/'));
+        press(&mut app, KeyCode::Char('a'));
+        for _ in 0..3 {
+            advance(&mut app);
+        }
         {
             let tasks = submitted
                 .advances
@@ -1114,6 +1063,8 @@ mod tests {
         // 退出搜索再进:tracks_requested 已记录,不重复提交。
         press(&mut app, KeyCode::Esc);
         press(&mut app, KeyCode::Char('/'));
+        press(&mut app, KeyCode::Char('a'));
+        advance(&mut app);
         {
             let tasks = submitted
                 .advances
@@ -1133,11 +1084,20 @@ mod tests {
             Some(PlaylistId::new(SourceKind::NETEASE, "p1").into());
         app.state.models.library.tracks_requested.clear();
         press(&mut app, KeyCode::Char('/'));
+        press(&mut app, KeyCode::Char('a'));
+        advance(&mut app);
         let tasks = submitted
             .advances
             .lock()
             .map_err(|e| color_eyre::eyre::eyre!("探针锁中毒: {e}"))?;
-        assert_eq!(tasks.len(), 3, "Library 视图进搜索态不应提交补拉");
+        assert_eq!(
+            tasks
+                .iter()
+                .filter(|request| request.demand == SubscriptionDemand::Complete)
+                .count(),
+            3,
+            "Library 视图进搜索态不应提交补拉"
+        );
         Ok(())
     }
 
@@ -1160,6 +1120,8 @@ mod tests {
             .library
             .request_playlist(id.clone(), SubscriptionDemand::Next);
         press(&mut app, KeyCode::Char('/'));
+        press(&mut app, KeyCode::Char('a'));
+        crate::runtime::prefetch::tick(&mut app.state, app.client.as_ref(), Vec::new());
         let tasks = submitted
             .advances
             .lock()

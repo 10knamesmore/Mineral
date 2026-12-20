@@ -1128,9 +1128,8 @@ mod tests {
         press(&mut app, KeyCode::Char('o'));
         press(&mut app, KeyCode::Char('n'));
         let key = DetailFetch::PlaylistDetail(PlaylistId::new(SourceKind::NETEASE, "p1"));
-        assert_eq!(
-            app.pending_container.get(&key),
-            Some(&crate::player_actions::PlayMode::InsertNext),
+        assert!(
+            matches!(app.pending_playback.front(), Some(crate::player_actions::PlaybackIntent::Container(fetch, crate::player_actions::PlayMode::InsertNext)) if *fetch == key),
             "playlists o→n 登记整单按序插播意图"
         );
         Ok(())

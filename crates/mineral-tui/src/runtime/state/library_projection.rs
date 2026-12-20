@@ -1,7 +1,7 @@
 //! 歌单曲目的用户数据装饰、延迟光标恢复与当前浏览列表投影。
 
 use crate::runtime::collection::{CollectionGroup, CollectionId, CollectionRef};
-use mineral_model::{Song, SourceKind};
+use mineral_model::{Song, SongId, SourceKind};
 
 use crate::runtime::view_model::{CollectionTrackData, CollectionTrackView, PlaylistView};
 
@@ -23,75 +23,80 @@ pub(super) struct CollectionListPosition {
 #[derive(Default)]
 pub(crate) struct LibraryUpdate {
     /// 首次曲库变化前的选择；没有曲库变化则不更新列表。
-    positions: Option<[CollectionListPosition; 2]>,
+    playlists: Option<CollectionListPosition>,
+    albums: Option<CollectionListPosition>,
 }
 
 impl LibraryUpdate {
     /// 首次修改曲库前记录选择，后续事件复用同一身份与屏上位置。
     pub(crate) fn record(&mut self, state: &AppState) {
-        self.positions
-            .get_or_insert_with(|| state.collection_list_position());
+        self.record_group(state, CollectionGroup::Playlists);
+        self.record_group(state, CollectionGroup::Albums);
+    }
+
+    pub(crate) fn record_group(&mut self, state: &AppState, group: CollectionGroup) {
+        let position = match group {
+            CollectionGroup::Playlists => &mut self.playlists,
+            CollectionGroup::Albums => &mut self.albums,
+        };
+        position.get_or_insert_with(|| {
+            let lists = &state.ui.browse.collections;
+            let scroll = lists.scroll_for(group);
+            CollectionListPosition {
+                group,
+                collection: lists
+                    .items(&state.models.library, group)
+                    .get(scroll.sel())
+                    .map(CollectionRef::id),
+                screen_row: scroll.sel().saturating_sub(scroll.scroll_target()),
+            }
+        });
     }
 
     /// 数据全部应用后，更新搜索投影并恢复两种列表的位置。
     pub(crate) fn finish(self, state: &mut AppState) {
-        if let Some(positions) = self.positions {
-            state.refresh_collection_lists();
-            state.restore_collection_list_position(positions);
+        for position in [self.playlists, self.albums].into_iter().flatten() {
+            state
+                .ui
+                .browse
+                .collections
+                .refresh(&state.models.library, &state.cfg, position.group);
+            state.restore_collection_list_position(position);
         }
     }
 }
 
 impl AppState {
-    /// 输入以外的曲库或配置变化，在读取列表前显式提交搜索投影。
+    #[cfg(test)]
     pub(crate) fn refresh_collection_lists(&mut self) {
-        self.ui
-            .browse
-            .collections
-            .refresh(&self.models.library, &self.cfg);
-    }
-
-    /// 在更新任何曲库数据前记录两种类型的选择。
-    pub(super) fn collection_list_position(&self) -> [CollectionListPosition; 2] {
-        let lists = &self.ui.browse.collections;
-        [CollectionGroup::Playlists, CollectionGroup::Albums].map(|group| {
-            let scroll = lists.scroll_for(group);
-            CollectionListPosition {
-                group,
-                collection: lists
-                    .items(&self.models.library, group)
-                    .get(scroll.sel())
-                    .map(|item| item.id()),
-                screen_row: scroll.sel().saturating_sub(scroll.scroll_target()),
-            }
-        })
+        for group in [CollectionGroup::Playlists, CollectionGroup::Albums] {
+            self.ui
+                .browse
+                .collections
+                .refresh(&self.models.library, &self.cfg, group);
+        }
     }
 
     /// 两种列表各自按身份恢复，目标被删除时回到该列表开头。
-    pub(super) fn restore_collection_list_position(
-        &mut self,
-        positions: [CollectionListPosition; 2],
-    ) {
-        for position in positions {
-            let resolved = position.collection.and_then(|id| {
+    pub(super) fn restore_collection_list_position(&mut self, position: CollectionListPosition) {
+        let resolved = position.collection.and_then(|id| {
+            self.ui
+                .browse
+                .collections
+                .items(&self.models.library, position.group)
+                .iter()
+                .position(|item| item.id() == id)
+        });
+        if let Some(index) = resolved {
+            if index != self.ui.browse.collections.scroll_for(position.group).sel() {
+                mineral_log::debug!(target: "tui", group = position.group.label(), selection = index, screen_row = position.screen_row, "retain collection selection after library update");
                 self.ui
                     .browse
                     .collections
-                    .items(&self.models.library, position.group)
-                    .iter()
-                    .position(|item| item.id() == id)
-            });
-            if let Some(index) = resolved {
-                if index != self.ui.browse.collections.scroll_for(position.group).sel() {
-                    mineral_log::debug!(target: "tui", group = position.group.label(), selection = index, screen_row = position.screen_row, "retain collection selection after library update");
-                    self.ui
-                        .browse
-                        .collections
-                        .place_in(position.group, index, position.screen_row);
-                }
-            } else {
-                self.ui.browse.collections.place_in(position.group, 0, 0);
+                    .place_in(position.group, index, position.screen_row);
             }
+        } else {
+            self.ui.browse.collections.place_in(position.group, 0, 0);
         }
     }
 
@@ -201,24 +206,18 @@ impl AppState {
             .is_some_and(|s| s.contains(&song.id))
     }
 
-    /// 本地乐观切换一首歌的喜欢态(翻转 `library.liked_ids` 并重装该源曲目)。
-    ///
-    /// 不等 server 确认——按键即时反馈;真实持久化由 `client.toggle_love` 触发,
-    /// 失败由下次 `LikedSongIdsFetched` fetch 纠正。
-    ///
-    /// # Params:
-    ///   - `song`: 目标歌曲
-    pub fn toggle_loved_local(&mut self, song: &Song) {
-        let set = self
-            .models
-            .library
-            .liked_ids
-            .entry(song.source())
-            .or_default();
-        if !set.remove(&song.id) {
-            set.insert(song.id.clone());
+    /// 回执和整源推送可能先后到达，同一结论只更新一次装饰。
+    pub(crate) fn apply_loved(&mut self, id: SongId, loved: bool) {
+        let source = id.namespace();
+        let set = self.models.library.liked_ids.entry(source).or_default();
+        let changed = if loved {
+            set.insert(id)
+        } else {
+            set.remove(&id)
+        };
+        if changed {
+            self.redecorate_for_source(source);
         }
-        self.redecorate_for_source(song.source());
     }
 
     /// 某个 channel 的 user-data 到位 / 变化时,把 `library.tracks` 里属于该 source

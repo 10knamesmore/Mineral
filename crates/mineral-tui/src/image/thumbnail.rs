@@ -1,4 +1,4 @@
-//! 名称前的 Kitty 行内封面：复用半径预取的低清像素，不从可见行发起下载或完整解码。
+//! Kitty 行内封面只为稳定窗口内已登记来源的行请求低清像素。
 
 use std::sync::Arc;
 
@@ -9,7 +9,7 @@ use ratatui::layout::Rect;
 
 use super::encode::{EncodeIdentity, EncodeInput, EncodeRequest};
 use super::graphics::GraphicsProtocol;
-use super::key::TerminalImageKey;
+use super::key::{PreviewTarget, TerminalImageKey};
 use super::kitty::KittyImageHandle;
 use super::{ImageEngine, ImageRenderPhase};
 
@@ -88,7 +88,7 @@ impl ImageEngine {
         }
     }
 
-    /// 协调行内封面的成品需求；下载仍由预取策略决定。
+    /// 为可见行复用现有像素，缺失时按缩略图尺寸请求。
     pub(crate) fn prepare_thumbnail(
         &mut self,
         url: Option<&MediaUrl>,
@@ -98,7 +98,6 @@ impl ImageEngine {
         if !self.supports_thumbnails() || area.width == 0 || area.height != 1 {
             return;
         }
-        self.observe_thumbnail_target();
         let Some(url) = url else {
             return;
         };
@@ -113,6 +112,7 @@ impl ImageEngine {
         }
         self.preview_images.observe(&key);
         let Some(input) = self.encode_input(&key) else {
+            self.request_preview(url, PreviewTarget::thumbnail());
             return;
         };
         let identity = EncodeIdentity { key, input };
