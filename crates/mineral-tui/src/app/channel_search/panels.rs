@@ -3,16 +3,20 @@
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent};
-use mineral_model::{Album, Song};
+use mineral_model::Song;
+use mineral_protocol::QueueContextWire;
 use mineral_task::SearchPayload;
+use ratatui::layout::{Margin, Rect};
 
+use super::{EntityRef, SearchCtx, SearchEffect, SearchFocus, SearchPage};
+use crate::app::menus::row_anchor;
 use crate::app::page::Page;
+use crate::components::layout::search::detail::detail_list_area;
+use crate::components::layout::shared::compute::Areas;
 use crate::runtime::action::{Action, ScrollStep, SelectionMove};
 use crate::runtime::keymap::chord_from_event;
 use crate::runtime::scroll::viewport::step_delta;
-use crate::runtime::state::{ArtistSection, DetailData, EntityRef, SearchFocus, SearchPage};
-
-use super::{SearchCtx, SearchEffect};
+use crate::runtime::state::LibraryData;
 
 impl Page for SearchPage {
     type Effect = SearchEffect;
@@ -42,10 +46,10 @@ impl SearchPage {
             return SearchEffect::None;
         }
         match chord_from_event(key).and_then(|chord| ctx.keymap.lookup(chord)) {
-            Some(Action::MoveSelection(mv)) => {
-                self.move_search_panel(mv, *ctx.behavior.search_prefetch_rows())
+            Some(Action::MoveSelection(mv)) => self.move_search_panel(mv, ctx),
+            Some(Action::ActivateSelection) => {
+                self.activate_search_panel(ctx.sweep_ticks, ctx.library)
             }
-            Some(Action::ActivateSelection) => self.activate_search_panel(ctx.sweep_ticks),
             Some(Action::DrillIntoSelection) => {
                 self.drill_search_panel(ctx.sweep_ticks);
                 SearchEffect::None
@@ -54,8 +58,8 @@ impl SearchPage {
                 self.cycle_detail_section(ctx.sweep_ticks);
                 SearchEffect::None
             }
-            Some(Action::DownloadSelection) => self.download_selected_song(),
-            Some(Action::Scroll(step)) => self.scroll_search_panel(step, ctx.behavior),
+            Some(Action::DownloadSelection) => self.download_selected_song(ctx.library),
+            Some(Action::Scroll(step)) => self.scroll_search_panel(step, ctx),
             Some(Action::EnterSearch) => {
                 mineral_log::debug!(
                     target: "tui",
@@ -75,8 +79,8 @@ impl SearchPage {
     }
 
     /// 把 Search 当前光标行转换成单曲下载意图；容器行没有对应下载语义时为空操作。
-    fn download_selected_song(&self) -> SearchEffect {
-        match self.selected_entity() {
+    fn download_selected_song(&self, library: &LibraryData) -> SearchEffect {
+        match self.selected_entity(library) {
             Some(EntityRef::Song(song)) => SearchEffect::Download(song),
             Some(EntityRef::Album(_) | EntityRef::Artist(_) | EntityRef::Playlist(_)) | None => {
                 SearchEffect::None
@@ -85,7 +89,7 @@ impl SearchPage {
     }
 
     /// 返回 Search 当前面板光标指向的实体；prompt 焦点、数据未到或光标越界时为 `None`。
-    pub(crate) fn selected_entity(&self) -> Option<EntityRef> {
+    pub(crate) fn selected_entity(&self, library: &LibraryData) -> Option<EntityRef> {
         match self.focus {
             SearchFocus::Results => self
                 .active_results()
@@ -93,61 +97,76 @@ impl SearchPage {
             SearchFocus::Detail => self
                 .active_results()
                 .and_then(|results| results.detail.current())
-                .and_then(crate::runtime::state::DetailFrame::row_entity),
+                .and_then(|frame| frame.row_entity(library)),
             SearchFocus::Prompt => None,
         }
     }
 
-    /// 面板前进一格(results → detail;detail 已是最右,无操作)。`activate` 绑定触发。
-    fn focus_search_panel_forward(&mut self) {
-        if self.focus == SearchFocus::Results {
-            self.set_focus(SearchFocus::Detail);
-        }
-    }
-
-    /// 移动当前面板的列表光标；结果列与艺人专辑列表近底时预取各自的下一页。
-    ///
-    /// # Params:
-    ///   - `mv`: 选择移动
-    ///   - `prefetch_rows`: 列表预取触发半径(`behavior.search_prefetch_rows`)
-    fn move_search_panel(&mut self, mv: SelectionMove, prefetch_rows: u16) -> SearchEffect {
+    /// 行级菜单和面板导航读取同一列表与选中位置。
+    pub(in crate::app) fn menu_anchor(&self, areas: &Areas, library: &LibraryData) -> Option<Rect> {
+        let results = self.active_results()?;
+        let border = Margin::new(1, 1);
         match self.focus {
-            SearchFocus::Results => self.move_search_result_sel(mv, prefetch_rows),
-            SearchFocus::Detail => self.move_detail_list_sel(mv, prefetch_rows),
-            SearchFocus::Prompt => SearchEffect::None,
+            SearchFocus::Results => Some(row_anchor(
+                areas.left.inner(border),
+                results.list(),
+                results.len(),
+            )),
+            SearchFocus::Detail => {
+                let frame = results.detail.current()?;
+                let area = detail_list_area(areas.right?.inner(border), frame.has_section_tabs());
+                Some(row_anchor(area, frame.list(), frame.list_len(library)))
+            }
+            SearchFocus::Prompt => None,
         }
     }
 
-    /// 移动详情光标并钳在当前列表内；Albums 区近底时登记该艺人的待收取页。
-    fn move_detail_list_sel(&mut self, mv: SelectionMove, prefetch_rows: u16) -> SearchEffect {
+    /// 结果和艺人专辑共用近底触发条件。即使光标已在末行，再次导航也可重试失败的批次。
+    fn move_search_panel(&mut self, mv: SelectionMove, ctx: SearchCtx<'_>) -> SearchEffect {
         self.last_sel_change = Instant::now();
-        let Some(kr) = self.active_results_mut() else {
+        let focus = self.focus;
+        let Some(session) = self.current_mut() else {
             return SearchEffect::None;
         };
-        let Some(frame) = kr.detail.current_mut() else {
+        let has_query = !session.query().is_empty();
+        let Some(results) = session.kind_results_mut() else {
             return SearchEffect::None;
         };
-        let len = frame.list_len();
-        frame.list_mut().move_by(mv, len);
-        let rows_to_bottom = len.saturating_sub(1).saturating_sub(frame.list().sel());
-        if rows_to_bottom > usize::from(prefetch_rows) {
-            return SearchEffect::None;
+        let near_bottom = |len: usize, sel: usize| {
+            len.saturating_sub(1).saturating_sub(sel)
+                <= usize::from(*ctx.behavior.search_prefetch_rows())
+        };
+        match focus {
+            SearchFocus::Results => {
+                results.move_by(mv);
+                results.locate_cached_song(ctx.library);
+                if has_query
+                    && near_bottom(results.len(), results.sel())
+                    && let Some(batch) = results.next_batch()
+                {
+                    return SearchEffect::Read(batch);
+                }
+            }
+            SearchFocus::Detail => {
+                if let Some(frame) = results.detail.current_mut() {
+                    let len = frame.list_len(ctx.library);
+                    frame.list_mut().move_by(mv, len);
+                    if near_bottom(len, frame.list().sel())
+                        && let Some((id, batch)) = frame.request_artist_albums_page()
+                    {
+                        return SearchEffect::FetchArtistAlbums { id, batch };
+                    }
+                }
+            }
+            SearchFocus::Prompt => {}
         }
-        frame
-            .request_artist_albums_page()
-            .map_or(SearchEffect::None, |(id, batch)| {
-                SearchEffect::FetchArtistAlbums { id, batch }
-            })
+        SearchEffect::None
     }
 
     /// 按配置步长移动结果光标或滚动详情简介。结果沿用列表移动的边界钳制、详情复位和
     /// 分页预取，视口由渲染端按 scrolloff 跟随；详情简介上界由渲染端按折行高度钳制。
-    fn scroll_search_panel(
-        &mut self,
-        step: ScrollStep,
-        behavior: &crate::config::BehaviorConfig,
-    ) -> SearchEffect {
-        let delta = step_delta(step, behavior);
+    fn scroll_search_panel(&mut self, step: ScrollStep, ctx: SearchCtx<'_>) -> SearchEffect {
+        let delta = step_delta(step, ctx.behavior);
         mineral_log::debug!(
             target: "tui",
             focus = ?self.focus,
@@ -162,7 +181,7 @@ impl SearchPage {
                 } else {
                     SelectionMove::Up(rows)
                 };
-                self.move_search_result_sel(movement, *behavior.search_prefetch_rows())
+                self.move_search_panel(movement, ctx)
             }
             SearchFocus::Detail => {
                 if let Some(frame) = self
@@ -177,143 +196,73 @@ impl SearchPage {
         }
     }
 
-    /// 面板激活(`activate`):results → 按实体做主事(song 播 / 容器开 detail);
-    /// detail → 下钻专辑 / 替换队列播放选中曲。
-    fn activate_search_panel(&mut self, sweep_ticks: u16) -> SearchEffect {
-        match self.focus {
-            SearchFocus::Results => self.activate_search_result(),
-            SearchFocus::Detail => self.activate_detail_item(sweep_ticks),
-            SearchFocus::Prompt => SearchEffect::None,
-        }
-    }
-
-    /// 结果列 activate:选中行是 song(叶子)→ 替换队列播放(队列=整列结果);
-    /// album/artist/playlist(容器)→ 进 detail 面板浏览(纯状态,无副作用)。
-    fn activate_search_result(&mut self) -> SearchEffect {
-        match self.result_play_target() {
-            Some((queue, target)) => SearchEffect::PlayQueue {
+    /// 歌曲起播当前列表，其余实体沿用下钻动作。
+    fn activate_search_panel(&mut self, sweep_ticks: u16, library: &LibraryData) -> SearchEffect {
+        match self.play_target(library) {
+            Some((queue, target, context)) => SearchEffect::PlayQueue {
                 queue,
                 target,
-                context: self.search_context(),
+                context,
             },
             None => {
-                self.focus_search_panel_forward();
+                self.drill_search_panel(sweep_ticks);
                 SearchEffect::None
             }
         }
     }
 
-    /// 顶层搜索结果起播的队列语境(埋点:Search{query},取 active session 查询词)。
-    pub(crate) fn search_context(&self) -> mineral_protocol::QueueContextWire {
-        let query = self
-            .current()
-            .map(|s| s.query().to_owned())
-            .unwrap_or_default();
-        mineral_protocol::QueueContextWire::Search { query }
-    }
-
-    /// detail 面板起播的队列语境:当前帧定出容器身份(专辑 / artist / 歌单)则报它,否则回落搜索词。
-    pub(crate) fn detail_context(&self) -> mineral_protocol::QueueContextWire {
-        self.active_results()
-            .and_then(|kr| kr.detail.current())
-            .and_then(crate::runtime::state::DetailFrame::play_context)
-            .unwrap_or_else(|| self.search_context())
-    }
-
-    /// 结果列选中行若是 song,给出(整列队列, exact target);非 song 结果(容器)→ `None`。
-    fn result_play_target(&self) -> Option<(Vec<Song>, usize)> {
-        let kr = self.active_results()?;
-        let SearchPayload::Songs(songs) = &kr.results else {
-            return None;
+    /// 直接起播和菜单共用队列顺序、选中位置与来源语境。
+    pub(in crate::app) fn play_target(
+        &self,
+        library: &LibraryData,
+    ) -> Option<(Vec<Song>, usize, QueueContextWire)> {
+        let session = self.current()?;
+        let results = session.kind_results()?;
+        let search = || QueueContextWire::Search {
+            query: session.query().to_owned(),
         };
-        let target = kr.sel();
-        songs.get(target)?;
-        Some((songs.clone(), target))
+        match self.focus {
+            SearchFocus::Results => {
+                let SearchPayload::Songs(songs) = &results.results else {
+                    return None;
+                };
+                songs.get(results.sel())?;
+                Some((songs.clone(), results.sel(), search()))
+            }
+            SearchFocus::Detail => {
+                let frame = results.detail.current()?;
+                let songs = frame.song_list(library);
+                let target = frame.list().sel();
+                songs.get(target)?;
+                Some((
+                    songs,
+                    target,
+                    frame.play_context(library).unwrap_or_else(search),
+                ))
+            }
+            SearchFocus::Prompt => None,
+        }
     }
 
     /// 面板下探(`drill_into`):results → 进 detail(song 进其专辑、容器进详情);
     /// detail → 下钻选中专辑(artist 专辑区;曲目是叶子,无可下钻)。纯状态,无副作用。
     fn drill_search_panel(&mut self, sweep_ticks: u16) {
         match self.focus {
-            SearchFocus::Results => self.focus_search_panel_forward(),
-            SearchFocus::Detail => self.drill_detail_item(sweep_ticks),
-            SearchFocus::Prompt => {}
-        }
-    }
-
-    /// detail 下探:只取「下钻专辑」那支(artist 专辑区选中专辑 push 帧),曲目是叶子无操作。
-    /// 复用 [`Self::detail_activate_action`] 的判定,与 `activate` 同源——activate 接 Drill+Play、
-    /// drill 只接 Drill。
-    fn drill_detail_item(&mut self, sweep_ticks: u16) {
-        if let DetailActivate::Drill(album) = self.detail_activate_action()
-            && let Some(kr) = self.active_results_mut()
-        {
-            kr.detail.push(EntityRef::Album(album), sweep_ticks);
-            self.last_sel_change = Instant::now();
-        }
-    }
-
-    /// detail 激活:artist 专辑区选中 album → push 下钻帧(纯状态);其余列表选中 song → 替换队列播放。
-    fn activate_detail_item(&mut self, sweep_ticks: u16) -> SearchEffect {
-        match self.detail_activate_action() {
-            DetailActivate::Drill(album) => {
-                if let Some(kr) = self.active_results_mut() {
-                    kr.detail.push(EntityRef::Album(album), sweep_ticks);
+            SearchFocus::Results => self.set_focus(SearchFocus::Detail),
+            SearchFocus::Detail => {
+                if let Some(results) = self.active_results_mut()
+                    && let Some(frame) = results.detail.current()
+                    && let Some(album) = frame
+                        .current_album_list()
+                        .and_then(|albums| albums.items().get(frame.list().sel()))
+                {
+                    results
+                        .detail
+                        .push(EntityRef::Album(Box::new(album.clone())), sweep_ticks);
                     self.last_sel_change = Instant::now();
                 }
-                SearchEffect::None
             }
-            DetailActivate::Play { queue, target } => SearchEffect::PlayQueue {
-                queue,
-                target,
-                context: self.detail_context(),
-            },
-            DetailActivate::None => SearchEffect::None,
-        }
-    }
-
-    /// 读当前 detail 帧 + 选中项,定出激活动作(纯读,不改状态)。
-    fn detail_activate_action(&self) -> DetailActivate {
-        let Some(frame) = self.active_results().and_then(|kr| kr.detail.current()) else {
-            return DetailActivate::None;
-        };
-        match (&frame.entity, frame.section, &frame.data) {
-            // artist 专辑区:选中专辑 → 下钻。
-            (
-                EntityRef::Artist(_),
-                ArtistSection::Albums,
-                Some(DetailData::Artist {
-                    albums: Some(albs), ..
-                }),
-            ) => albs
-                .items()
-                .get(frame.list().sel())
-                .map_or(DetailActivate::None, |a| {
-                    DetailActivate::Drill(Box::new(a.clone()))
-                }),
-            // artist 热门曲:选中曲 → 播放。
-            (
-                EntityRef::Artist(_),
-                ArtistSection::Hot,
-                Some(DetailData::Artist {
-                    detail: Some(a), ..
-                }),
-            ) => play_from(a.songs.clone(), frame.list().sel()),
-            // 专辑详情(专辑帧 / 歌曲帧看所属专辑)曲目 → 播放。
-            (_, _, Some(DetailData::Album(album))) => play_from(
-                album
-                    .tracks
-                    .iter()
-                    .map(|track| track.song.clone())
-                    .collect(),
-                frame.list().sel(),
-            ),
-            // 曲目列表(歌单帧)→ 播放。
-            (_, _, Some(DetailData::PlaylistEntries(entries))) => play_from(
-                entries.iter().map(|entry| entry.song.clone()).collect(),
-                frame.list().sel(),
-            ),
-            _ => DetailActivate::None,
+            SearchFocus::Prompt => {}
         }
     }
 
@@ -352,87 +301,6 @@ impl SearchPage {
             frame.cycle_section(sweep_ticks);
         }
     }
-
-    /// 按一次 [`SelectionMove`] 移动当前会话结果列光标(钳首 / 末行),移动后按预取半径判是否
-    /// 续拉下一页(回传 [`SearchEffect::FetchMore`])。
-    ///
-    /// # Params:
-    ///   - `mv`: 选择移动
-    ///   - `prefetch_rows`: 预取触发半径(光标距已加载末行 ≤ 此值且未榨干即预取)
-    fn move_search_result_sel(&mut self, mv: SelectionMove, prefetch_rows: u16) -> SearchEffect {
-        self.last_sel_change = Instant::now();
-        let Some(kr) = self.active_results_mut() else {
-            return SearchEffect::None;
-        };
-        let last = kr.len().saturating_sub(1);
-        let next = match mv {
-            SelectionMove::Down(n) => kr.sel().saturating_add(n).min(last),
-            SelectionMove::Up(n) => kr.sel().saturating_sub(n),
-            SelectionMove::First => 0,
-            SelectionMove::Last => last,
-        };
-        // set_sel 内联 detail 复位(真移动才复位、钳制不动则保留下钻栈)。
-        kr.set_sel(next);
-        let rows_to_bottom = last.saturating_sub(kr.sel());
-        if rows_to_bottom > usize::from(prefetch_rows) {
-            return SearchEffect::None;
-        }
-        self.fetch_more_effect()
-    }
-
-    /// 生成当前桶的续读意图；提交成功后才登记待收取批次。
-    fn fetch_more_effect(&mut self) -> SearchEffect {
-        let Some(source) = self.source else {
-            return SearchEffect::None;
-        };
-        let Some(session) = self.current_mut() else {
-            return SearchEffect::None;
-        };
-        if session.query().is_empty() {
-            return SearchEffect::None;
-        }
-        let Some(results) = session.kind_results_mut() else {
-            return SearchEffect::None;
-        };
-        let Some(batch) = results.next_batch() else {
-            return SearchEffect::None;
-        };
-        SearchEffect::FetchMore {
-            source,
-            kind: session.kind,
-            query: session.query().to_owned(),
-            batch,
-        }
-    }
-}
-
-/// detail 焦点 activate 的动作:下钻一张专辑、或替换队列播放选中曲。
-enum DetailActivate {
-    /// artist 专辑区选中专辑 → push 下钻帧。
-    Drill(Box<Album>),
-
-    /// 列表选中曲 → 替换队列播放(队列 = 整个列表,起播 = 选中曲)。
-    Play {
-        /// 替换进播放队列的曲目(整列表)。
-        queue: Vec<Song>,
-
-        /// `queue` 内的 0-based exact target coordinate。
-        target: usize,
-    },
-
-    /// 无可激活项(列表空 / 数据未到)。
-    None,
-}
-
-/// 从列表第 `sel` 首构造「替换队列播放」动作(队列 = 整个列表);越界为 None。
-fn play_from(songs: Vec<Song>, target: usize) -> DetailActivate {
-    if songs.get(target).is_none() {
-        return DetailActivate::None;
-    }
-    DetailActivate::Play {
-        queue: songs,
-        target,
-    }
 }
 
 #[cfg(test)]
@@ -440,10 +308,10 @@ mod tests {
     use mineral_model::{AlbumId, SearchKind, SourceKind};
     use mineral_task::{SearchPayload, TaskEvent};
 
-    use super::DetailActivate;
+    use super::SearchEffect;
     use crate::runtime::state::SearchFocus;
 
-    /// 专辑详情(`DetailData::Album`)里 activate 选中曲必须返回 `Play`(队列=专辑曲目、
+    /// 专辑详情里 activate 选中曲必须返回 `Play`(队列=专辑曲目、
     /// target=选中曲)；若落进 catch-all 返回 `None`,播放键会静默无效。
     #[test]
     fn album_detail_activate_plays_selected_track() -> color_eyre::Result<()> {
@@ -489,16 +357,18 @@ mod tests {
         {
             f.list_mut().set_sel(2);
         }
-        match app.state.ui.channel_search.detail_activate_action() {
-            DetailActivate::Play { queue, target } => {
+        match app
+            .state
+            .ui
+            .channel_search
+            .activate_search_panel(1, &app.state.models.library)
+        {
+            SearchEffect::PlayQueue { queue, target, .. } => {
                 assert_eq!(queue.len(), 4, "队列=专辑全部曲目");
                 assert_eq!(target, 2, "exact target=选中第 3 个 occurrence");
                 assert_eq!(queue.get(target).map(|song| &song.id), want.as_ref());
             }
-            DetailActivate::Drill(_) => {
-                color_eyre::eyre::bail!("专辑详情曲目不应下钻");
-            }
-            DetailActivate::None => {
+            _ => {
                 color_eyre::eyre::bail!("回归:专辑详情 activate 落进 catch-all、静默无反应");
             }
         }
@@ -599,7 +469,7 @@ mod tests {
             .state
             .ui
             .channel_search
-            .activate_detail_item(/*sweep_ticks*/ 1);
+            .activate_search_panel(/*sweep_ticks*/ 1, &app.state.models.library);
         app.apply_search_effect(eff);
         assert_eq!(
             app.state
@@ -638,7 +508,7 @@ mod tests {
             .state
             .ui
             .channel_search
-            .activate_detail_item(/*sweep_ticks*/ 1);
+            .activate_search_panel(/*sweep_ticks*/ 1, &app.state.models.library);
         app.apply_search_effect(eff);
         let ops = queue_ops
             .lock()
@@ -694,7 +564,7 @@ mod tests {
             .state
             .ui
             .channel_search
-            .activate_detail_item(/*sweep_ticks*/ 1)
+            .activate_search_panel(/*sweep_ticks*/ 1, &app.state.models.library)
         else {
             color_eyre::eyre::bail!("专辑详情 activate 应产出 PlayQueue");
         };
@@ -738,7 +608,7 @@ mod tests {
             .state
             .ui
             .channel_search
-            .activate_search_panel(/*sweep_ticks*/ 1);
+            .activate_search_panel(/*sweep_ticks*/ 1, &app.state.models.library);
         app.apply_search_effect(eff);
         let want_q = want.as_ref().map(SongId::qualified).unwrap_or_default();
         let ops = queue_ops
@@ -783,7 +653,7 @@ mod tests {
             .state
             .ui
             .channel_search
-            .activate_search_panel(/*sweep_ticks*/ 1);
+            .activate_search_panel(/*sweep_ticks*/ 1, &app.state.models.library);
         app.apply_search_effect(eff);
         assert_eq!(
             app.state.ui.channel_search.focus,

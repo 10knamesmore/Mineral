@@ -10,7 +10,7 @@ use mineral_model::{Album, Artist};
 
 use crate::components::layout::search::panel::join_artists;
 use crate::render::theme::Theme;
-use crate::runtime::state::{DetailData, DetailFrame, EntityRef};
+use crate::runtime::state::{DetailFrame, EntityRef, LibraryData};
 
 use super::description;
 
@@ -20,6 +20,7 @@ pub(super) fn draw_meta(
     buf: &mut Buffer,
     meta_a: Rect,
     dframe: &DetailFrame,
+    library: &LibraryData,
     theme: &Theme,
     show_back: bool,
 ) {
@@ -32,7 +33,7 @@ pub(super) fn draw_meta(
     if pad.width == 0 || pad.height == 0 {
         return;
     }
-    let mut header = meta_lines(dframe, theme);
+    let mut header = meta_lines(dframe, library, theme);
     if show_back {
         header.push(Line::from(Span::styled(
             "‹ Esc back",
@@ -51,14 +52,20 @@ pub(super) fn draw_meta(
     description::draw_description(
         buf,
         desc_a,
-        frame_description(dframe),
+        frame_description(dframe, library),
         dframe.description_scroll(),
         theme,
     );
 }
 
 /// 在头部布局确定后更新简介滚动边界。
-pub(super) fn prepare(meta_a: Rect, frame: &mut DetailFrame, theme: &Theme, show_back: bool) {
+pub(super) fn prepare(
+    meta_a: Rect,
+    frame: &mut DetailFrame,
+    library: &LibraryData,
+    theme: &Theme,
+    show_back: bool,
+) {
     let pad = Rect::new(
         meta_a.x.saturating_add(1),
         meta_a.y,
@@ -68,23 +75,24 @@ pub(super) fn prepare(meta_a: Rect, frame: &mut DetailFrame, theme: &Theme, show
     if pad.is_empty() {
         return;
     }
-    let header_len = meta_lines(frame, theme).len() + usize::from(show_back);
+    let header_len = meta_lines(frame, library, theme).len() + usize::from(show_back);
     let head_h = u16::try_from(header_len).unwrap_or(0).saturating_add(1);
     let [_, desc] = Layout::vertical([Constraint::Length(head_h), Constraint::Min(0)]).areas(pad);
-    let offset =
-        description::prepare_scroll(frame_description(frame), desc, frame.description_scroll());
+    let offset = description::prepare_scroll(
+        frame_description(frame, library),
+        desc,
+        frame.description_scroll(),
+    );
     frame.set_description_scroll(offset);
 }
 
 /// 当前帧头部该展示的简介原文（歌曲取其所属专辑的、专辑/artist 取聚合 detail 的、歌单取自身的）；
 /// 拿不到为空串（不渲染）。
-fn frame_description(dframe: &DetailFrame) -> &str {
+fn frame_description<'a>(dframe: &'a DetailFrame, library: &'a LibraryData) -> &'a str {
     match &dframe.entity {
-        EntityRef::Song(_) => match &dframe.data {
-            Some(DetailData::Album(a)) => &a.description,
-            _ => "",
-        },
-        EntityRef::Album(_) => dframe.album_meta().map_or("", |a| a.description.as_str()),
+        EntityRef::Song(_) | EntityRef::Album(_) => dframe
+            .album_meta(library)
+            .map_or("", |a| a.description.as_str()),
         EntityRef::Artist(_) => dframe.artist_meta().map_or("", |a| a.description.as_str()),
         EntityRef::Playlist(p) => &p.description,
     }
@@ -92,15 +100,15 @@ fn frame_description(dframe: &DetailFrame) -> &str {
 
 /// 元数据行内容（按实体类型）。artist 帧的计数/简介取 fetch 回来的完整 detail——结果列那份
 /// `entity` 来自搜索端点，无 `album_count`/`song_count`/`description`；未到货退回 `entity`。
-fn meta_lines(dframe: &DetailFrame, theme: &Theme) -> Vec<Line<'static>> {
+fn meta_lines(dframe: &DetailFrame, library: &LibraryData, theme: &Theme) -> Vec<Line<'static>> {
     let name = Style::new().fg(theme.text).add_modifier(Modifier::BOLD);
     let sub = Style::new().fg(theme.subtext);
     let dim = Style::new().fg(theme.overlay);
     match &dframe.entity {
-        EntityRef::Song(s) => match &dframe.data {
+        EntityRef::Song(s) => match dframe.album_meta(library) {
             // 歌曲的详情即其所属专辑:专辑详情到货就照专辑卡片画(名/艺人/计量/简介),与
             // 「直接搜 album」的详情同一套;未到货退回歌名 + 艺人占位（专辑名作标题）。
-            Some(DetailData::Album(a)) => album_card_lines(a, theme),
+            Some(a) => album_card_lines(a, theme),
             _ => {
                 let title = s
                     .album
@@ -114,7 +122,7 @@ fn meta_lines(dframe: &DetailFrame, theme: &Theme) -> Vec<Line<'static>> {
         },
         EntityRef::Album(entity_a) => {
             // 整份用 album_meta 选定的 album（fetch 完整 detail 优先、entity 占位兜底）。
-            album_card_lines(dframe.album_meta().unwrap_or(&**entity_a), theme)
+            album_card_lines(dframe.album_meta(library).unwrap_or(&**entity_a), theme)
         }
         EntityRef::Artist(entity_a) => {
             // 整份用 artist_meta 选定的 artist（fetch 完整 detail 优先、entity 占位兜底）；

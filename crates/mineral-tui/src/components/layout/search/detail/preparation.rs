@@ -1,15 +1,12 @@
 //! 详情组件的布局准备：滚动边界、标题相位和图片需求在绘制之前确定。
 
-use super::{
-    body::{TrackList, album_widths},
-    geometry, meta,
-    track_table::TrackColumns,
-};
+use super::{body::album_widths, geometry, meta, track_table::TrackColumns};
+use crate::app::channel_search::DetailRows;
 use crate::components::frame::PrepareCx;
 use crate::components::layout::shared::{marquee, thumbnails};
 use crate::image::{ImageNeeds, ImageRenderPhase};
 use crate::runtime::scroll::list::ScrollMotion;
-use crate::runtime::state::{ArtistSection, DetailData, DetailFrame, EntityRef, SearchPage};
+use crate::runtime::state::{ArtistSection, DetailFrame, EntityRef, LibraryData, SearchPage};
 use ratatui::layout::Rect;
 use ratatui::widgets::{Block, Borders};
 
@@ -17,6 +14,7 @@ use ratatui::widgets::{Block, Borders};
 pub(crate) fn prepare(
     area: Rect,
     page: &mut SearchPage,
+    library: &LibraryData,
     cx: &mut PrepareCx<'_>,
     cover_in_flight: bool,
 ) {
@@ -55,13 +53,10 @@ pub(crate) fn prepare(
             images.display(frame.entity.cover(), cover, phase);
         }
         if let Some(area) = selected_cover {
-            images.display(frame.selected_cover(), area, phase);
+            images.display(frame.selected_cover(library), area, phase);
         }
-        meta::prepare(metadata, frame, theme, stable && show_back);
-        let single = frame
-            .artist_sections()
-            .is_some_and(|sections| sections.kinds().len() < 2);
-        let list_area = if artist && !single {
+        meta::prepare(metadata, frame, library, theme, stable && show_back);
+        let list_area = if frame.has_section_tabs() {
             geometry::split_artist_body(body).1
         } else {
             body
@@ -71,7 +66,7 @@ pub(crate) fn prepare(
         } else {
             ScrollMotion::Frozen
         };
-        let total = frame.list_len();
+        let total = frame.list_len(library);
         frame.list_mut().prepare(
             total,
             usize::from(list_area.height.saturating_sub(1)),
@@ -84,11 +79,8 @@ pub(crate) fn prepare(
         } else {
             thumbnail_phase
         };
-        if artist && frame.section_eased().is_some() {
-            prepare_rows(list_area, frame, ArtistSection::Hot, images, phase, now);
-            prepare_rows(list_area, frame, ArtistSection::Albums, images, phase, now);
-        } else {
-            prepare_rows(list_area, frame, frame.section, images, phase, now);
+        for section in frame.visible_sections() {
+            prepare_rows(list_area, frame, library, section, images, phase, now);
         }
     });
 }
@@ -97,73 +89,45 @@ pub(crate) fn prepare(
 fn prepare_rows(
     area: Rect,
     frame: &mut DetailFrame,
+    library: &LibraryData,
     section: ArtistSection,
     images: &mut ImageNeeds<'_>,
     phase: ImageRenderPhase,
     now: std::time::Instant,
 ) {
-    let show_cover = images.ready().supports_thumbnails();
-    let mut songs = TrackList::Songs(&[]);
-    let mut albums = None;
-    let mut cols = TrackColumns::new(true, false);
-    match &frame.data {
-        Some(DetailData::Album(album)) => songs = TrackList::Album(&album.tracks),
-        Some(DetailData::PlaylistEntries(entries)) => {
-            cols = TrackColumns::new(true, true);
-            songs = TrackList::Playlist(entries);
-        }
-        Some(DetailData::Artist {
-            detail,
-            albums: available,
-        }) => match section {
-            ArtistSection::Hot => {
-                cols = TrackColumns::new(false, true);
-                if let Some(detail) = detail {
-                    songs = TrackList::Songs(&detail.songs);
-                }
-            }
-            ArtistSection::Albums => {
-                albums = available
-                    .as_ref()
-                    .map(crate::runtime::state::ArtistAlbums::items);
-            }
-        },
-        None => return,
-    }
-    let cols = cols.with_thumbnails(show_cover).for_width(area.width);
-    let widths = if albums.is_some() {
-        album_widths(show_cover)
-    } else {
-        cols.widths()
+    let Some((rows, list, title)) = frame.rows_for_title(library, section) else {
+        return;
     };
-    let columns = marquee::resolve_column_rects(area, &widths, 2);
-    let total = albums.map_or(songs.len(), <[mineral_model::Album]>::len);
+    let show_cover = images.ready().supports_thumbnails();
+    let total = rows.len();
     let viewport = usize::from(area.height.saturating_sub(1));
-    let offset = frame.list().offset(total, viewport);
+    let offset = list.offset(total, viewport);
     let visible = offset..offset.saturating_add(viewport).min(total);
-    let selected = frame.list().sel();
-    if albums.is_none()
-        && visible.contains(&selected)
-        && let Some(song) = songs.song(selected)
-    {
-        marquee::prepare_song(
-            &mut frame.title,
-            song,
-            columns
-                .get(cols.title_index())
-                .map_or(0, |column| column.width),
-            now,
-        );
-    }
-    let cover_index = usize::from(albums.is_none());
-    if show_cover && let Some(column) = columns.get(cover_index) {
+    let cover_column = match rows {
+        DetailRows::Tracks(tracks) => {
+            let cols = TrackColumns::for_tracks(tracks)
+                .with_thumbnails(show_cover)
+                .for_width(area.width);
+            let columns = marquee::resolve_column_rects(area, &cols.widths(), 2);
+            if visible.contains(&list.sel())
+                && let Some(song) = tracks.song(list.sel())
+            {
+                let width = columns
+                    .get(cols.title_index())
+                    .map_or(0, |column| column.width);
+                marquee::prepare_song(title, song, width, now);
+            }
+            columns.get(1).copied()
+        }
+        DetailRows::Albums(_) => marquee::resolve_column_rects(area, &album_widths(show_cover), 2)
+            .first()
+            .copied(),
+    };
+    if show_cover && let Some(column) = cover_column {
         thumbnails::declare_table_thumbnails(
             images,
-            *column,
-            visible.map(|index| match albums {
-                Some(albums) => albums.get(index).and_then(|album| album.cover_url.as_ref()),
-                None => songs.song(index).and_then(|song| song.cover_url.as_ref()),
-            }),
+            column,
+            visible.map(|index| rows.cover(index).map(|(_, url)| url)),
             phase,
         );
     }

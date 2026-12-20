@@ -1,4 +1,4 @@
-//! 视口 prefetch:按 `sel ± prefetch.radius` 提前 fetch 用户即将看到的数据。
+//! 按视口预取图片和歌单预览，按选择与深搜需求加载专辑。
 //!
 //! 三件:
 //! - **cover**:供主图与 Kitty 列表缩略图显示
@@ -11,143 +11,29 @@
 use crate::image::graphics::GraphicsProtocol;
 use crate::runtime::backend::Backend;
 use mineral_client::operation::SubmitError;
-use mineral_model::{ArtistId, MediaUrl, PlaylistId, SearchKind, Song, SongId, SourceKind};
+use mineral_model::{MediaUrl, PlaylistId, Song, SongId, SourceKind};
 use mineral_protocol::{AdvanceSubscription, SubscriptionDemand, SubscriptionTopic};
 use mineral_task::{ChannelFetchKind, Priority, TaskKind};
 
-use crate::runtime::collection::{CollectionGroup, CollectionId, CollectionRef};
-use crate::runtime::state::{AppState, DetailFetch, LibraryData, SearchPage, View};
+use crate::runtime::collection::{CollectionGroup, CollectionRef};
+use crate::runtime::state::{AppState, DetailFetch, LibraryData, View};
 
 /// 每 tick 调一次:封面 + 歌单/专辑 tracks + 选中歌本地完整播放次数三路 prefetch,
 /// 外加聚合歌单拼贴(成员封面请求 + 就绪合成,见 [`crate::runtime::cover_collage`])。
 /// `queue_covers` 来自浮层的过滤视图,与 Browse 和在播候选合并后统一提交。
 pub fn tick(state: &mut AppState, client: &dyn Backend, queue_covers: Vec<(SourceKind, MediaUrl)>) {
-    release_search_subscriptions(&mut state.ui.channel_search, client);
-    release_artist_album_subscriptions(state, client);
     release_playlist_subscriptions(state, client);
     request_covers(state, queue_covers);
     request_playback_cover_decodes(state);
     request_playlist_tracks(state, client);
     request_album_tracks(state, client);
     request_play_count(state, client);
-    request_detail(state, client);
+    state.prefetch_search(client);
     request_detail_covers(state);
     state
         .resources
         .collages
         .prepare(&state.models.library, &mut state.resources.images);
-}
-
-/// 查询失效或读完后释放订阅；提交失败的释放仍留在原会话中。
-fn release_search_subscriptions(page: &mut SearchPage, client: &dyn Backend) {
-    for (source, session) in &mut page.sessions {
-        session.subscriptions.retain(|kind, subscription| {
-            !subscription.release_requested
-                || client
-                    .unsubscribe(&SubscriptionTopic::Search {
-                        source: *source,
-                        kind: *kind,
-                        query: subscription.query.clone(),
-                    })
-                    .is_err()
-        });
-    }
-}
-
-/// 搜索首批创建订阅，续读沿用原订阅；成功提交后才标记等待。
-pub(crate) fn request_search(
-    client: &dyn Backend,
-    page: &mut SearchPage,
-    source: SourceKind,
-    kind: SearchKind,
-    query: String,
-    batch: u64,
-) -> Result<(), SubmitError> {
-    let Some(session) = page.session_for_mut(source) else {
-        return Ok(());
-    };
-    if let Some(subscription) = session.subscriptions.get(&kind)
-        && (batch == 0 || subscription.release_requested)
-    {
-        client.unsubscribe(&SubscriptionTopic::Search {
-            source,
-            kind,
-            query: subscription.query.clone(),
-        })?;
-        session.subscriptions.remove(&kind);
-    }
-    let subscription = match session.subscriptions.get(&kind) {
-        Some(subscription) => subscription.id,
-        None => {
-            let id = client.subscribe(SubscriptionTopic::Search {
-                source,
-                kind,
-                query: query.clone(),
-            })?;
-            session.subscribed(kind, id, query);
-            id
-        }
-    };
-    client.advance(AdvanceSubscription {
-        subscription,
-        demand: SubscriptionDemand::Next,
-        priority: Priority::User,
-    })?;
-    session.batch_requested(kind, batch);
-    Ok(())
-}
-
-/// 没有真实详情帧再使用艺人时释放数据；完整列表只释放订阅。
-fn release_artist_album_subscriptions(state: &mut AppState, client: &dyn Backend) {
-    let page = &mut state.ui.channel_search;
-    state.models.library.artist_albums.retain(|id, listing| {
-        let retained = page
-            .retained_results_mut()
-            .any(|results| results.detail.contains_artist(id));
-        if (!retained || !listing.albums.has_more())
-            && listing.subscription.is_some()
-            && client
-                .unsubscribe(&SubscriptionTopic::ArtistAlbums(id.clone()))
-                .is_ok()
-        {
-            listing.subscription = None;
-        }
-        retained || listing.subscription.is_some()
-    });
-}
-
-/// 首批建立共享订阅；已有数据直接交给新详情帧，续批只推进一次。
-pub(crate) fn request_artist_albums(
-    client: &dyn Backend,
-    state: &mut AppState,
-    id: &ArtistId,
-    batch: u64,
-    priority: Priority,
-) -> Result<(), SubmitError> {
-    let listing = state
-        .models
-        .library
-        .artist_albums
-        .entry(id.clone())
-        .or_default();
-    if listing.albums.next_batch() == Some(batch) {
-        let subscription = match listing.subscription {
-            Some(subscription) => subscription,
-            None => {
-                let subscription = client.subscribe(SubscriptionTopic::ArtistAlbums(id.clone()))?;
-                listing.subscription = Some(subscription);
-                subscription
-            }
-        };
-        client.advance(AdvanceSubscription {
-            subscription,
-            demand: SubscriptionDemand::Next,
-            priority,
-        })?;
-        listing.albums.batch_requested(batch);
-    }
-    state.sync_artist_albums(id);
-    Ok(())
 }
 
 /// 合并队列光标、Browse 与在播位置的封面候选,共用图片引擎的预取入口。
@@ -432,68 +318,6 @@ pub(crate) fn request_play_count(state: &mut AppState, client: &dyn Backend) {
     client.request_song_stats(id);
 }
 
-/// search 布局态下，结果列/详情光标停留超防抖窗后，给当前 detail 栈顶帧补拉列表/详情
-/// （专辑为 User，其余为 Background），并把该实体封面搭车投给图片引擎。
-///
-/// 同帧只派一次（`DetailFrame.requested`）；移光标 / 下钻换新帧后可再派——失败的帧换走
-/// 再回即重试（驻留窗口重新触发），与 spec「预览失败驻留重试」一致。布局态未开则不派。
-fn request_detail(state: &mut AppState, client: &dyn Backend) {
-    if !state.ui.channel_search.active.on() {
-        return;
-    }
-    let debounce =
-        std::time::Duration::from_millis(*state.cfg.search().channel().detail_debounce_ms());
-    if state.ui.channel_search.last_sel_change.elapsed() < debounce {
-        return;
-    }
-    // 先读取当前帧的意图；成功提交后才标记已派。
-    let intent = {
-        let Some(kr) = state.ui.channel_search.active_results_mut() else {
-            return;
-        };
-        let Some(frame) = kr.detail.current_mut() else {
-            return;
-        };
-        if !frame.needs_fetch() {
-            return;
-        }
-        let intent = frame
-            .entity
-            .fetch()
-            .map(|fetch| (fetch, frame.entity.cover().cloned()));
-        if intent.is_none() {
-            frame.mark_requested();
-        }
-        intent
-    };
-    // 单曲无所属专辑：已标记、跳过（降级只画歌曲卡片）。
-    let Some((fetch, cover)) = intent else {
-        return;
-    };
-    let source = fetch.source();
-    mineral_log::debug!(target: "prefetch", ?fetch, "request detail");
-    let priority = match &fetch {
-        DetailFetch::AlbumDetail(_) => Priority::User,
-        DetailFetch::PlaylistDetail(_) | DetailFetch::Artist(_) => Priority::Background,
-    };
-    if let DetailFetch::Artist(id) = &fetch
-        && request_artist_albums(client, state, id, 0, priority).is_err()
-    {
-        return;
-    }
-    if submit_detail_tasks(client, &mut state.models.library, fetch, priority).is_err() {
-        return;
-    }
-    if let Some(results) = state.ui.channel_search.active_results_mut()
-        && let Some(frame) = results.detail.current_mut()
-    {
-        frame.mark_requested();
-    }
-    if let Some(url) = cover {
-        state.resources.images.prefetch([(source, url)]);
-    }
-}
-
 /// 为 detail 的选中副头图与 Kitty 行缩略图预取封面，请求去重由图片引擎管理。
 ///
 /// # Params:
@@ -531,13 +355,13 @@ fn collect_detail_cover_candidates(
     };
     let radius = match protocol {
         GraphicsProtocol::Kitty => *state.cfg.prefetch().radius(),
-        _ if frame.selected_cover().is_some() => 0,
+        _ if frame.selected_cover(&state.models.library).is_some() => 0,
         _ => return Vec::new(),
     };
     let sel = frame.list().sel();
     let mut out = Vec::<(SourceKind, MediaUrl)>::new();
     let mut consider = |index| {
-        if let Some((source, url)) = frame.row_cover(index)
+        if let Some((source, url)) = frame.row_cover(&state.models.library, index)
             && !out.iter().any(|(_, existing)| existing == url)
         {
             out.push((source, url.clone()));
@@ -590,56 +414,39 @@ fn selected_track_id(state: &AppState) -> Option<SongId> {
         .map(|entry| entry.data.song.id.clone())
 }
 
-/// 邻近专辑预取详情；深度搜索时补齐全部专辑，曲目页只加载当前专辑。
+/// 只为选中项请求详情；专辑深搜另外逐张补齐缺少的曲目。
 fn request_album_tracks(state: &mut AppState, client: &dyn Backend) {
     if state.ui.channel_search.active.on() {
         return;
     }
-    let selected = state.selected_collection().map(CollectionRef::id);
-    let deep = state.ui.browse.view == View::Collections
+    if let Some(CollectionRef::Album(album)) = state.selected_collection()
+        && state.models.library.needs_album(
+            &album.data.id,
+            Priority::User,
+            state.ui.browse.nav.last_sel_change,
+        )
+    {
+        let fetch = DetailFetch::AlbumDetail(album.data.id.clone());
+        if submit_detail_tasks(client, &mut state.models.library, fetch, Priority::User).is_err() {
+            return;
+        }
+    }
+    if state.ui.browse.view == View::Collections
         && state.ui.browse.collections.group() == CollectionGroup::Albums
         && !state.ui.browse.collections.search().query().is_empty()
-        && *state.cfg.search().deep().enabled();
-    let ids: Vec<_> = if deep {
-        state
+        && *state.cfg.search().deep().enabled()
+        && let Some(id) = state
             .models
             .library
-            .albums
-            .iter()
-            .map(|a| a.data.id.clone())
-            .collect()
-    } else if state.ui.browse.view == View::Collections {
-        nearby_collections(state)
-            .into_iter()
-            .filter_map(|item| match item {
-                CollectionRef::Album(album) => Some(album.data.id.clone()),
-                CollectionRef::Playlist(_) => None,
-            })
-            .collect()
-    } else if let Some(CollectionId::Album(id)) = &selected {
-        vec![id.clone()]
-    } else {
-        Vec::new()
-    };
-    for id in ids {
-        let priority = if selected.as_ref() == Some(&CollectionId::Album(id.clone())) {
-            Priority::User
-        } else {
-            Priority::Background
-        };
-        if !state
-            .models
-            .library
-            .needs_album(&id, priority, state.ui.browse.nav.last_sel_change)
-        {
-            continue;
-        }
-        mineral_log::debug!(target: "prefetch", album = %id, ?priority, "request library album tracks");
-        client.submit_task(
-            TaskKind::ChannelFetch(ChannelFetchKind::AlbumDetail { id: id.clone() }),
-            priority,
+            .next_album_to_index(state.ui.browse.nav.last_sel_change)
+    {
+        let fetch = DetailFetch::AlbumDetail(id.clone());
+        let _ = submit_detail_tasks(
+            client,
+            &mut state.models.library,
+            fetch,
+            Priority::Background,
         );
-        state.models.library.request_album(id, priority);
     }
 }
 
@@ -1391,7 +1198,11 @@ mod tests {
                     EntityRef::Song(Box::new(song))
                 };
                 album.tracks = AlbumTrack::enumerate(songs);
-                frame.set_album_detail(Box::new(album), true);
+                state.apply(&TaskEvent::AlbumDetailFetched {
+                    id: album.id.clone(),
+                    album: Box::new(album),
+                    fresh: true,
+                });
             }
             SearchKind::Artist => {
                 let mut artist = Artist::builder()
@@ -1420,6 +1231,7 @@ mod tests {
                 color_eyre::eyre::bail!("用户结果没有 detail 曲目或专辑列表");
             }
         }
+        let frame = detail_cover_frame(&mut state)?;
         frame.section = section;
         frame.list_mut().set_sel(3);
         Ok(state)
@@ -1557,7 +1369,7 @@ mod tests {
             submitted: Arc::clone(&submitted),
             ..TestClient::default()
         };
-        super::request_detail(state, &client);
+        state.prefetch_search(&client);
         let tasks = submitted
             .lock()
             .map_err(|e| color_eyre::eyre::eyre!("探针锁中毒: {e}"))?

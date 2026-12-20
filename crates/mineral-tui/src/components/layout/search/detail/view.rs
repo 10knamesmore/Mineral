@@ -2,14 +2,13 @@
 
 use crate::components::frame::FrameEnv;
 use crate::image::{ImageRenderPhase, ReadyImages};
-use crate::runtime::state::DetailStack;
-use mineral_model::{Song, SongId, SourceKind};
-use rustc_hash::{FxHashMap, FxHashSet};
+use crate::runtime::state::{DetailStack, LibraryData};
+use mineral_model::Song;
 
 /// 详情正文共享的只读输入。
 pub(crate) struct DetailPaint<'a> {
-    /// 收藏身份集合。
-    pub(crate) liked: &'a FxHashMap<SourceKind, FxHashSet<SongId>>,
+    /// 按实体身份借用专辑正文和歌曲收藏状态。
+    pub(crate) library: &'a LibraryData,
 
     /// 详情列表获得焦点的程度。
     pub(crate) focus: u16,
@@ -30,7 +29,8 @@ pub(crate) struct DetailPaint<'a> {
 impl DetailPaint<'_> {
     /// 按歌曲来源查询收藏事实。
     pub(crate) fn is_liked(&self, song: &Song) -> bool {
-        self.liked
+        self.library
+            .liked_ids
             .get(&song.source())
             .is_some_and(|ids| ids.contains(&song.id))
     }

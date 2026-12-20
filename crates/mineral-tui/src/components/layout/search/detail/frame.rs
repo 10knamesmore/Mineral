@@ -39,7 +39,7 @@ pub(super) fn draw_frame_real(
     }
     // artist 帧右栏:当前列表选中项封面(随 [ ] 切区 / 光标移动;preview 也未到时留空)。
     if let Some(right_a) = right_a {
-        let sel_cover = dframe.selected_cover();
+        let sel_cover = dframe.selected_cover(state.library);
         state.images.render(
             ImageContent::Display { url: sel_cover },
             right_a,
@@ -48,7 +48,7 @@ pub(super) fn draw_frame_real(
         );
     }
     let buf = frame.buffer_mut();
-    draw_meta(buf, meta_a, dframe, theme, show_back);
+    draw_meta(buf, meta_a, dframe, state.library, theme, show_back);
     draw_delimiter(buf, delim, theme);
     draw_body(buf, body, dframe, state, theme);
 }
@@ -78,14 +78,21 @@ pub(super) fn render_frame_to(
     if let Some(right_a) = right_a {
         state.images.render(
             ImageContent::Display {
-                url: dframe.selected_cover(),
+                url: dframe.selected_cover(state.library),
             },
             right_a,
             buf,
             ImageRenderPhase::Offscreen,
         );
     }
-    draw_meta(buf, meta_a, dframe, theme, /*show_back*/ false);
+    draw_meta(
+        buf,
+        meta_a,
+        dframe,
+        state.library,
+        theme,
+        /*show_back*/ false,
+    );
     draw_delimiter(buf, delim, theme);
     // 离屏合成(下钻 / 返回滑动期):只读展示当前视口,不推进动画、不改滚动目标。
     draw_body(buf, body, dframe, state, theme);

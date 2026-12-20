@@ -43,7 +43,7 @@ impl AppState {
             }
             RefreshScope::Collections(CollectionCategory::Albums) => {
                 library.albums.clear();
-                library.album_tracks.clear();
+                library.album_details.clear();
                 library.albums_requested.clear();
             }
             RefreshScope::Playlist(id) => {
@@ -55,13 +55,8 @@ impl AppState {
                 }
             }
             RefreshScope::Album(id) => {
-                library.album_tracks.remove(id);
+                library.album_details.remove(id);
                 library.albums_requested.remove(id);
-                for album in &mut library.albums {
-                    if album.data.id == *id {
-                        album.data.tracks.clear();
-                    }
-                }
             }
         }
         library.tracks_generation = library.tracks_generation.next();

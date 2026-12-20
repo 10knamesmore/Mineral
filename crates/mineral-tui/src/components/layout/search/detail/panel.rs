@@ -39,7 +39,7 @@ pub(crate) fn draw(
         .title(title::for_panel(state, area.width));
     // 艺人专辑未收齐时以 `+` 标记已加载数量，续页等待期间保留列表并显示 loading。
     if let Some(dframe) = stack.and_then(|stack| stack.current()) {
-        let len = dframe.list_len();
+        let len = dframe.list_len(state.paint.library);
         let albums = dframe.current_album_list();
         let has_more = albums.is_some_and(ArtistAlbums::has_more);
         if len > 0 || has_more {

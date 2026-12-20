@@ -42,17 +42,17 @@ pub(super) fn split_artist_body(body: Rect) -> (Rect, Rect) {
     (tabs, list)
 }
 
-/// 当前栈顶帧「列表区」相对面板内区 `inner` 的屏幕矩形：去头部，artist 帧再去 Tab 行。
+/// 当前栈顶帧的列表区：去掉头部，有分区标签时再去掉标签行。
 /// 渲染端与行级菜单锚点共用此一处几何——菜单贴的行恒等于渲染出的行。该列表区**无**自己
 /// 的 block 边框（边框归整个 detail 面板），故其视口数学（区高 − 表头一行）与 browse 带
 /// 边框面板不同，锚点侧据此还原行 y。
 ///
 /// # Params:
 ///   - `inner`: detail 面板去外框后的内区
-///   - `is_artist`: 是否 artist 帧（多减一行 Tab）
-pub(crate) fn detail_list_area(inner: Rect, is_artist: bool) -> Rect {
+///   - `has_tabs`: 是否显示分区标签
+pub(crate) fn detail_list_area(inner: Rect, has_tabs: bool) -> Rect {
     let (_head, _delim, body) = split_frame(inner);
-    if is_artist {
+    if has_tabs {
         split_artist_body(body).1
     } else {
         body

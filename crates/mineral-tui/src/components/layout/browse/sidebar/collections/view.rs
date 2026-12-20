@@ -66,8 +66,6 @@ impl crate::components::lifecycle::PaintView for CollectionView<'_> {
         _env: FrameEnv<'_>,
         inputs: &mut crate::render::memo::Dependencies<'_>,
     ) {
-        inputs.borrowed(self.input.library.playlists.as_slice());
-        inputs.borrowed(self.input.library.albums.as_slice());
         inputs.observe(&(
             self.list.group(),
             self.list.drawer.selected,

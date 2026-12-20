@@ -160,9 +160,9 @@ pub(crate) fn refresh(
         .map(|(id, tracks)| (CollectionId::Playlist(id.clone()), tracks))
         .chain(
             library
-                .album_tracks
+                .album_details
                 .iter()
-                .map(|(id, tracks)| (CollectionId::Album(id.clone()), tracks)),
+                .map(|(id, detail)| (CollectionId::Album(id.clone()), &detail.tracks)),
         );
     for (id, tracks) in collections.filter(|(id, _)| id.group() == group) {
         if cache

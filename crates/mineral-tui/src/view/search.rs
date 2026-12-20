@@ -35,7 +35,7 @@ pub(crate) fn detail_view<'a>(state: &'a AppState, theme: &'a Theme) -> DetailVi
             .active_results()
             .map(|results| &results.detail),
         paint: DetailPaint {
-            liked: &state.models.library.liked_ids,
+            library: &state.models.library,
             focus: state.ui.channel_search.focus_permille(
                 *state.cfg.animation().search_focus_transition(),
                 SearchFocus::Detail,
@@ -86,6 +86,7 @@ pub(super) fn prepare(
     state.ui.channel_search.prepare(
         left,
         SearchPreparation {
+            library: &state.models.library,
             detail_area: right,
             cover_in_flight,
         },

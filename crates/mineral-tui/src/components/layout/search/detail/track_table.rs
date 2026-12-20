@@ -10,6 +10,7 @@ use ratatui::widgets::{Cell, Row};
 
 use mineral_model::Song;
 
+use crate::app::channel_search::TrackList;
 use crate::components::layout::shared::marquee::RowMarquee;
 use crate::components::layout::shared::text::alias_span;
 use crate::components::layout::shared::thumbnails::THUMBNAIL_COLUMNS;
@@ -38,6 +39,14 @@ pub struct TrackColumns {
 }
 
 impl TrackColumns {
+    pub(super) fn for_tracks(tracks: TrackList<'_>) -> Self {
+        match tracks {
+            TrackList::Songs(_) => Self::new(false, true),
+            TrackList::Album(_) => Self::new(true, false),
+            TrackList::Playlist(_) => Self::new(true, true),
+        }
+    }
+
     /// 构造一组列选择。
     pub fn new(artist: bool, album: bool) -> Self {
         Self {

@@ -8,8 +8,9 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Paragraph, Row, Table, Widget};
 
+use crate::app::channel_search::{DetailRows, TrackList};
 use crate::config::SweepStyle;
-use mineral_model::{Album, AlbumTrack, PlaylistEntry, Song};
+use mineral_model::Album;
 
 use crate::components::layout::shared::marquee::{MarqueeCtx, resolve_column_rects, row_marquee};
 use crate::components::layout::shared::scroll_table::render_scroll_table;
@@ -17,7 +18,7 @@ use crate::components::layout::shared::text::display_width;
 use crate::components::layout::shared::thumbnails::{THUMBNAIL_COLUMNS, render_table_thumbnails};
 use crate::render::theme::Theme;
 use crate::runtime::scroll::list::ScrollList;
-use crate::runtime::state::{ArtistSection, DetailData, DetailFrame, EntityRef};
+use crate::runtime::state::{ArtistSection, DetailFrame};
 
 use super::geometry::split_artist_body;
 use super::meta::{publish_year, with_commas};
@@ -48,68 +49,11 @@ pub(super) fn draw_body(
     state: &DetailPaint<'_>,
     theme: &Theme,
 ) {
-    match &dframe.entity {
-        EntityRef::Artist(_) => draw_artist_body(buf, body, dframe, state, theme),
-        _ => draw_track_body(buf, body, dframe, state, theme),
-    }
-}
-
-/// 非 artist 帧主体：曲目列表（数据未到画骨架）。album / song 帧曲目来自 `Album.tracks`（同源
-/// 专辑无需再列 album 列），歌单帧来自 `PlaylistEntries`（混源，多列出 album）。
-fn draw_track_body(
-    buf: &mut Buffer,
-    body: Rect,
-    dframe: &DetailFrame,
-    state: &DetailPaint<'_>,
-    theme: &Theme,
-) {
-    let paint = ListPaint {
-        list: dframe.list(),
-        title: &dframe.title,
-        focus_permille: state.focus,
-    };
-    match &dframe.data {
-        Some(DetailData::Album(a)) => draw_track_list(
-            buf,
-            body,
-            TrackList::Album(&a.tracks),
-            paint,
-            TrackColumns::new(/*artist*/ true, /*album*/ false),
-            state,
-            theme,
-        ),
-        Some(DetailData::PlaylistEntries(entries)) => draw_track_list(
-            buf,
-            body,
-            TrackList::Playlist(entries),
-            paint,
-            TrackColumns::new(/*artist*/ true, /*album*/ true),
-            state,
-            theme,
-        ),
-        // 数据未到货 → 旋转 loading(非空态)。
-        _ => draw_loading(buf, body, state.loading, theme),
-    }
-}
-
-/// artist 帧主体：热门曲/专辑双区 Tab + 当前区列表。热门曲是该 artist 的歌，artist 列冗余，
-/// 改列 album。
-fn draw_artist_body(
-    buf: &mut Buffer,
-    body: Rect,
-    dframe: &DetailFrame,
-    state: &DetailPaint<'_>,
-    theme: &Theme,
-) {
-    if body.height < 2 {
+    if !dframe.has_section_tabs() {
+        draw_section(buf, body, dframe.section, dframe, state, theme);
         return;
     }
-    // 单区源(如 B站仅专辑):不画切换 tab,整块给该区列表(分区已收到那唯一可用区)。
-    let single_section = dframe
-        .artist_sections()
-        .is_some_and(|sections| sections.kinds().len() < 2);
-    if single_section {
-        draw_artist_section(buf, body, dframe.section, dframe, state, theme);
+    if body.height < 2 {
         return;
     }
     let (tabs, list) = split_artist_body(body);
@@ -122,8 +66,8 @@ fn draw_artist_body(
         Some(eased) => {
             let mut hot_buf = Buffer::empty(list);
             let mut alb_buf = Buffer::empty(list);
-            draw_artist_section(&mut hot_buf, list, ArtistSection::Hot, dframe, state, theme);
-            draw_artist_section(
+            draw_section(&mut hot_buf, list, ArtistSection::Hot, dframe, state, theme);
+            draw_section(
                 &mut alb_buf,
                 list,
                 ArtistSection::Albums,
@@ -140,13 +84,12 @@ fn draw_artist_body(
                 *state.frame.config.animation().view_sweep(),
             );
         }
-        None => draw_artist_section(buf, list, dframe.section, dframe, state, theme),
+        None => draw_section(buf, list, dframe.section, dframe, state, theme),
     }
 }
 
-/// 画 artist 某一区的列表：Top Songs 走曲目表（artist 列冗余，出 album 列）、Albums 走专辑表；
-/// 数据未到画骨架。切区滑动期对两区各调一次（离屏合成，传 `Frozen`）。
-fn draw_artist_section(
+/// 每个区显示曲目表、专辑列表或加载提示。切区时两端分别绘制。
+fn draw_section(
     buf: &mut Buffer,
     list: Rect,
     section: ArtistSection,
@@ -159,27 +102,17 @@ fn draw_artist_section(
         title: &dframe.title,
         focus_permille: state.focus,
     };
-    match (section, &dframe.data) {
-        (
-            ArtistSection::Hot,
-            Some(DetailData::Artist {
-                detail: Some(a), ..
-            }),
-        ) => draw_track_list(
+    match dframe.rows(state.library, section) {
+        Some(DetailRows::Tracks(tracks)) => draw_track_list(
             buf,
             list,
-            TrackList::Songs(&a.songs),
+            tracks,
             paint,
-            TrackColumns::new(/*artist*/ false, /*album*/ true),
+            TrackColumns::for_tracks(tracks),
             state,
             theme,
         ),
-        (
-            ArtistSection::Albums,
-            Some(DetailData::Artist {
-                albums: Some(albs), ..
-            }),
-        ) => {
+        Some(DetailRows::Albums(albs)) => {
             if albs.items().is_empty() && albs.has_more() {
                 if albs.is_loading() {
                     draw_loading(buf, list, state.loading, theme);
@@ -191,7 +124,7 @@ fn draw_artist_section(
             }
         }
         // 该区数据未到货 → 旋转 loading。
-        _ => draw_loading(buf, list, state.loading, theme),
+        None => draw_loading(buf, list, state.loading, theme),
     }
 }
 
@@ -255,7 +188,7 @@ fn draw_track_list(
     state: &DetailPaint<'_>,
     theme: &Theme,
 ) {
-    if tracks.is_empty() {
+    if tracks.len() == 0 {
         // 已到货但 0 曲 → 静态空态(非 loading,数据已在手)。
         draw_empty(buf, area, "no tracks", theme);
         return;
@@ -297,44 +230,6 @@ fn draw_track_list(
             *column,
             visible.map(|index| tracks.song(index).and_then(|song| song.cover_url.as_ref())),
         );
-    }
-}
-
-/// 曲目表的数据源，按列表位置读取歌曲，供文本与封面共用同一视口。
-#[derive(Clone, Copy)]
-pub(super) enum TrackList<'a> {
-    /// 普通歌曲列表，如艺人热门曲目。
-    Songs(&'a [Song]),
-
-    /// 专辑曲目，按专辑提供的顺序显示。
-    Album(&'a [AlbumTrack]),
-
-    /// 歌单条目，按歌单提供的顺序显示。
-    Playlist(&'a [PlaylistEntry]),
-}
-
-impl<'a> TrackList<'a> {
-    /// 数据源是否为空。
-    fn is_empty(self) -> bool {
-        self.len() == 0
-    }
-
-    /// 数据源长度。
-    pub(super) fn len(self) -> usize {
-        match self {
-            Self::Songs(songs) => songs.len(),
-            Self::Album(tracks) => tracks.len(),
-            Self::Playlist(entries) => entries.len(),
-        }
-    }
-
-    /// 按列表位置读取歌曲，超出列表范围时返回 `None`。
-    pub(super) fn song(self, view_index: usize) -> Option<&'a Song> {
-        match self {
-            Self::Songs(songs) => songs.get(view_index),
-            Self::Album(tracks) => tracks.get(view_index).map(|track| &track.song),
-            Self::Playlist(entries) => entries.get(view_index).map(|entry| &entry.song),
-        }
     }
 }
 

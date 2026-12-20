@@ -2,14 +2,15 @@
 
 use std::time::Instant;
 
-use crate::config::SearchFocusTransition;
 use mineral_channel_core::ChannelCaps;
 use mineral_model::{SearchKind, SourceKind};
 use rustc_hash::FxHashMap;
 
+use crate::config::SearchFocusTransition;
 use crate::render::anim::{Toggle, Transition};
+use crate::runtime::backend::Backend;
 
-use super::super::search_whitelist::{self, SearchWhitelist};
+use super::search_whitelist::{self, SearchWhitelist};
 use super::{KindResults, SearchSession};
 
 /// Search 布局态的输入焦点：token prompt 打字 / 结果列导航 / 详情面板。
@@ -92,7 +93,7 @@ pub struct SearchPage {
     reveal_seg: Option<PromptSegment>,
 
     /// per-source 搜索会话（query/kind/结果/光标独立，切 source 恢复）。
-    pub(crate) sessions: FxHashMap<SourceKind, SearchSession>,
+    pub(super) sessions: FxHashMap<SourceKind, SearchSession>,
 
     /// source / kind 下拉的配置白名单(见 [`SearchWhitelist`])。
     whitelist: SearchWhitelist,
@@ -177,6 +178,7 @@ impl SearchPage {
         inputs.observe(&self.current().is_some());
         if let Some(session) = self.current() {
             inputs.observe(&session.kind);
+            inputs.observe(&session.revision);
             let (before, after) = session.query_split();
             inputs.borrowed(before);
             inputs.borrowed(after);
@@ -329,13 +331,6 @@ impl SearchPage {
         self.close_reveal();
     }
 
-    /// 重新展开当前 chip 下拉（塌回后再 Enter），高亮落 `sel`，重播展开动画。
-    pub fn open_seg(&mut self, sel: usize) {
-        self.seg_open = true;
-        self.seg_sel = sel;
-        self.open_reveal(self.prompt_seg);
-    }
-
     /// 下拉高亮行设为 `sel`（调用方已钳到列表范围内）。
     pub fn set_seg_sel(&mut self, sel: usize) {
         self.seg_sel = sel;
@@ -350,6 +345,15 @@ impl SearchPage {
         self.spinner = self.spinner.wrapping_add(1);
         if let Some(kr) = self.active_results_mut() {
             kr.detail.tick();
+        }
+    }
+
+    /// 从浏览端点进入时建立会话；中途反向沿用搜索焦点与输入状态。
+    pub(in crate::app) fn toggle(&mut self, caps: &FxHashMap<SourceKind, ChannelCaps>) {
+        let entering = self.active.at_min();
+        self.active.toggle();
+        if entering && self.active.on() {
+            self.enter(caps);
         }
     }
 
@@ -398,11 +402,7 @@ impl SearchPage {
                 "search kind 白名单与各 source 可搜类型无交集,回退全量"
             );
         }
-        let kind = search_whitelist::default_kind(&self.whitelist, caps, source);
-        self.source = Some(source);
-        self.sessions
-            .entry(source)
-            .or_insert_with(|| SearchSession::new(kind));
+        self.switch_source(source, caps);
     }
 
     /// 当前 source 的搜索会话（只读）。
@@ -412,10 +412,7 @@ impl SearchPage {
 
     /// 当前 source 的搜索会话（可变；打字 / 翻页写入用）。
     pub fn current_mut(&mut self) -> Option<&mut SearchSession> {
-        match self.source {
-            Some(src) => self.sessions.get_mut(&src),
-            None => None,
-        }
+        self.sessions.get_mut(&self.source?)
     }
 
     /// 当前 source × 当前 kind 的结果桶（只读）：渲染结果列/详情的直达入口。
@@ -435,9 +432,21 @@ impl SearchPage {
             .flat_map(SearchSession::retained_results_mut)
     }
 
-    /// 按 source 找会话（可变）：搜索回包按事件自带 source 配对（可能非当前 source）。
-    pub fn session_for_mut(&mut self, source: SourceKind) -> Option<&mut SearchSession> {
-        self.sessions.get_mut(&source)
+    /// 切换来源不取消请求；改词后的迟到回包不再匹配。
+    pub(super) fn matching_session(
+        &mut self,
+        source: SourceKind,
+        query: &str,
+    ) -> Option<&mut SearchSession> {
+        self.sessions
+            .get_mut(&source)
+            .filter(|s| s.query() == query)
+    }
+
+    pub(super) fn release_subscriptions(&mut self, client: &dyn Backend) {
+        for session in self.sessions.values_mut() {
+            session.release_subscriptions(client);
+        }
     }
 
     /// 切 source：切到目标 source、确保会话存在（新建用其过 kind 白名单后的首项，已有会话则
@@ -446,11 +455,13 @@ impl SearchPage {
         // 已有会话时当帧直接换活跃桶(detail 头图立即变),计一次选中变化走防抖。
         self.last_sel_change = Instant::now();
         self.source = Some(source);
-        if self.sessions.contains_key(&source) {
-            return;
-        }
-        let kind = search_whitelist::default_kind(&self.whitelist, caps, source);
-        self.sessions.insert(source, SearchSession::new(kind));
+        self.sessions.entry(source).or_insert_with(|| {
+            SearchSession::new(search_whitelist::default_kind(
+                &self.whitelist,
+                caps,
+                source,
+            ))
+        });
     }
 
     /// 可搜索的 source 列表(白名单定序过滤,规则见 [`search_whitelist::source_options`]):
@@ -483,7 +494,7 @@ impl SearchPage {
             return false;
         };
         session.set_kind(kind);
-        let auto_search = !session.has_current_results() && !session.input.is_empty();
+        let auto_search = session.kind_results().is_none() && !session.query().is_empty();
         // 目标 kind 有缓存桶时当帧换 detail 头图,计一次选中变化走防抖。
         self.last_sel_change = Instant::now();
         auto_search
