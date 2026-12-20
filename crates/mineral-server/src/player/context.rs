@@ -15,6 +15,7 @@ use mineral_task::{ChannelFetchKind, Priority, Scheduler, Snapshot, TaskKind};
 use parking_lot::Mutex;
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
+use crate::favorites::FavoriteImports;
 use crate::media_cache::MediaCache;
 use crate::state::State;
 
@@ -86,7 +87,7 @@ pub(crate) struct Inner {
     /// 收藏(♥)persist 读改写 + canonical 推送的串行锁:让 toggle 与 connect 期 sync_favorites
     /// 互斥,防并发交错导致陈旧远端快照复活刚取消的收藏、或乐观收藏被整源桶替换清掉。
     /// 只护 persist 读写 + 推送,**不**跨远端网络调用(镜像 / fetch 都在锁外)。
-    pub(crate) favorites_lock: tokio::sync::Mutex<()>,
+    pub(crate) favorites_lock: AsyncMutex<FavoriteImports>,
 
     /// Serialize aggregate read submissions so overlapping membership changes cannot dedup away the last rebuild.
     pub(crate) aggregate_rebuild: AsyncMutex<()>,

@@ -80,9 +80,8 @@ fn is_em_tag(tag: &str) -> bool {
     inner == "em" || inner.starts_with("em ") || inner.starts_with("em\t")
 }
 
-/// 整数秒 → 毫秒(负值 / 越界饱和为 0)。B站各端点时长字段都是整数秒。
-pub(crate) fn seconds_to_ms(secs: i64) -> u64 {
-    u64::try_from(secs).unwrap_or(0).saturating_mul(1000)
+fn seconds_to_ms(secs: i64) -> Option<u64> {
+    u64::try_from(secs).ok()?.checked_mul(1000)
 }
 
 /// B站封面 URL → [`MediaUrl::Remote`]:协议相对(`//host/...`)补 `https:`,空串 → `None`。
@@ -97,31 +96,21 @@ fn cover_media_url(pic: &str) -> Option<MediaUrl> {
     MediaUrl::remote(&full).ok()
 }
 
-/// UP 主 → [`ArtistRef`](mid 入 BILIBILI namespace)。
-fn owner_artist_ref(owner: &VideoOwner) -> ArtistRef {
-    ArtistRef {
-        id: ArtistId::new(SourceKind::BILIBILI, owner.mid.to_string()),
-        name: owner.name.clone(),
-    }
-}
-
-/// 列表条目里的 `mid` + `author` → 单元素 [`ArtistRef`] 列表
-/// (mid 缺时退 `0`;author 缺则整个留空)。
+/// 只为有有效 mid 和名称的 UP 主提供艺人入口。
 fn author_artist_refs(mid: Option<i64>, author: Option<String>) -> Vec<ArtistRef> {
-    author
-        .map(|name| {
-            vec![ArtistRef {
-                id: ArtistId::new(SourceKind::BILIBILI, mid.unwrap_or_default().to_string()),
-                name,
-            }]
+    mid.filter(|mid| *mid > 0)
+        .zip(author)
+        .map(|(mid, name)| ArtistRef {
+            id: ArtistId::new(SourceKind::BILIBILI, mid.to_string()),
+            name,
         })
-        .unwrap_or_default()
+        .into_iter()
+        .collect()
 }
 
 /// 搜索结果视频项 → [`Album`](BV 即专辑,元信息版:曲目留空,分 P 详情走 `album_detail`)。
 ///
-/// 缺 `bvid` 无法定位,返回 `None`。标题 strip 高亮标签、封面补 `https`;artist 落 UP 主
-/// (mid 缺时退 `0`)。搜索响应不含发行时间 / P 数,`publish_time_ms`/`track_count` 留默认。
+/// 缺 `bvid` 无法定位，返回 `None`。搜索响应不含发行时间和分 P 数。
 pub(crate) fn search_video_to_album(item: SearchVideoItem) -> Result<Option<Album>> {
     let Some(bvid) = item.bvid else {
         return Ok(None);
@@ -157,7 +146,7 @@ pub(crate) fn view_page_to_song(
     pic: Option<&str>,
     page: &VideoPage,
 ) -> Result<Song> {
-    let duration_ms = Some(seconds_to_ms(page.duration));
+    let duration_ms = page.duration.and_then(seconds_to_ms);
     Ok(Song::builder()
         .web_url(Some(video_web_url(bvid, Some(page.page))?))
         .id(SongId::new(
@@ -165,7 +154,7 @@ pub(crate) fn view_page_to_song(
             format!("{bvid}:{}", page.page),
         ))
         .name(page.part.clone())
-        .artists(vec![owner_artist_ref(owner)])
+        .artists(author_artist_refs(owner.mid, Some(owner.name.clone())))
         .album(Some(AlbumRef {
             id: AlbumId::new(SourceKind::BILIBILI, bvid.to_owned()),
             name: video_title.to_owned(),
@@ -199,7 +188,7 @@ pub(crate) fn view_to_album(info: VideoInfo) -> Result<Album> {
             cid,
             page: 1,
             part: title.clone(),
-            duration: duration.unwrap_or(0),
+            duration,
         }],
     };
     let songs = pages
@@ -212,7 +201,7 @@ pub(crate) fn view_to_album(info: VideoInfo) -> Result<Album> {
         .id(AlbumId::new(SourceKind::BILIBILI, bvid))
         .name(title)
         .track_count(Some(track_count))
-        .artists(vec![owner_artist_ref(&owner)])
+        .artists(author_artist_refs(owner.mid, Some(owner.name)))
         .description(desc.unwrap_or_default())
         .publish_time_ms(pubdate.map(|s| s.saturating_mul(1000)))
         .cover_url(cover)
@@ -327,6 +316,7 @@ pub(crate) fn plan_fav_entry(media: FavMedia) -> Result<Option<FavEntryPlan>> {
     };
     if let Some(bvid) = bvid {
         song.unavailable = true;
+        song.duration_ms = None;
         Ok(Some(FavEntryPlan::Expand {
             bvid,
             fallback: song,
@@ -344,12 +334,12 @@ fn fav_media_to_song(media: FavMedia) -> Result<Option<Song>> {
         return Ok(None);
     };
     let title = media.title.unwrap_or_default();
-    let duration_ms = media.duration.map(seconds_to_ms);
+    let duration_ms = media.duration.and_then(seconds_to_ms);
     let cover = media.cover.as_deref().and_then(cover_media_url);
-    let artist = ArtistRef {
-        id: ArtistId::new(SourceKind::BILIBILI, media.upper.mid.to_string()),
-        name: media.upper.name,
-    };
+    let artists = media
+        .upper
+        .map(|upper| author_artist_refs(upper.mid, upper.name))
+        .unwrap_or_default();
     let album = AlbumRef {
         id: AlbumId::new(SourceKind::BILIBILI, bvid.clone()),
         name: title.clone(),
@@ -359,7 +349,7 @@ fn fav_media_to_song(media: FavMedia) -> Result<Option<Song>> {
             .web_url(Some(video_web_url(&bvid, Some(1))?))
             .id(SongId::new(SourceKind::BILIBILI, format!("{bvid}:1")))
             .name(title)
-            .artists(vec![artist])
+            .artists(artists)
             .album(Some(album))
             .duration_ms(duration_ms)
             .cover_url(cover)
@@ -376,13 +366,20 @@ fn fav_media_to_song(media: FavMedia) -> Result<Option<Song>> {
 ///   - `fid`: 收藏夹 id(响应 `info` 里不带,由调用方从请求透传)
 ///   - `info`: 收藏夹元信息
 ///   - `songs`: 已解析的曲目
-pub(crate) fn fav_list_to_playlist(fid: &str, info: FavInfo, songs: Vec<Song>) -> Playlist {
+pub(crate) fn fav_list_to_playlist(
+    fid: &str,
+    info: Option<&FavInfo>,
+    songs: Vec<Song>,
+) -> Playlist {
     let track_count = u64::try_from(songs.len()).unwrap_or(0);
     Playlist::builder()
         .id(PlaylistId::new(SourceKind::BILIBILI, fid.to_owned()))
-        .name(info.title)
-        .description(info.intro.unwrap_or_default())
-        .cover_url(info.cover.as_deref().and_then(cover_media_url))
+        .name(info.map_or_else(|| fid.to_owned(), |info| info.title.clone()))
+        .description(info.and_then(|info| info.intro.clone()).unwrap_or_default())
+        .cover_url(
+            info.and_then(|info| info.cover.as_deref())
+                .and_then(cover_media_url),
+        )
         .track_count(track_count)
         .entries(PlaylistEntry::enumerate(songs))
         .build()
@@ -392,7 +389,9 @@ pub(crate) fn fav_list_to_playlist(fid: &str, info: FavInfo, songs: Vec<Song>) -
 ///
 /// `videos`(投稿视频数)落 `album_count`——每 BV 一张专辑,语义正好;`usign` 落简介。
 pub(crate) fn search_user_to_artist(item: SearchUserItem) -> Result<Option<Artist>> {
-    let Some(mid) = item.mid else { return Ok(None) };
+    let Some(mid) = item.mid.filter(|mid| *mid > 0) else {
+        return Ok(None);
+    };
     Ok(Some(
         Artist::builder()
             .web_url(Some(artist_web_url(&mid.to_string())?))
@@ -752,7 +751,7 @@ mod tests {
                 .name("P2".to_owned())
                 .build(),
         ];
-        let playlist = fav_list_to_playlist("42", info, songs);
+        let playlist = fav_list_to_playlist("42", Some(&info), songs);
         assert_eq!(playlist.id, PlaylistId::new(SourceKind::BILIBILI, "42"));
         assert_eq!(
             playlist.track_count, 2,

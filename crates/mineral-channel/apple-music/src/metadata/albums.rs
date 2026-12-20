@@ -44,7 +44,11 @@ impl AlbumLoader {
     ) -> FetchStream<'a, Album> {
         Box::pin(try_stream! {
             let cached = match (cache, self.persist.as_deref()) {
-                (CachePolicy::UseCache, Some(store)) => store.get_album_cache(id).await?,
+                (CachePolicy::UseCache, Some(store)) => store.get_album_cache(id).await.unwrap_or_else(|error| {
+                    mineral_log::warn!(target: "apple_music", album = %id,
+                        error = mineral_log::chain(&error), "album cache read failed");
+                    None
+                }),
                 _ => None,
             };
             if let Some(entry) = cached {
@@ -62,8 +66,15 @@ impl AlbumLoader {
                 album,
                 expired_at: loaded_at + self.lifetime(id, loaded_at)?,
             };
-            if let Some(store) = &self.persist {
-                store.put_album_cache(&entry).await?;
+            if let Some(store) = &self.persist
+                && let Err(error) = store.put_album_cache(&entry).await
+            {
+                if cache == CachePolicy::Reload {
+                    Err(error)?;
+                } else {
+                    mineral_log::warn!(target: "apple_music", album = %id,
+                        error = mineral_log::chain(&error), "album cache write failed");
+                }
             }
             mineral_log::debug!(target: "apple_music", album = %id,
                 tracks = entry.album.tracks.len(), expired_at = %entry.expired_at,

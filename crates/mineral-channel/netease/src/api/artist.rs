@@ -28,8 +28,8 @@ pub async fn detail(transport: &Transport, id: &ArtistId) -> Result<ArtistDetail
     crate::wire::de::from_value(raw)
 }
 
-/// artist 粉丝数:`/api/artist/follow/count/get`(取 `data.fansCnt`;`data` 缺降级 0)。
-pub async fn follow_count(transport: &Transport, id: &ArtistId) -> Result<u64> {
+/// 读取 `data.fansCnt`，响应未提供计数时返回 `None`。
+pub async fn follow_count(transport: &Transport, id: &ArtistId) -> Result<Option<u64>> {
     let mut params = serde_json::Map::new();
     params.insert("id".into(), serde_json::json!(id.as_str()));
     let raw = transport
@@ -41,7 +41,7 @@ pub async fn follow_count(transport: &Transport, id: &ArtistId) -> Result<u64> {
         })
         .await?;
     let parsed: FollowCountResult = crate::wire::de::from_value(raw)?;
-    Ok(parsed.data.map_or(0, |d| d.fans_cnt))
+    Ok(parsed.data.and_then(|d| d.fans_cnt))
 }
 
 /// artist 专辑列表:`/api/artist/albums/{id}`(分页;曲目留空,按需走 `album_detail`)。

@@ -51,7 +51,7 @@ pub struct PlaylistInfo {
 
     /// 曲目版本戳(`trackUpdateTime`,unix ms;缓存条件刷新用)。
     #[serde(default, rename = "trackUpdateTime")]
-    pub track_update_time: i64,
+    pub track_update_time: Option<i64>,
 
     /// 全量曲目 id 顺序(最新顺序以远端为准;`limit=0` 也返回)。
     ///

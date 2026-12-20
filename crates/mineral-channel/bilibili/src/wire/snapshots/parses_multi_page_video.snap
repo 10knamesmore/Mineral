@@ -21,7 +21,9 @@ VideoInfo {
         1600000000,
     ),
     owner: VideoOwner {
-        mid: 12345,
+        mid: Some(
+            12345,
+        ),
         name: "UP主甲",
         face: "//i0.hdslb.com/face.jpg",
     },
@@ -31,13 +33,17 @@ VideoInfo {
                 cid: 1001,
                 page: 1,
                 part: "第一话",
-                duration: 240,
+                duration: Some(
+                    240,
+                ),
             },
             VideoPage {
                 cid: 1002,
                 page: 2,
                 part: "第二话",
-                duration: 240,
+                duration: Some(
+                    240,
+                ),
             },
         ],
     ),

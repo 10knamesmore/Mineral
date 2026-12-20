@@ -3210,10 +3210,12 @@ dependencies = [
 name = "mineral-channel-bilibili"
 version = "0.6.1"
 dependencies = [
+ "async-stream",
  "async-trait",
  "clap",
  "color-eyre",
  "derive-getters",
+ "futures-util",
  "hex",
  "insta",
  "isahc",
@@ -3248,6 +3250,7 @@ dependencies = [
  "color-eyre",
  "derive-getters",
  "futures-util",
+ "mineral-log",
  "mineral-model",
  "rustc-hash 2.1.2",
  "serde",

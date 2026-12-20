@@ -47,7 +47,7 @@ pub struct VideoInfo {
 #[derive(Debug, Clone, Deserialize)]
 pub struct VideoOwner {
     /// UP 主数字 ID。
-    pub mid: i64,
+    pub mid: Option<i64>,
 
     /// UP 主名。
     pub name: String,
@@ -71,7 +71,7 @@ pub struct VideoPage {
 
     /// 该 P 时长(秒)。
     #[serde(default)]
-    pub duration: i64,
+    pub duration: Option<i64>,
 }
 
 #[cfg(test)]

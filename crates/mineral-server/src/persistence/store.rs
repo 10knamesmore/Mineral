@@ -261,16 +261,8 @@ impl ServerStore {
             .collect())
     }
 
-    /// 把 remote membership snapshot 中尚未存在的 Song 作为同一 import batch 加入 Favorites。
-    ///
-    /// 整批只读取一次 `entered_at`；既有 membership 按 conflict no-op，不更新时间。返回顺序按
-    /// `(namespace, song_value)` 固定，与输入 HashSet iteration 无关。
-    ///
-    /// # Params:
-    ///   - `ids`: remote snapshot 中的全量 favorite SongId
-    ///
-    /// # Return:
-    ///   本次实际新插入的 SongId；降级句柄返回空。
+    /// 仅插入本地尚未收藏的歌曲。整批共用加入时间，无新增时不开事务。
+    /// 提交后按 `(namespace, song_value)` 返回实际新增的身份。
     pub async fn import_favorites(
         &self,
         ids: &FxHashSet<SongId>,
@@ -278,13 +270,18 @@ impl ServerStore {
         let Some(pool) = self.pool() else {
             return Ok(Vec::new());
         };
-        let mut ordered = ids.iter().cloned().collect::<Vec<SongId>>();
-        ordered.sort_by(|left, right| {
-            left.namespace()
-                .name()
-                .cmp(right.namespace().name())
-                .then_with(|| left.value().cmp(right.value()))
-        });
+        let mut by_source = FxHashMap::<_, Vec<_>>::default();
+        for id in ids {
+            by_source.entry(id.namespace()).or_default().push(id);
+        }
+        let mut additions = Vec::new();
+        for (source, candidates) in by_source {
+            let current = self.scope(source).loved_ids().await?;
+            additions.extend(candidates.into_iter().filter(|id| !current.contains(*id)));
+        }
+        if additions.is_empty() {
+            return Ok(Vec::new());
+        }
         let tx = pool
             .begin()
             .await
@@ -293,31 +290,29 @@ impl ServerStore {
                 source,
             })?;
         let entered_at = next_favorite_entry_time(&tx).await?;
-        let mut inserted = Vec::<SongId>::new();
-        for id in ordered {
-            let result = song_favorites::Entity::insert(song_favorites::ActiveModel {
+        let mut inserted = Vec::with_capacity(additions.len());
+        for batch in additions.chunks(100) {
+            let rows = batch.iter().map(|id| song_favorites::ActiveModel {
                 namespace: Set(id.namespace().name().to_owned()),
                 song_value: Set(id.value().to_owned()),
                 entered_at: Set(entered_at),
-            })
-            .on_conflict(
-                OnConflict::columns([
-                    song_favorites::Column::Namespace,
-                    song_favorites::Column::SongValue,
-                ])
-                .do_nothing()
-                .to_owned(),
-            )
-            .exec_without_returning(&tx)
-            .await
-            .map_err(|source| crate::persistence::Error::Record {
-                operation: "导入 favorite",
-                record: id.qualified(),
-                source,
-            })?;
-            if result > 0 {
-                inserted.push(id);
-            }
+            });
+            let keys = song_favorites::Entity::insert_many(rows)
+                .on_conflict(
+                    OnConflict::columns([
+                        song_favorites::Column::Namespace,
+                        song_favorites::Column::SongValue,
+                    ])
+                    .do_nothing()
+                    .to_owned(),
+                )
+                .exec_with_returning_keys(&tx)
+                .await
+                .map_err(|source| crate::persistence::Error::Database {
+                    operation: "批量导入收藏",
+                    source,
+                })?;
+            inserted.extend(keys);
         }
         tx.commit()
             .await
@@ -325,7 +320,11 @@ impl ServerStore {
                 operation: "提交 Favorites import 事务",
                 source,
             })?;
-        Ok(inserted)
+        inserted.sort_unstable();
+        Ok(inserted
+            .into_iter()
+            .map(|(source, value)| SongId::new(SourceKind::from_name(&source), value))
+            .collect())
     }
 
     /// 歌单缓存计数(只读)。供 CLI `cache status` 展示用。

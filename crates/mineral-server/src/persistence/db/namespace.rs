@@ -2,6 +2,7 @@
 
 use mineral_log::trace;
 use mineral_model::{AlbumId, ArtistId, CollectionIndex, PlaylistId, SongId, SourceKind};
+use rustc_hash::FxHashSet;
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{
     ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
@@ -232,12 +233,15 @@ impl NamespaceStore {
     ///
     /// # Return:
     ///   本 namespace 的 favorite SongId 集合。
-    pub async fn loved_ids(&self) -> crate::persistence::Result<rustc_hash::FxHashSet<SongId>> {
+    pub async fn loved_ids(&self) -> crate::persistence::Result<FxHashSet<SongId>> {
         let Some(db) = self.pool() else {
-            return Ok(rustc_hash::FxHashSet::default());
+            return Ok(FxHashSet::default());
         };
         let rows = song_favorites::Entity::find()
             .filter(song_favorites::Column::Namespace.eq(self.namespace()))
+            .select_only()
+            .column(song_favorites::Column::SongValue)
+            .into_tuple::<String>()
             .all(db)
             .await
             .map_err(|source| crate::persistence::Error::Database {
@@ -246,7 +250,7 @@ impl NamespaceStore {
             })?;
         Ok(rows
             .into_iter()
-            .map(|row| SongId::new(self.source, row.song_value))
+            .map(|value| SongId::new(self.source, value))
             .collect())
     }
 

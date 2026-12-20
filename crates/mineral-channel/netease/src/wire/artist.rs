@@ -57,7 +57,7 @@ pub struct FollowCountResult {
 pub struct FollowCountData {
     /// 粉丝数(字段名 `fansCnt`)。
     #[serde(default, rename = "fansCnt")]
-    pub fans_cnt: u64,
+    pub fans_cnt: Option<u64>,
 }
 
 /// `/api/artist/albums/{id}` 的响应。
@@ -131,7 +131,7 @@ mod tests {
         Ok(())
     }
 
-    /// 详情容错:briefDesc null、无 fansCount、hotSongs 缺失 → 空串/0/空列表。
+    /// 详情容错：briefDesc 为 null 时返回空串，hotSongs 缺失时返回空列表。
     #[test]
     fn artist_detail_tolerates_missing_fields() -> color_eyre::Result<()> {
         let raw = serde_json::json!({
@@ -145,7 +145,7 @@ mod tests {
         Ok(())
     }
 
-    /// follow/count 端点:取出 `data.fansCnt` 作粉丝数;`data` 缺则降级 0。
+    /// follow/count 端点：取出 `data.fansCnt` 作粉丝数，缺失时保持未知。
     #[test]
     fn parses_follow_count() -> color_eyre::Result<()> {
         use super::FollowCountResult;
@@ -153,10 +153,10 @@ mod tests {
         let raw =
             serde_json::json!({ "code": 200, "data": { "fansCnt": 176_396, "follow": true } });
         let r: FollowCountResult = from_value(raw)?;
-        assert_eq!(r.data.map(|d| d.fans_cnt), Some(176_396));
+        assert_eq!(r.data.and_then(|d| d.fans_cnt), Some(176_396));
 
         let empty: FollowCountResult = from_value(serde_json::json!({ "code": 200 }))?;
-        assert!(empty.data.is_none(), "data 缺 → None(调用方降级 0)");
+        assert!(empty.data.is_none());
         Ok(())
     }
 

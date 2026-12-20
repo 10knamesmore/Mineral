@@ -1,7 +1,7 @@
 //! Executes explicit metadata operations and batches missing catalog relationships.
 
 use mineral_channel_core::Page;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::de::DeserializeOwned;
 
 use super::MetadataClient;
@@ -49,20 +49,13 @@ impl MetadataClient {
         response.take::<T>()
     }
 
-    /// Enrich catalog recordings without replacing library membership or reordering duplicates.
-    pub(super) async fn hydrate_songs<'a>(
+    pub(super) async fn catalog_songs<'a>(
         &self,
-        songs: impl IntoIterator<Item = &'a mut SongResource>,
+        ids: impl IntoIterator<Item = &'a str>,
         relationships: SongRelationships,
-    ) -> Result<()> {
-        let songs: Vec<_> = songs.into_iter().collect();
-        let ids: Vec<_> = songs
-            .iter()
-            .filter_map(|song| match &song.id {
-                ResourceId::Catalog(id) => Some(id.as_str()),
-                ResourceId::Library(_) => None,
-            })
-            .collect();
+    ) -> Result<FxHashMap<String, SongResource>> {
+        let mut seen = FxHashSet::default();
+        let ids: Vec<_> = ids.into_iter().filter(|id| seen.insert(*id)).collect();
         let mut details = FxHashMap::default();
         for batch in ids.chunks(100) {
             let page: ResourcePage<SongResource> = self
@@ -75,6 +68,21 @@ impl MetadataClient {
                 details.insert(song.id.as_str().to_owned(), song);
             }
         }
+        Ok(details)
+    }
+
+    /// Enrich catalog recordings without replacing library membership or reordering duplicates.
+    pub(super) async fn hydrate_songs<'a>(
+        &self,
+        songs: impl IntoIterator<Item = &'a mut SongResource>,
+        relationships: SongRelationships,
+    ) -> Result<()> {
+        let songs: Vec<_> = songs.into_iter().collect();
+        let ids = songs.iter().filter_map(|song| match &song.id {
+            ResourceId::Catalog(id) => Some(id.as_str()),
+            ResourceId::Library(_) => None,
+        });
+        let details = self.catalog_songs(ids, relationships).await?;
         for song in songs {
             if let ResourceId::Catalog(id) = &song.id
                 && let Some(detail) = details.get(id)
