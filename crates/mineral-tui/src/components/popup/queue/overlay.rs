@@ -111,7 +111,7 @@ impl QueueOverlay {
     }
 
     /// 选中行在屏幕上的矩形(供其上叠 `y` 复制菜单贴行下方弹)。停靠几何与渲染同源
-    /// ([`dock_full_rect`]),内区去边框后:表头占 1 行,选中行 = 内区 y + 1 + (光标 − 视口
+    /// ([`crate::components::popup::dock_full_rect`]),内区去边框后:表头占 1 行,选中行 = 内区 y + 1 + (光标 − 视口
     /// offset)。`offset` 走只读 `Frozen` 快照,平移途中 `pin_cursor` 钳边与渲染端一致。
     pub(crate) fn row_anchor(&self, ctx: &QueueInput<'_>) -> Rect {
         let full = ctx.panel_area;

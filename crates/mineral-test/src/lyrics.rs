@@ -2,7 +2,7 @@
 //! 翻译 / 罗马音四种数据齐全的复杂场景,数据取自实际播放时的 MPRIS metadata。
 //!
 //! 原文走逐字 MPRIS 导出(`{start,duration,text}` JSON),反序列化后映射成逐字
-//! [`LyricLine`](mineral_model::LyricLine)(`kind = Words`);翻译 / 罗马音是行级 LRC,
+//! [`LyricLine`]（`kind = Words`）；翻译和罗马音是行级 LRC，
 //! 走 [`parse_lrc`](mineral_model::parse_lrc)。
 
 use mineral_model::{LineKind, LyricLine, Lyrics, Song, Word};

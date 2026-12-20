@@ -1,8 +1,8 @@
 //! `o`(上下文操作)/ `y`(复制)两个 PopMenu 的构造:内容由「光标实体 × 所在视图」
 //! 决定,确认产出 [`MenuAction`] 回 [`App::run_menu_action`](super::App) 执行。
 //!
-//! 锚点 = 选中行的屏幕矩形,由上一帧面积([`AppState::frame_area`])重算布局 +
-//! 列表滚动态的只读 offset 还原;菜单贴行下方弹出(`Placement::Below`)。
+//! 按上一帧的 `state.ui.frame_area` 和列表滚动偏移还原选中行的位置，
+//! 菜单贴在该行下方弹出（`Placement::Below`）。
 
 use crate::app::AppOverlay;
 

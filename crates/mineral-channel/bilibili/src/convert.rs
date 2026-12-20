@@ -213,7 +213,7 @@ pub(crate) fn view_to_album(info: VideoInfo) -> Result<Album> {
 /// 经 IPC 穿透到播放/下载层(见 `stream_headers` 通道)。
 ///
 /// upos CDN 两个头都校验——curl 实测:缺任一(仅 Referer / 仅 UA)都 403,两者齐备才 206。
-/// 复用 transport 的 [`REFERER`]/[`UA`] 常量,与 API 请求同源。
+/// 与 API 请求共用 [`crate::transport::headers::REFERER`] 和 [`crate::transport::headers::UA`]。
 fn playback_stream_headers() -> Vec<(String, String)> {
     use crate::transport::headers::{REFERER, UA};
 

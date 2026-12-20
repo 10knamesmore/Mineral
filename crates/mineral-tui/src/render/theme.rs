@@ -1,8 +1,7 @@
 //! UI 主题色板:14 个 color token,生产路径由配置落地。
 //!
-//! 所有 widget 渲染都从 [`Theme`] 取色,避免散落的硬编码 RGB。来源徽标色是 per-source 配置
-//! (`sources.<name>.color`),由 [`SourceColors`] 按 source 名解析(命中走配置色,未配置走中立
-//! 兜底)——不用一个闭合调色枚举强塞进开放的来源集合。
+//! 组件从 [`Theme`] 取色。[`resolve_source_color`] 按来源名解析徽标色，
+//! 未配置的来源使用中性色。
 
 use crate::config::{ColorRef, TuiConfig};
 use crate::render::palette::Rgb;

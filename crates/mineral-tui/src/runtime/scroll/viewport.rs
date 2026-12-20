@@ -179,7 +179,7 @@ impl ListScroll {
     }
 
     /// 平移视口目标 `delta_rows` 行(C-d 族:光标与视口同移,保持光标的屏上相对位置)。
-    /// 下界钳 0,上界交给 [`Self::prepare_offset`](视口高度由准备阶段提供)。
+    /// 下界为 0；[`Self::prepare_offset`] 在取得视口高度后计算上界。
     ///
     /// # Params:
     ///   - `delta_rows`: 行数增量(向下为正)

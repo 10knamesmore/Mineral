@@ -262,7 +262,7 @@ impl TrailLeg {
 ///
 /// 与 [`Toggle`](即时缓动、零迟滞)解耦:一个即时的 [`Toggle`] 驱动几何,另一台
 /// [`TrailingToggle`] 跟随它驱动背景色,使背景落在几何后面淡入 / 淡出,而非严丝合缝同步。
-/// 进度取 [`Transition::eased`](进度的固定函数),故驱动源中途反向也连续不跳变(反向即
+/// [`Transition::eased`] 只取决于当前进度，驱动源中途反向时也不会跳变(反向即
 /// 从当前进度平滑折回);`delay` 只冻结推进,不引入跳变。
 #[derive(Clone, Copy, Debug)]
 pub struct TrailingToggle {

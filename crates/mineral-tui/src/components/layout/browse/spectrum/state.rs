@@ -276,7 +276,7 @@ pub struct SpectrumState {
     /// 长度 = 当前 bar_count;渲染经 [`Self::bar_at`] 收整。
     bars: Vec<f32>,
 
-    /// peak 目标高度(hold/fall 状态机维护),0..=[`SPECTRUM_RES`]。peaks[i] >= bars[i] 恒成立。
+    /// 峰值由保持和回落过程更新，上限为 [`SPECTRUM_RES`]，且 `peaks[i] >= bars[i]`。
     peaks: Vec<f32>,
 
     /// 每根条剩余 hold tick 数。归零后 peak target 开始下落。

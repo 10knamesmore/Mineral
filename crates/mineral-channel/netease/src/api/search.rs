@@ -20,7 +20,7 @@ const PATH: &str = "/weapi/search/get";
 const CLOUD_PATH: &str = "/weapi/cloudsearch/get/web";
 
 /// 打搜索端点拿原始响应。`stype` 1=单曲, 10=专辑, 100=artist, 1000=歌单;`path` 选 [`PATH`]
-/// 或 [`CLOUD_PATH`](两者参数同构,仅响应形态不同)。
+/// 或 [`CLOUD_PATH`]。两个端点接受相同的参数，返回不同格式的响应。
 async fn search_raw(
     transport: &Transport,
     path: &str,

@@ -16,10 +16,10 @@ pub struct AppleMusicConfig {
     /// Maximum age of a cached website developer token; JWT expiry can shorten it.
     developer_token_cache_ttl: Duration,
 
-    /// Apple lyrics translation language tag; None omits l[lyrics].
+    /// Apple lyrics translation language tag; `None` omits `l[lyrics]`.
     lyrics_translation_language: Option<String>,
 
-    /// Apple lyrics romanization script tag; None omits l[script].
+    /// Apple lyrics romanization script tag; `None` omits `l[script]`.
     lyrics_romanization_script: Option<String>,
 
     /// Persistent album-detail cache lifetime, supplied by the daemon.

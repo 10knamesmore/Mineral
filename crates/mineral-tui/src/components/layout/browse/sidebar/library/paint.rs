@@ -207,7 +207,7 @@ impl crate::components::lifecycle::Prepare for TrackList {
     }
 }
 
-/// 渲染 Library 视图到给定 [`Buffer`](正常渲染与离屏过渡合成共用此入口)。
+/// 将曲目视图绘入 [`Buffer`]。正常显示和离屏过渡共用此入口。
 impl TrackView<'_> {
     /// 根据已准备的输入绘制，重复调用不推进本组件。
     pub(crate) fn paint(&self, area: Rect, buf: &mut Buffer) {

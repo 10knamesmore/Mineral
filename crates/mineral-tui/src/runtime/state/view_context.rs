@@ -42,7 +42,7 @@ impl AppState {
         }
     }
 
-    /// 终端是否持有输入焦点。从 [`Self::dim`] 反读(变灰 = 未聚焦);上报 daemon 用。
+    /// 上报给 daemon 的终端输入焦点状态。
     pub fn focused(&self) -> bool {
         !self.ui.dim.on()
     }

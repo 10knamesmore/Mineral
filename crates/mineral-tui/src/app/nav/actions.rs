@@ -36,11 +36,11 @@ pub(crate) enum BrowseEffect {
         context: mineral_protocol::QueueContextWire,
     },
 
-    /// 全屏态滚动歌词(歌词数据是 model,落地走既有 [`AppState::scroll_lyrics`])。
+    /// 全屏时由 [`crate::runtime::state::AppState::scroll_lyrics`] 滚动歌词。
     ScrollLyrics(ScrollStep),
 
     /// 全屏手动浏览(已脱离)时 Enter 跳到焦点行时间点(seek + 回附着态);
-    /// 落地走 [`AppState::lyric_focus_seek_target`],无时间戳行则无跳转目标。
+    /// [`crate::runtime::state::AppState::lyric_focus_seek_target`] 跳过没有时间戳的行。
     SeekLyricFocus,
 
     /// 把当前 track_pos 记忆表落盘(persist 档;表本身已在 Browse 内更新)。
@@ -195,7 +195,7 @@ impl BrowsePage {
 
     /// 在当前视图「进入」:Playlists 进选中歌单的 Library(含深度命中定位 / 位置记忆恢复);
     /// Library 吐 [`BrowseEffect::PlayQueue`] 起播选中曲。全屏态改吐
-    /// [`BrowseEffect::SeekLyricFocus`](脱离浏览时跳到焦点行)/ 附着态无焦点则吞掉。
+    /// [`BrowseEffect::SeekLyricFocus`]，跳到焦点行；没有焦点时忽略。
     fn activate_selection(&mut self, model: BrowseModel<'_>) -> BrowseEffect {
         if self.fullscreen.on() {
             // 全屏手动浏览(已脱离,有焦点行)→ Enter 跳到焦点行时间点;附着态无焦点,吞掉。

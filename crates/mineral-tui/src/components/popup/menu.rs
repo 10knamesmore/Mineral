@@ -1,7 +1,7 @@
 //! PopMenu:锚定弹出的轻量选择菜单,一个组件多处复用(上下文操作菜单 / 复制菜单 /
 //! 加入歌单选择器)。
 //!
-//! 定位走 [`Placement`](super::placement::Placement) 锚定算法(非居中/dock),
+//! 定位走 [`Placement`] 锚定算法(非居中/dock),
 //! 进退场是方向性揭开(贴锚边先出现),动画由
 //! [`OverlayStack`](super::stack::OverlayStack) 托管。
 

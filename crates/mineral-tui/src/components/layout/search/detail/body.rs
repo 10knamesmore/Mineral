@@ -182,7 +182,7 @@ fn draw_artist_tabs(buf: &mut Buffer, area: Rect, section: ArtistSection, theme:
     Widget::render(Paragraph::new(line), area, buf);
 }
 
-/// 曲目表（♥/title/[artist]/[album]/len，带表头）：对齐 browse library 表风格。
+/// 带表头的曲目表，沿用曲库布局。艺人和专辑列按需显示。
 /// `cols` 选中间列、按面板宽度降级；`list` 选中行整行高亮 + nvim 视口滚动，
 /// 已收藏显 `♥`。
 fn draw_track_list(

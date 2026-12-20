@@ -112,7 +112,7 @@ struct RowMarkers {
 /// 划分 per-item 平分区间：喜欢标记染红条目所属区间，光晕按区间计算半径，并至少扩展
 /// 配置指定的行数；左列只归光标。
 /// 在播格显示 `◆`：没被吸住时保持主题绿；光标点进入 `minimap.magnet_dots` 个点内
-/// 就被吸走——光标点不显示，`◆` 按 [`MagnetProgress`] 缓动淡向光标色，光晕同步淡出。
+/// 就隐藏光标点，`◆` 按 [`crate::runtime::scroll::position::MagnetProgress`] 渐变为光标色，光晕同步淡出。
 /// 空列表保留淡色盲文轨道。
 ///
 /// # Params:

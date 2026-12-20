@@ -158,7 +158,7 @@ fn love_cell(loved: bool, theme: &Theme) -> Cell<'static> {
 }
 
 /// 把一首裸 [`Song`] 装配成曲目表的一行（纯文本，无搜索高亮）：
-/// ♥ / [封面空列] / title / [artist 首位] / [album] / len。
+/// 列顺序：`♥ / [封面空列] / title / [首位艺人] / [album] / len`。
 ///
 /// # Params:
 ///   - `song`: 该行歌曲

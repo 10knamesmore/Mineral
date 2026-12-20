@@ -28,7 +28,7 @@ enum Mode {
     Off,
 }
 
-/// 把配置的滚动方式映射成 [`Mode`](各方式独有节奏一并折算成拍)。
+/// 将滚动方式映射成 [`Mode`]，并把对应的时间间隔换算成拍数。
 fn marquee_mode(cfg: &crate::config::MarqueeConfig, tick_ms: u64) -> Mode {
     match *cfg.mode() {
         crate::config::MarqueeMode::Loop => Mode::Loop,

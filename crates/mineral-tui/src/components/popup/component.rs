@@ -1,7 +1,7 @@
 //! 浮层基础组件:统一的 [`Overlay`] 抽象。
 //!
 //! chrome 提供居中布局与弹出动画；实现方声明外框、内容与边框绘制、按键响应。
-//! 浮层开合动画由 stack 托管 [`Transition`]；按键产出 [`OverlayAction`] 回传 App 执行。
+//! 浮层栈管理开合动画 [`crate::render::anim::Transition`]；按键生成的 [`OverlayAction`] 由 App 执行。
 
 use crate::config::{MenuAlign, MenuReveal};
 use crossterm::event::KeyEvent;
@@ -232,7 +232,7 @@ pub(crate) trait Overlay {
     fn on_key(&mut self, key: &KeyEvent, ctx: &Self::Input<'_>) -> OverlayResponse;
 
     /// 处理一个已查表命中的全局 [`Action`]。返回 `None` 表示本浮层不认这个动作,
-    /// 分发器回落到 [`Self::on_key`](裸键路径,浮层私有键)。默认全部不认。
+    /// 分发器回落到 [`Self::on_key`] 处理浮层私有按键。默认忽略。
     ///
     /// 与主 keymap 统一的是 dispatch 入口与动作概念(导航族经此跟随键位重映射与
     /// behavior 步长);浮层私有意图仍走 [`OverlayAction`],不并入全局枚举。

@@ -39,7 +39,7 @@ enum Life {
         /// 退场时刻(推送时 = `now + flash_ttl`)。
         deadline: Instant,
 
-        /// 顶替键:同 key 的后续 [`Notifications::flash_keyed`] 替换本条内容并
+        /// 顶替键:同 key 的后续 [`Notifications::flash_keyed_for`] 替换本条内容并
         /// 续 TTL;`None` 为匿名 flash,不参与顶替。
         key: Option<String>,
     },

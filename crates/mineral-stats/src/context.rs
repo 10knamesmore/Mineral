@@ -1,8 +1,7 @@
 //! 队列上下文:一个队列「来自哪」,随队列建立、被其后每个 plays 行继承。
 //!
-//! 与 [`crate::PlayOrigin`](发起方式)分层——单一 origin 有归属漏洞(从歌单点第一
-//! 首后自动连播 20 首,后 19 行只知道 AutoAdvance,「最常听的歌单」就断了)。上下文
-//! 层补齐队列级归属。落库拍平成 `context_kind` + `context_ref` 双列。
+//! [`crate::PlayOrigin`] 记录单次播放的发起方式。从歌单点播后，后续自动连播的歌曲
+//! 虽由 `AutoAdvance` 触发，仍归属原歌单。队列来源存入 `context_kind` 和 `context_ref`。
 
 use mineral_model::{AlbumId, ArtistId, PlaylistId};
 
