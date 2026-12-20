@@ -58,8 +58,8 @@ pub(crate) trait Backend: Send + Sync {
     /// 下载摘要。
     fn downloads_summary(&self) -> mineral_protocol::DownloadSummary;
 
-    /// 下载明细(未订阅 / 未就绪为 `None`)。
-    fn downloads_detail(&self) -> Option<DownloadsDetailMirror>;
+    /// 明细就绪后借用当前镜像。
+    fn with_downloads_detail(&self, f: &mut dyn FnMut(&DownloadsDetailMirror));
 
     /// 订阅主题(引用计数)。
     ///

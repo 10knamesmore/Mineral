@@ -177,6 +177,8 @@ impl PlaybackMirror {
 /// 下载明细镜像:顺序 + 行表,静态字段与进度分离。
 #[derive(Clone, Debug, Default)]
 pub struct DownloadsDetailMirror {
+    revision: Revision,
+
     /// 展示顺序(active / queued / 最近终态)。
     order: Vec<DownloadId>,
 
@@ -185,6 +187,12 @@ pub struct DownloadsDetailMirror {
 }
 
 impl DownloadsDetailMirror {
+    /// 当前订阅中的本地修订；即使重新同步，应用下一份快照时也会推进。
+    #[must_use]
+    pub fn revision(&self) -> Revision {
+        self.revision
+    }
+
     /// 按展示顺序返回行。
     #[must_use]
     pub fn rows(&self) -> Vec<SongDownloadView> {
@@ -208,6 +216,7 @@ impl DownloadsDetailMirror {
     fn replace(&mut self, rows: Vec<SongDownloadView>) {
         self.order = rows.iter().map(|row| row.id.clone()).collect();
         self.rows = rows.into_iter().map(|row| (row.id.clone(), row)).collect();
+        self.revision = self.revision.next();
     }
 
     /// 替换展示顺序(增量包携带的顺序变化)。
@@ -572,9 +581,10 @@ impl Mirror {
             UpdatePayload::DownloadsDetailHead { .. } => return ApplyOutcome::Resync,
             UpdatePayload::DownloadsDetailPart { .. } => return ApplyOutcome::Resync,
             UpdatePayload::DownloadsDetailDelta(delta) => {
-                let detail = state
-                    .downloads_detail
-                    .get_or_insert_with(DownloadsDetailMirror::default);
+                let Some(detail) = state.downloads_detail.as_mut() else {
+                    return ApplyOutcome::Resync;
+                };
+                detail.revision = detail.revision.next();
                 if let Some(order) = delta.order {
                     detail.set_order(order);
                 }

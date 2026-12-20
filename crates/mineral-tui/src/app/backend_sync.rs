@@ -58,10 +58,14 @@ impl App {
     fn sync_downloads_subscription(&mut self) {
         let open = self.overlays.has_downloads();
         if open == self.downloads_subscribed {
-            if open && let Some(detail) = self.client.downloads_detail() {
-                self.state.models.downloads = detail.rows();
-                self.overlays
-                    .clamp_downloads(self.state.models.downloads.len());
+            if open {
+                self.client.with_downloads_detail(&mut |detail| {
+                    if self.downloads_revision != Some(detail.revision()) {
+                        self.downloads_revision = Some(detail.revision());
+                        self.state.models.downloads = detail.rows();
+                        self.overlays.clamp_downloads(detail.len());
+                    }
+                });
             }
             return;
         }
@@ -77,6 +81,7 @@ impl App {
         }
         self.downloads_subscribed = open;
         if !open {
+            self.downloads_revision = None;
             self.state.models.downloads.clear();
         }
     }
