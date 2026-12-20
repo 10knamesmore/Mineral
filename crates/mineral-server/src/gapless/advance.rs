@@ -42,9 +42,7 @@ pub(crate) fn decide_advance(finished_advanced: bool, playing: bool, has_queued:
     }
 }
 
-/// 无缝边界已由引擎完成轮转(下一曲正在播),服务端据此把「已预排」扶正为「当前」:
-/// current=queued、queue_sel 推进到它在队列的位置、resolved/origin 轮转、
-/// 歌词与预拉状态复位。
+/// 引擎已无缝切到下一曲。取消旧实例，将预排实例和已打开的媒体一起移到当前曲。
 ///
 /// # Params:
 ///   - `st`: 播放状态(原地轮转)
@@ -69,8 +67,6 @@ pub(crate) fn adopt_queued(st: &mut State) -> Option<SongId> {
     st.media_info = Some(queued.media_info);
     st.direct_media = queued.direct_media;
     st.play_origin = Some(queued.origin);
-    st.current_lyrics = None;
-    st.current_lyrics_song_id = None;
     // 边界消费:本窗口的否决已完成使命(预测/推进都越过了被否决曲),清空。
     st.prefetch_vetoed.clear();
     st.bump_current();

@@ -10,7 +10,9 @@ use crate::components::layout::shared::thumbnails::thumbnail_phase;
 use crate::components::lifecycle::ComponentView;
 use crate::image::ImageNeeds;
 use crate::render::theme::Theme;
+use crate::runtime::collection::CollectionGroup;
 use crate::runtime::state::AppState;
+use mineral_protocol::ReadKind;
 use ratatui::{Frame, layout::Rect};
 
 /// 借出当前曲目列表所需的数据，不把应用状态传入组件。
@@ -47,6 +49,19 @@ pub(crate) fn tracks<'a>(
     })
 }
 
+fn collection_loading(state: &AppState) -> bool {
+    let kind = match state.ui.browse.collections.group() {
+        CollectionGroup::Playlists => ReadKind::MyPlaylists,
+        CollectionGroup::Albums => ReadKind::MyAlbums,
+    };
+    state
+        .models
+        .reads
+        .by_kind
+        .get(&kind)
+        .is_some_and(|n| *n > 0)
+}
+
 /// 借出歌单模型与加载状态。
 pub(crate) fn playlists<'a>(
     state: &'a AppState,
@@ -61,7 +76,7 @@ pub(crate) fn playlists<'a>(
         list.view(
             CollectionInput {
                 library: &state.models.library,
-                loading: state.models.tasks_snapshot.running > 0,
+                loading: collection_loading(state),
             },
             env,
             state.resources.images.ready(),
@@ -89,6 +104,7 @@ fn motion(state: &AppState) -> crate::runtime::scroll::list::ScrollMotion {
 /// 组合可见列表的准备，再把资源需求交回图片管线。
 pub(crate) fn prepare(area: Rect, state: &mut AppState, theme: &Theme, advance: bool) {
     let motion = motion(state);
+    let loading = collection_loading(state);
     let image_phase = thumbnail_phase(
         state.image_render_phase(),
         motion,
@@ -112,7 +128,7 @@ pub(crate) fn prepare(area: Rect, state: &mut AppState, theme: &Theme, advance: 
             area,
             CollectionInput {
                 library: &state.models.library,
-                loading: state.models.tasks_snapshot.running > 0,
+                loading,
             },
             &mut cx,
         );

@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 use mineral_audio::AudioHandle;
 use mineral_model::AudioSnapshot;
 use mineral_protocol::{
-    DownloadDetailDelta, DownloadDetailUpdate, DownloadSummary, Event, SongDownloadView,
+    DownloadDetailDelta, DownloadDetailUpdate, DownloadSummary, Event, ReadActivity,
+    SongDownloadView,
 };
-use mineral_task::Snapshot;
 use rustc_hash::FxHashMap;
 use tokio::sync::{broadcast, watch};
 
@@ -25,9 +25,6 @@ const PLAYBACK_SAMPLE_MS: u64 = 100;
 /// 播放中重锚周期(位置由 client 本地推进,这里只做周期校准)。
 const PLAYBACK_REANCHOR_MS: u64 = 100;
 
-/// 任务摘要采样节奏。
-const TASKS_SAMPLE_MS: u64 = 250;
-
 /// 下载摘要采样节奏。
 const DOWNLOADS_SUMMARY_SAMPLE_MS: u64 = 250;
 
@@ -37,8 +34,8 @@ pub(crate) struct DomainPublishers {
     /// 播放锚点最新值。
     playback: watch::Receiver<AudioSnapshot>,
 
-    /// 任务摘要最新值。
-    tasks: watch::Receiver<Arc<Snapshot>>,
+    /// 正在排队和执行的读取。
+    reads: watch::Receiver<ReadActivity>,
 
     /// 下载摘要最新值。
     downloads_summary: watch::Receiver<Arc<DownloadSummary>>,
@@ -46,7 +43,7 @@ pub(crate) struct DomainPublishers {
     /// PCM 中继。
     pcm: PcmRelay,
 
-    /// 事件 hub(Toast / Lifecycle / Config / Task / Property)。
+    /// 共享状态变更与通知。
     events: broadcast::Sender<Event>,
 }
 
@@ -56,9 +53,8 @@ impl DomainPublishers {
         self.playback.clone()
     }
 
-    /// 订阅任务摘要。
-    pub(crate) fn tasks(&self) -> watch::Receiver<Arc<Snapshot>> {
-        self.tasks.clone()
+    pub(crate) fn reads(&self) -> watch::Receiver<ReadActivity> {
+        self.reads.clone()
     }
 
     /// 订阅下载摘要。
@@ -80,7 +76,7 @@ impl DomainPublishers {
 /// 起全部领域发布链路。
 ///
 /// # Params:
-///   - `player`: 播放状态和任务摘要
+///   - `player`: 播放状态和读取摘要
 ///   - `downloads`: 下载摘要来源
 ///   - `events`: 事件 hub(已有生产者)
 ///   - `pcm`: PCM 中继
@@ -91,11 +87,11 @@ pub(crate) fn spawn(
     pcm: PcmRelay,
 ) -> DomainPublishers {
     let playback = spawn_playback_publisher(player.audio().clone());
-    let tasks = spawn_tasks_publisher(player.clone());
+    let reads = player.library().reads().activity();
     let downloads_summary = spawn_downloads_summary(downloads);
     DomainPublishers {
         playback,
-        tasks,
+        reads,
         downloads_summary,
         pcm,
         events,
@@ -143,28 +139,6 @@ fn playback_changed(previous: &AudioSnapshot, current: &AudioSnapshot) -> bool {
         || previous.next_duration_ms != current.next_duration_ms
         || previous.next_ready != current.next_ready
         || previous.sample_rate_hz != current.sample_rate_hz
-}
-
-/// 任务摘要发布:变化才发(初值即当前摘要,新订阅者立刻拿到)。
-fn spawn_tasks_publisher(player: PlayerCore) -> watch::Receiver<Arc<Snapshot>> {
-    let initial = player.task_snapshot();
-    let (tx, rx) = watch::channel(Arc::new(initial.clone()));
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_millis(TASKS_SAMPLE_MS));
-        let mut last = Some(initial);
-        loop {
-            tick.tick().await;
-            let snapshot = player.task_snapshot();
-            let changed = last.as_ref().is_none_or(|previous| {
-                previous.running != snapshot.running || previous.by_kind != snapshot.by_kind
-            });
-            if changed {
-                last = Some(snapshot.clone());
-                let _ = tx.send(Arc::new(snapshot));
-            }
-        }
-    });
-    rx
 }
 
 /// 下载摘要变化才发布；明细订阅直接读取管理任务合并后的快照。

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use crate::persistence::ServerStore;
 use mineral_channel_core::MusicChannel;
 use mineral_model::SourceKind;
-use mineral_protocol::PlayMode;
+use mineral_protocol::{PlayMode, PlaylistOp, SearchPayload};
 use mineral_stats::FinishReason as StatsFinishReason;
 use mineral_test::song;
 use pretty_assertions::assert_eq;
@@ -538,12 +538,9 @@ async fn config_reload_records_system_event() -> color_eyre::Result<()> {
     Ok(())
 }
 
-/// record_playlist_op:成功 Create + 失败多曲 AddSongs 各落一条 playlist_ops(行为域)。
-/// 直接驱动接线方法,验证 op 名 / 错误映射真产数据。
+/// 保存和删除自建歌单各记录一次操作。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn playlist_op_records_to_stats_db() -> color_eyre::Result<()> {
-    use mineral_model::PlaylistId;
-    use mineral_task::{PlaylistWriteOp, WriteError};
     let dir = tempfile::tempdir()?;
     let store = mineral_stats::StatsStore::open(&dir.path().join("stats.db")).await?;
     let params = crate::params_from_config(crate::config::DaemonConfig::defaults()?.stats());
@@ -551,27 +548,26 @@ async fn playlist_op_records_to_stats_db() -> color_eyre::Result<()> {
     let channels: Vec<Arc<dyn MusicChannel>> = vec![Arc::new(RecordingChannel::default())];
     let core = core_with_events_stats(
         channels,
-        ServerStore::disabled(),
-        /*music_dir*/ None,
+        ServerStore::open(&dir.path().join("library.db")).await?,
+        None,
         MediaCache::disabled(),
-        tokio::sync::broadcast::channel(/*capacity*/ 8).0,
-        /*script*/ None,
+        tokio::sync::broadcast::channel(8).0,
+        None,
         recorder,
     )?;
-    core.record_playlist_op(
-        &PlaylistWriteOp::Create {
-            source: SourceKind::NETEASE,
-            name: "mix".to_owned(),
-        },
-        None,
-    );
-    core.record_playlist_op(
-        &PlaylistWriteOp::AddSongs {
-            id: PlaylistId::new(SourceKind::NETEASE, "1"),
-            songs: vec![song("a").id, song("b").id],
-        },
-        Some(&WriteError::RateLimited),
-    );
+    let id = core
+        .library()
+        .playlist_operation(
+            PlaylistOp::SaveQueue {
+                name: "mix".to_owned(),
+            },
+            || vec![song("a"), song("b")],
+        )
+        .await?
+        .ok_or_else(|| color_eyre::eyre::eyre!("missing saved playlist"))?;
+    core.library()
+        .playlist_operation(PlaylistOp::Delete { id }, Vec::new)
+        .await?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while store.status().await?.events < 2 {
         if std::time::Instant::now() > deadline {
@@ -586,7 +582,6 @@ async fn playlist_op_records_to_stats_db() -> color_eyre::Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn search_result_records_songs_skips_user_kind() -> color_eyre::Result<()> {
     use mineral_model::SearchKind;
-    use mineral_task::SearchPayload;
     let dir = tempfile::tempdir()?;
     let store = mineral_stats::StatsStore::open(&dir.path().join("stats.db")).await?;
     let params = crate::params_from_config(crate::config::DaemonConfig::defaults()?.stats());

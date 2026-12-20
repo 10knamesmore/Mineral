@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use mineral_model::RefreshScope;
 use mineral_protocol::{
     AdvanceSubscription, OperationResult, PlayerVersions, SubscriptionId, SubscriptionTopic, Wire,
 };
@@ -25,7 +26,7 @@ struct Subscriptions {
 /// Mineral client:一条逻辑会话 + 一份本地镜像。
 pub struct Client {
     /// 会话核心。
-    session: Session,
+    pub(super) session: Session,
 
     /// 订阅引用计数。
     subscriptions: Mutex<Subscriptions>,
@@ -124,6 +125,16 @@ impl Client {
         self.session.handle.advance(request)
     }
 
+    /// 刷新成功后取消受影响的详情订阅，并清除尚未消费的旧详情。目录快照仍然交付。
+    /// 后续读取需要重新订阅，即使原订阅仍有多个引用。
+    pub fn invalidate_collection_reads(&self, scope: &RefreshScope) {
+        let mut subscriptions = self.subscriptions.lock();
+        let released = self.session.handle.invalidate_collection_reads(scope);
+        subscriptions
+            .active
+            .retain(|_, (id, _)| !released.contains(id));
+    }
+
     /// 等待当前全部订阅收到首帧(CLI 诊断 / 自举用);超时或断连立即返回。
     ///
     /// # Params:
@@ -212,7 +223,7 @@ impl Client {
     ///   - `request`: 要交给 daemon 的请求。
     ///
     /// # Return:
-    ///   `Ok(())` 只表示本地入队，不表示 daemon 已受理或任务已完成。
+    ///   `Ok(())` 只表示本地入队，不表示 daemon 已受理或执行完毕。
     ///
     /// # Errors:
     ///   队列满、在途超限或连接已断开时返回未提交原因，由调用方处理和记录。

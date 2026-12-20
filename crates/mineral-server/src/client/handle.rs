@@ -9,20 +9,20 @@ use mineral_model::{
     OutputDevice, OutputTarget, RefreshScope, SearchKind, Song, SongId, SourceKind,
 };
 use mineral_protocol::{
-    Event, PlayMode, PlayQueueError, PlayerSync, PlayerVersions, QueueContextWire,
-    QueueEditOutcome, QueueOp, SongStatsWire,
+    Event, LibraryEvent, PlayMode, PlayQueueError, PlayerSync, PlayerVersions, QueueContextWire,
+    QueueEditOutcome, QueueOp, SearchPayload, SongStatsWire, Subscription,
 };
-use mineral_task::{Priority, Scheduler, SearchPayload, TaskEvent, TaskKind};
 use tokio::sync::watch;
 
 use super::wire::{edited_song_id, queue_context_from_wire, stats_queue_op};
 use crate::config::ConfigHost;
 use crate::player::PlayerCore;
+use crate::reads::SourceReads;
 
 /// 同一条 IPC 连接的请求和订阅共用一个连接 ID。
 #[derive(Clone)]
 pub(crate) struct ClientHandle {
-    /// Player 业务核心(队列/播放模式/任务调度)。
+    /// 播放控制和曲库读取。
     player: PlayerCore,
 
     config: Arc<ConfigHost>,
@@ -37,7 +37,10 @@ impl ClientHandle {
         &self,
         op: mineral_protocol::PlaylistOp,
     ) -> Result<Option<mineral_model::PlaylistId>, crate::playlists::Error> {
-        self.player.playlist_operation(op).await
+        self.player
+            .library()
+            .playlist_operation(op, || self.player.with_state(|state| state.queue_songs()))
+            .await
     }
 
     /// Queries devices on the dedicated audio thread.
@@ -59,7 +62,6 @@ impl ClientHandle {
     }
 
     /// 切换一首歌的 love(♥)状态:本地 persist 事实来源必写 + 尽力镜像远端,返回切换后的新态。
-    /// 编排见 [`PlayerCore::toggle_favorite`](crate::player::PlayerCore)。
     ///
     /// # Params:
     ///   - `song`: 目标歌曲(整首传入,server 顺手落 meta 供聚合视图重建)。
@@ -72,6 +74,7 @@ impl ClientHandle {
     ) -> Result<bool, crate::favorites::FavoriteError> {
         // 埋点在 toggle_favorite 单点(client / 脚本入口同享),此处只穿透 actor。
         self.player
+            .library()
             .toggle_favorite(song, mineral_stats::Actor::User)
             .await
     }
@@ -222,29 +225,27 @@ impl ClientHandle {
         &self,
         subscriptions: &[mineral_protocol::Subscription],
     ) -> Vec<Event> {
-        use mineral_protocol::Subscription;
         let mut frames = Vec::new();
         if subscriptions.contains(&Subscription::ServiceInfo) {
             frames.push(Event::ServiceInfoChanged {
                 info: self.service_info(),
             });
         }
-        if subscriptions.contains(&Subscription::Task) {
+        if subscriptions.contains(&Subscription::Library) {
             if let Some(albums) = self.player.library().cached_saved_albums() {
-                frames.push(Event::Task(Box::new(TaskEvent::SavedAlbumsSnapshot {
-                    albums,
-                })));
+                frames.push(Event::Library(Box::new(
+                    LibraryEvent::SavedAlbumsSnapshot { albums },
+                )));
             }
             if let Some(playlists) = self.player.library().cached_snapshot() {
-                frames.push(Event::Task(Box::new(TaskEvent::LibrarySnapshot {
+                frames.push(Event::Library(Box::new(LibraryEvent::LibrarySnapshot {
                     playlists,
                 })));
             }
-            for (source, ids) in self.player.favorited_ids_by_source().await {
-                frames.push(Event::Task(Box::new(TaskEvent::LikedSongIdsFetched {
-                    source,
-                    ids,
-                })));
+            for (source, ids) in self.player.library().favorited_ids_by_source().await {
+                frames.push(Event::Library(Box::new(
+                    LibraryEvent::LikedSongIdsFetched { source, ids },
+                )));
             }
         }
         frames
@@ -473,18 +474,8 @@ impl ClientHandle {
         self.player.state_changes()
     }
 
-    /// 提交一个任务。
-    ///
-    /// # Params:
-    ///   - `kind`: 任务类型
-    ///   - `priority`: 优先级
-    pub(crate) fn submit_task(&self, kind: TaskKind, priority: Priority) {
-        self.player.submit_task(kind, priority);
-    }
-
-    /// Source execution queues shared by finite tasks and subscription streams.
-    pub(crate) fn scheduler(&self) -> Scheduler {
-        self.player.inner.scheduler.clone()
+    pub(crate) fn reads(&self) -> &SourceReads {
+        self.player.library().reads()
     }
 
     pub(crate) fn record_search_result(
@@ -500,7 +491,7 @@ impl ClientHandle {
     }
 
     pub(crate) fn refresh_collections(&self, scope: &RefreshScope) {
-        self.player.refresh_collections(scope);
+        self.player.library().refresh_collections(scope);
     }
 
     /// 上报终端 UI 状态。

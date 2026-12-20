@@ -220,12 +220,10 @@ impl MusicChannel for BilibiliChannel {
     }
 
     fn caps(&self) -> ChannelCaps {
-        // 全库搜视频(BV → Album)+ 用户(→ Artist);写操作永不支持(只读源)。B站一个视频
-        // 就是一张专辑,分 P 是曲目,搜索直接产 Album、不投影成 P1 单曲(避免「显示全 BV 总长、
-        // 实播单 P」的时长错位)。
+        // 全库搜视频(BV → Album)+ 用户(→ Artist)。B站一个视频就是一张专辑,分 P 是曲目,
+        // 搜索直接产 Album、不投影成 P1 单曲(避免「显示全 BV 总长、实播单 P」的时长错位)。
         ChannelCaps::builder()
             .searchable(vec![SearchKind::Album, SearchKind::Artist])
-            .playlist_edit(false)
             // UP 主详情:只有投稿专辑区,无「热门曲」区(B站无整源热门单曲概念,见 artist_detail)。
             .artist_sections(ArtistSections::new(vec![ArtistSectionKind::Albums]))
             .build()

@@ -11,7 +11,6 @@
 mod client;
 mod completion;
 mod port;
-mod task_submissions;
 
 #[cfg(test)]
 mod tests;

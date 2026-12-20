@@ -1,12 +1,9 @@
 //! 无缝边界的播放记账、事件与歌词及包络续接。
 //!
-//! 引擎在当前曲自然耗尽时已把下一曲零静音接上；边界处只轮转记账状态
-//! (current=queued、queue_sel 推进、resolved/origin 轮转、歌词与预拉复位)，
-//! 音频没有中断。
+//! 引擎已接上下一曲时，沿用预排实例和音频流，开始读取新曲的歌词。
 
 use mineral_protocol::FinishReason;
 use mineral_stats::{Actor, FinishReason as StatsFinishReason, PlayOrigin};
-use mineral_task::{ChannelFetchKind, Priority, TaskKind};
 
 use super::{Advance, adopt_queued, decide_advance};
 use crate::player::PlayerCore;
@@ -60,18 +57,7 @@ pub(crate) fn check_advance(player: &PlayerCore) {
     match action {
         Advance::Adopt => {
             adopt_queued(&mut st);
-            if let Some(s) = &st.current_song {
-                player.record_play_start(&st, s, PlayOrigin::AutoAdvance, Actor::System);
-                if let (Some(info), Some(origin)) = (&st.media_info, st.play_origin) {
-                    player.enrich_from_media_info(info, origin);
-                }
-                player.inner.scheduler.submit(
-                    TaskKind::ChannelFetch(ChannelFetchKind::Lyrics {
-                        song_id: s.id.clone(),
-                    }),
-                    Priority::User,
-                );
-            }
+            player.on_play_start(&st, PlayOrigin::AutoAdvance, Actor::System);
             player.save_session(&mut st);
             drop(st);
             // Promotion carries the instance envelope; only missing normal-song data reads db.

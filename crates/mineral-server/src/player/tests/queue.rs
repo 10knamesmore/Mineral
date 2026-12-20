@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use color_eyre::eyre::eyre;
-use mineral_model::{Lyrics, SongId, SourceKind};
+use mineral_model::Lyrics;
 use mineral_protocol::{AdvanceKind, Event, FinishReason, PlayCursor, PlayMode, PlayerVersions};
 use mineral_test::song;
 use pretty_assertions::assert_eq;
@@ -480,24 +480,40 @@ async fn play_song_locates_when_not_preset() -> color_eyre::Result<()> {
     Ok(())
 }
 
-/// LyricsReady 命中当前歌写入歌词 → bump;不命中丢弃 → 不 bump。
+/// 同曲重播后，只有当前实例的歌词能进入同步快照并推进版本。
 #[tokio::test]
 async fn lyrics_ready_bumps_only_on_store() -> color_eyre::Result<()> {
     let core = test_core()?;
-    core.with_state(|st| st.current_song = Some(song("a")));
-    let v0 = core.sync(PlayerVersions::default()).versions.current;
+    let target = song("a");
+    let instance = || {
+        core.with_state(|st| st.current_playback().map(|slot| slot.instance_id))
+            .ok_or_else(|| eyre!("缺少播放实例"))
+    };
+    core.play_song(&target);
+    let previous = instance()?;
+    core.play_song(&target);
+    let active = instance()?;
+    let known = core.sync(PlayerVersions::default()).versions;
 
-    core.handle_lyrics_ready(&SongId::new(SourceKind::NETEASE, "x"), Lyrics::default());
-    let v1 = core.sync(PlayerVersions::default()).versions.current;
-    assert_eq!(v1, v0, "非当前歌的歌词被丢弃,不应 bump");
+    core.with_state(|st| {
+        st.adopt_lyrics(previous, &target.id, Lyrics::default());
+        st.adopt_lyrics(active, &song("x").id, Lyrics::default());
+    });
+    let stale = core.sync(PlayerVersions::default());
+    assert_eq!(stale.versions.current, known.current);
+    let current = stale.current.ok_or_else(|| eyre!("缺少当前曲快照"))?;
+    assert_eq!(current.current_lyrics, None);
+    assert_eq!(current.current_lyrics_song_id, None);
 
-    core.handle_lyrics_ready(&SongId::new(SourceKind::NETEASE, "a"), Lyrics::default());
-    let v2 = core.sync(PlayerVersions::default()).versions.current;
+    core.with_state(|st| st.adopt_lyrics(active, &target.id, Lyrics::default()));
+    let updated = core.sync(known);
     assert_eq!(
-        v2,
-        Some(v0.ok_or_else(|| eyre!("缺少当前曲修订"))?.next()),
-        "命中当前歌写入歌词应 bump"
+        updated.versions.current,
+        Some(known.current.ok_or_else(|| eyre!("缺少当前曲修订"))?.next())
     );
+    let current = updated.current.ok_or_else(|| eyre!("缺少歌词更新"))?;
+    assert_eq!(current.current_lyrics, Some(Lyrics::default()));
+    assert_eq!(current.current_lyrics_song_id, Some(target.id));
     Ok(())
 }
 

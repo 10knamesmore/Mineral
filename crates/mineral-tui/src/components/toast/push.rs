@@ -50,7 +50,7 @@ pub(crate) fn apply_event(notifications: &mut Notifications, event: Event) {
         | Event::DownloadCompleted { .. }
         | Event::StoreChanged { .. }
         | Event::ServiceInfoChanged { .. }
-        | Event::Task(_) => {}
+        | Event::Library(_) => {}
     }
 }
 

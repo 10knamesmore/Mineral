@@ -8,13 +8,13 @@ use ratatui::widgets::Paragraph;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use mineral_model::AudioBackend;
-use mineral_task::ChannelFetchKindTag;
+use mineral_protocol::{ReadActivity, ReadKind};
 
 use crate::render::color::lerp_color;
 use crate::render::theme::Theme;
 use crate::runtime::state::View;
 
-/// 状态行展示所需的事实；不借用任务执行或图片调度能力。
+/// 状态行展示所需的播放和读取信息。
 pub(crate) struct StatusInput<'a> {
     /// 当前浏览页。
     pub(crate) view: View,
@@ -25,25 +25,25 @@ pub(crate) struct StatusInput<'a> {
     /// 在播状态及输出设备。
     pub(crate) playback: &'a crate::runtime::playback::Playback,
 
-    /// 后台任务计数。
-    pub(crate) tasks: &'a mineral_task::Snapshot,
+    /// 各类读取的排队和执行总数。
+    pub(crate) reads: &'a ReadActivity,
 
     /// 图片管线待完成数量。
     pub(crate) loading_images: usize,
 }
 
 impl StatusInput<'_> {
-    /// 顶栏只依赖展示出的播放、设备、任务和焦点事实，不依赖歌曲进度。
+    /// 顶栏只依赖展示出的播放、设备、读取和焦点事实，不依赖歌曲进度。
     pub(crate) fn dependencies(&self, inputs: &mut crate::render::memo::Dependencies<'_>) {
         inputs.observe(&(self.view, self.dim, self.playback.playing));
         inputs.observe(&self.playback.audio_backend);
         inputs.observe(&self.playback.output);
-        inputs.observe(&self.tasks.by_kind);
+        inputs.observe(&self.reads.by_kind);
         inputs.observe(&self.loading_images);
     }
 }
 
-/// 渲染浏览页签、后台任务与播放状态。
+/// 渲染浏览页签、读取活动与播放状态。
 pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &StatusInput<'_>, theme: &Theme) {
     let [left, right] =
         Layout::horizontal([Constraint::Min(0), Constraint::Length(60)]).areas(area);
@@ -106,7 +106,7 @@ fn tab_style(active: bool, theme: &Theme) -> Style {
     }
 }
 
-/// 右侧:server tasks 按 [`ChannelFetchKindTag`] 拆分 + cover 计数 + 播放状态。
+/// 右侧:按 [`ReadKind`] 分类的读取活动、封面计数和播放状态。
 ///
 /// 显示样:`pl:1 tr:2 album:1 lyr:1 cover:7  ● playing`。各段 N>0 才显示。
 /// 全 0 时只剩 glyph,不会假装"什么都没在跑"——封面在跑就显示 cover:N。
@@ -140,14 +140,14 @@ fn paint_right(frame: &mut Frame<'_>, area: Rect, state: &StatusInput<'_>, theme
             Style::new().fg(theme.peach).add_modifier(Modifier::BOLD),
         ));
     }
-    let by = &state.tasks.by_kind;
+    let by = &state.reads.by_kind;
     // 固定顺序渲染,避免 hashmap 迭代顺序抖动。
     for (tag, label) in [
-        (ChannelFetchKindTag::MyPlaylists, "pl"),
-        (ChannelFetchKindTag::MyAlbums, "al"),
-        (ChannelFetchKindTag::AlbumDetail, "album"),
-        (ChannelFetchKindTag::PlaylistDetail, "tr"),
-        (ChannelFetchKindTag::Lyrics, "lyr"),
+        (ReadKind::MyPlaylists, "pl"),
+        (ReadKind::MyAlbums, "al"),
+        (ReadKind::AlbumDetail, "album"),
+        (ReadKind::PlaylistDetail, "tr"),
+        (ReadKind::Lyrics, "lyr"),
     ] {
         let n = by.get(&tag).copied().unwrap_or(0);
         if n > 0 {

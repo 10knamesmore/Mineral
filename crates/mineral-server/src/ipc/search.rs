@@ -1,96 +1,85 @@
-//! 搜索订阅持有来源流，按需求交付批次，失败后等待显式重试。
+//! 搜索保留来源游标，每次成功读取一批后记录该批的搜索统计。
 
-use futures_util::StreamExt;
-use mineral_channel_core::Error;
-use mineral_common::revision::Revision;
+use futures_util::TryStreamExt;
+use futures_util::stream::{self, BoxStream};
+use mineral_channel_core::{BatchStream, Error, MusicChannel, Result};
 use mineral_model::{SearchKind, SourceKind};
-use mineral_protocol::{
-    AdvanceSubscription, Event, SessionMessage, SubscriptionDemand, SubscriptionId, UpdateEnvelope,
-    UpdatePayload,
-};
-use mineral_task::{ChannelFetchKind, TaskEvent};
-use tokio::sync::mpsc;
+use mineral_protocol::{LibraryEvent, ReadKind, SearchPayload};
 
+use super::subscriptions::LibrarySubscription;
 use crate::client::ClientHandle;
 
 pub(super) async fn pump_search(
     client: ClientHandle,
-    subscription: SubscriptionId,
+    subscription: LibrarySubscription,
     source: SourceKind,
     kind: SearchKind,
     query: String,
-    mut demands: mpsc::UnboundedReceiver<AdvanceSubscription>,
-    out: mpsc::Sender<SessionMessage>,
 ) {
-    let scheduler = client.scheduler();
-    let mut stream = scheduler.search_stream(source, kind, query.clone());
-    let mut version = Revision::default();
-    let mut batch = 0;
-    while let Some(request) = demands.recv().await {
-        loop {
-            let result = scheduler
-                .run_channel(
-                    ChannelFetchKind::Search {
-                        source,
-                        kind,
-                        query: query.clone(),
-                    },
-                    request.priority,
-                    async {
-                        stream.next().await.ok_or(Error::InvalidData {
-                            field: "search stream ended before complete",
-                        })?
-                    },
-                )
-                .await;
-            let (event, complete, failed) = match result {
-                Ok(result) => {
-                    client.record_search_result(source, kind, &query, batch, &result.payload);
-                    let complete = result.complete;
-                    let event = TaskEvent::SearchResults {
+    let reads = client.reads();
+    let channel = reads.channel_for(source).map(AsRef::as_ref);
+    let pages = search_pages(channel, kind, &query);
+    subscription
+        .pump_pages(
+            reads,
+            source,
+            ReadKind::Search,
+            None,
+            pages,
+            |batch, result| match result {
+                Ok((payload, complete)) => {
+                    client.record_search_result(source, kind, &query, batch, &payload);
+                    LibraryEvent::SearchResults {
                         source,
                         kind,
                         query: query.clone(),
                         batch,
-                        payload: result.payload,
+                        payload,
                         complete,
-                    };
-                    batch += 1;
-                    (event, complete, false)
+                    }
                 }
                 Err(error) => {
                     mineral_log::warn!(target: "ipc", ?source, ?kind, query, batch,
                         error = mineral_log::chain(&error), "search batch failed");
-                    (
-                        TaskEvent::SearchPageFailed {
-                            source,
-                            kind,
-                            query: query.clone(),
-                            batch,
-                        },
-                        false,
-                        true,
-                    )
+                    LibraryEvent::SearchPageFailed {
+                        source,
+                        kind,
+                        query: query.clone(),
+                        batch,
+                    }
                 }
-            };
-            version = version.next();
-            if out
-                .send(SessionMessage::Update(UpdateEnvelope {
-                    subscription,
-                    version,
-                    parts: 1,
-                    index: 0,
-                    payload: UpdatePayload::Event(Box::new(Event::Task(Box::new(event)))),
-                }))
-                .await
-                .is_err()
-                || complete
-            {
-                return;
-            }
-            if failed || request.demand == SubscriptionDemand::Next {
-                break;
-            }
+            },
+        )
+        .await;
+}
+
+type SearchPages<'a> = BoxStream<'a, Result<(SearchPayload, bool)>>;
+
+fn search_pages<'a>(
+    channel: Option<&'a dyn MusicChannel>,
+    kind: SearchKind,
+    query: &'a str,
+) -> SearchPages<'a> {
+    fn map<'a, T: Send + 'a>(
+        pages: BatchStream<'a, T>,
+        payload: fn(Vec<T>) -> SearchPayload,
+    ) -> SearchPages<'a> {
+        Box::pin(pages.map_ok(move |page| (payload(page.items), page.complete)))
+    }
+
+    match (channel, kind) {
+        (Some(channel), SearchKind::Song) => map(channel.search_songs(query), SearchPayload::Songs),
+        (Some(channel), SearchKind::Album) => {
+            map(channel.search_albums(query), SearchPayload::Albums)
+        }
+        (Some(channel), SearchKind::Playlist) => {
+            map(channel.search_playlists(query), SearchPayload::Playlists)
+        }
+        (Some(channel), SearchKind::Artist) => {
+            map(channel.search_artists(query), SearchPayload::Artists)
+        }
+        (None, _) | (_, SearchKind::User) => {
+            Box::pin(stream::repeat_with(|| Err(Error::NotSupported)))
         }
     }
 }

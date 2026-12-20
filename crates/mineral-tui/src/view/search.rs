@@ -26,7 +26,7 @@ pub(crate) fn view<'a>(state: &'a AppState, theme: &'a Theme) -> ComponentView<'
     })
 }
 
-/// 详情栈和正文输入，隔离搜索页其他会话及任务执行能力。
+/// 当前搜索会话的详情栈和正文输入。
 pub(crate) fn detail_view<'a>(state: &'a AppState, theme: &'a Theme) -> DetailView<'a> {
     DetailView {
         stack: state

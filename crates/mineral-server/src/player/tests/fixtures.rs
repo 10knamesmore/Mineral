@@ -10,20 +10,18 @@ use std::time::Duration;
 use crate::persistence::ServerStore;
 use mineral_audio::{AudioHandle, AudioMode};
 use mineral_channel_core::MusicChannel;
-use mineral_channel_core::store::NamespaceStore;
-use mineral_model::SourceKind;
 use mineral_playback::PlaybackRegistry;
-use mineral_task::Scheduler;
 use parking_lot::Mutex;
-use tokio::sync::Mutex as AsyncMutex;
 
 use super::backends::{RecordingChannel, test_playback_registry};
-use crate::complete_playlist::CompletePlaylists;
 use crate::config::{ConfigHost, DaemonBase, ServerConfig};
 use crate::download::{DownloadManager, DownloadRuntime};
+use crate::favorites::Backfill;
 use crate::hook_bridge::HookGate;
+use crate::library::Library;
 use crate::media_cache::MediaCache;
 use crate::player::{Inner, PlayerCore};
+use crate::reads::SourceReads;
 use crate::state::State;
 use crate::tagging::TaggingQueue;
 
@@ -40,7 +38,7 @@ pub(super) fn config_and_downloads(
     let downloads = DownloadManager::spawn(
         DownloadRuntime {
             music_dir: core.music_dir().map(Path::to_path_buf),
-            playlists: CompletePlaylists::new(core.channels()),
+            reads: core.library().reads().clone(),
             playback: core.playback().clone(),
             hooks: HookGate::new(
                 core.script_sender(),
@@ -301,33 +299,31 @@ pub(super) fn core_with_events_stats_playback(
     // fixture 从唯一默认配置源派生 server 切片。
     let base = DaemonBase::defaults()?;
     let cfg = ServerConfig::from_config(base.config());
-    let stores = channels
-        .iter()
-        .map(|channel| -> Arc<dyn NamespaceStore> { Arc::new(persist.scope(channel.source())) })
-        .collect::<Vec<_>>();
-    let scheduler = Scheduler::new(
-        &channels,
+    let reads = SourceReads::new(
+        channels,
         *cfg.channel_workers_per(),
-        &stores,
-        Some(Arc::new(persist.clone())),
+        persist.clone(),
+        stats.clone(),
     );
     let (audio, _tap) = AudioHandle::spawn(AudioMode::ForceNull, cfg.engine().clone())?;
-    let library = crate::library::Library::new(
-        channels
-            .iter()
-            .map(|ch| ch.source())
-            .collect::<Vec<SourceKind>>(),
-    );
     // 测试不起打标 worker(关闭态 null-object)。
     let tagging = TaggingQueue::default();
     let notify = crate::notify::Notifier::new(events, script);
+    let library = Library::new(
+        reads,
+        persist.clone(),
+        notify.clone(),
+        stats.clone(),
+        Backfill::new(
+            *cfg.favorites_backfill_chunk_size(),
+            *cfg.favorites_backfill_max_concurrent(),
+        ),
+        Duration::from_millis(*cfg.hook_timeout_ms()),
+    );
     let music_dir = music_dir.map(Path::to_path_buf);
     let inner = Arc::new(Inner {
-        collection_publication: Mutex::new(()),
         state_changes: crate::state::StatePublisher::new().1,
         audio,
-        scheduler,
-        channels,
         playback,
         persist,
         media_cache: Arc::new(media_cache),
@@ -342,8 +338,6 @@ pub(super) fn core_with_events_stats_playback(
         last_seen_finished_seq: AtomicU64::new(0),
         envelope_inflight: Mutex::new(rustc_hash::FxHashSet::default()),
         library,
-        favorites_lock: Default::default(),
-        aggregate_rebuild: AsyncMutex::new(()),
         last_session_save: Mutex::new(std::time::Instant::now()),
         playback_quality: *cfg.playback_quality(),
         playback_prefetch_bytes: *cfg.engine().prefetch_bytes(),
@@ -355,10 +349,6 @@ pub(super) fn core_with_events_stats_playback(
         media_report_interval_ms: *cfg.timing().report_interval_ms(),
         media_seek_threshold_ms: *cfg.timing().seek_threshold_ms(),
         hook_timeout: Duration::from_millis(*cfg.hook_timeout_ms()),
-        backfill: crate::favorites::Backfill::new(
-            *cfg.favorites_backfill_chunk_size(),
-            *cfg.favorites_backfill_max_concurrent(),
-        ),
     });
     Ok(PlayerCore { inner })
 }

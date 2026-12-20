@@ -24,6 +24,7 @@ pub(super) struct CollectionListPosition {
 pub(crate) struct LibraryUpdate {
     /// 首次曲库变化前的选择；没有曲库变化则不更新列表。
     playlists: Option<CollectionListPosition>,
+
     albums: Option<CollectionListPosition>,
 }
 
@@ -304,6 +305,7 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use mineral_model::SourceKind;
+    use mineral_protocol::LibraryEvent;
 
     use crate::test_support::playlist_view;
 
@@ -314,7 +316,6 @@ mod tests {
     #[test]
     fn library_snapshot_replaces_whole_table() -> color_eyre::Result<()> {
         use mineral_model::{Playlist, PlaylistId};
-        use mineral_task::TaskEvent;
         let pl = |id: &str, name: &str| {
             Playlist::builder()
                 .id(PlaylistId::new(SourceKind::NETEASE, id))
@@ -322,7 +323,7 @@ mod tests {
                 .build()
         };
         let mut s = AppState::test_default()?;
-        s.apply(&TaskEvent::LibrarySnapshot {
+        s.apply(&LibraryEvent::LibrarySnapshot {
             playlists: vec![pl("p1", "甲"), pl("p2", "乙")],
         });
         let names = |s: &AppState| {
@@ -336,7 +337,7 @@ mod tests {
         assert_eq!(names(&s), vec!["甲", "乙"]);
         s.ui.browse.collections.select(1);
         // 新快照(重排 + 藏掉一个)整表替换:无重复、无挪尾,超界选中夹回 0。
-        s.apply(&TaskEvent::LibrarySnapshot {
+        s.apply(&LibraryEvent::LibrarySnapshot {
             playlists: vec![pl("p2", "乙")],
         });
         assert_eq!(names(&s), vec!["乙"], "整表替换,不残留旧条目");
@@ -428,7 +429,6 @@ mod tests {
     #[test]
     fn pending_restore_lands_when_tracks_arrive() -> color_eyre::Result<()> {
         use mineral_model::PlaylistId;
-        use mineral_task::TaskEvent;
 
         use crate::runtime::state::View;
         use crate::runtime::track_pos::{PendingRestore, TrackPos};
@@ -461,7 +461,7 @@ mod tests {
                 .entries(mineral_model::PlaylistEntry::enumerate(tracks))
                 .build(),
         );
-        s.apply(&TaskEvent::PlaylistDetailFetched {
+        s.apply(&LibraryEvent::PlaylistDetailFetched {
             fresh: true,
             id: pid,
             detail: Box::new(mineral_channel_core::PlaylistDetail::complete(*playlist)),
@@ -482,7 +482,6 @@ mod tests {
     #[test]
     fn pending_restore_yields_to_user_movement() -> color_eyre::Result<()> {
         use mineral_model::PlaylistId;
-        use mineral_task::TaskEvent;
 
         use crate::runtime::state::View;
         use crate::runtime::track_pos::{PendingRestore, TrackPos};
@@ -515,7 +514,7 @@ mod tests {
                 .entries(mineral_model::PlaylistEntry::enumerate(tracks))
                 .build(),
         );
-        s.apply(&TaskEvent::PlaylistDetailFetched {
+        s.apply(&LibraryEvent::PlaylistDetailFetched {
             fresh: true,
             id: pid,
             detail: Box::new(mineral_channel_core::PlaylistDetail::complete(*playlist)),
@@ -536,7 +535,6 @@ mod tests {
     #[test]
     fn pending_restore_ignores_other_playlists() -> color_eyre::Result<()> {
         use mineral_model::PlaylistId;
-        use mineral_task::TaskEvent;
 
         use crate::runtime::state::View;
         use crate::runtime::track_pos::{PendingRestore, TrackPos};
@@ -570,7 +568,7 @@ mod tests {
                 .entries(mineral_model::PlaylistEntry::enumerate(tracks))
                 .build(),
         );
-        s.apply(&TaskEvent::PlaylistDetailFetched {
+        s.apply(&LibraryEvent::PlaylistDetailFetched {
             fresh: true,
             id: other,
             detail: Box::new(mineral_channel_core::PlaylistDetail::complete(*playlist)),

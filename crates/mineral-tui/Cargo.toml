@@ -40,7 +40,6 @@ mineral-paths        = { workspace = true }
 mineral-persist      = { workspace = true }
 mineral-protocol     = { workspace = true }
 mineral-script       = { workspace = true }
-mineral-task         = { workspace = true }
 nix                  = { workspace = true }
 rand                 = { workspace = true }
 ratatui              = { workspace = true, features = ["unstable-backend-writer"] }

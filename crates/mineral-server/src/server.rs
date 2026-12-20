@@ -1,4 +1,4 @@
-//! [`Server`]:audio engine + scheduler + PlayerCore + PCM puller 的单进程收纳容器。
+//! 装配 daemon 的播放、曲库、下载和会话服务。
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -6,23 +6,23 @@ use std::time::{Duration, Instant};
 use crate::persistence::ServerStore;
 use mineral_audio::{AudioHandle, AudioMode};
 use mineral_channel_core::MusicChannel;
-use mineral_channel_core::store::NamespaceStore;
 use mineral_model::AudioBackend;
 use mineral_playback::PlaybackRegistry;
 use mineral_protocol::{Event, PlayMode};
-use mineral_task::Scheduler;
 use tokio::net::UnixListener;
 use tokio::sync::{Notify, broadcast};
 
-use crate::complete_playlist::CompletePlaylists;
 use crate::config::{ConfigHost, DaemonBase, ServerConfig};
 use crate::download::{DownloadManager, DownloadRuntime};
+use crate::favorites::Backfill;
 use crate::hook_bridge::HookGate;
-use crate::ipc::{ConnectionCounters, SessionServices};
+use crate::ipc::{ConnectionCounters, Details, SessionServices};
+use crate::library::Library;
 use crate::media_cache::MediaCache;
 use crate::pcm_relay::PcmRelay;
 use crate::player::PlayerCore;
 use crate::publisher::DomainPublishers;
+use crate::reads::SourceReads;
 use crate::tagging::TaggingQueue;
 
 /// Catalog channels and playback providers assembled for one server process.
@@ -50,8 +50,6 @@ pub struct Server {
 
     downloads: DownloadManager,
 
-    playlists: CompletePlaylists,
-
     config: Arc<ConfigHost>,
 
     /// 领域发布器 — 会话订阅的共享快照源。
@@ -70,7 +68,7 @@ pub struct Server {
 }
 
 impl Server {
-    /// 启动 audio engine + scheduler + PlayerCore + PCM puller,投递初始任务。
+    /// 启动音频引擎、曲库、下载和播放服务。
     ///
     /// # Params:
     ///   - `sources`: Catalog channels and playback providers. Empty sets are valid.
@@ -89,16 +87,6 @@ impl Server {
         let config = ServerConfig::from_config(base.config());
         let channels = &sources.channels;
         mineral_log::debug!(target: "server", channels = channels.len(), "spawning server components");
-        let stores = channels
-            .iter()
-            .map(|channel| -> Arc<dyn NamespaceStore> { Arc::new(persist.scope(channel.source())) })
-            .collect::<Vec<_>>();
-        let scheduler = Scheduler::new(
-            channels,
-            *config.channel_workers_per(),
-            &stores,
-            Some(Arc::new(persist.clone())),
-        );
         let (audio, spectrum_tap) = AudioHandle::spawn(audio_mode, config.engine().clone())?;
         mineral_log::debug!(target: "server", "audio engine ready");
         let media_cache = open_media_cache(&persist, *config.audio_cache_capacity()).await;
@@ -106,7 +94,6 @@ impl Server {
         // 每个订阅者最多保留 256 条 advisory event；落后的 event_pump 收 Lagged 并跳过旧帧。
         let (events, _) = broadcast::channel::<Event>(/*capacity*/ 256);
         let notify = crate::notify::Notifier::new(events.clone(), script);
-        let playlists = CompletePlaylists::new(channels);
         let tagging_http = reqwest::Client::builder().build().ok();
         if tagging_http.is_none() {
             mineral_log::warn!(target: "download", "HTTP client 构建失败,封面打标不可用");
@@ -117,10 +104,27 @@ impl Server {
             tagging_http.as_ref(),
             *config.download().tagging_workers(),
         );
+        let reads = SourceReads::new(
+            sources.channels,
+            *config.channel_workers_per(),
+            persist.clone(),
+            stats.clone(),
+        );
+        let library = Library::new(
+            reads.clone(),
+            persist.clone(),
+            notify.clone(),
+            stats.clone(),
+            Backfill::new(
+                *config.favorites_backfill_chunk_size(),
+                *config.favorites_backfill_max_concurrent(),
+            ),
+            Duration::from_millis(*config.hook_timeout_ms()),
+        );
         let downloads = DownloadManager::spawn(
             DownloadRuntime {
                 music_dir: music_dir.clone(),
-                playlists: playlists.clone(),
+                reads,
                 playback: sources.playback.clone(),
                 hooks: HookGate::new(
                     notify.script_sender(),
@@ -142,8 +146,8 @@ impl Server {
         ));
         let player = PlayerCore::spawn(
             audio,
-            scheduler,
-            sources,
+            sources.playback,
+            library,
             crate::player::PlayerStorage {
                 persist,
                 media_cache,
@@ -166,7 +170,7 @@ impl Server {
             .inner
             .stats
             .daemon_started(audio_backend, session_restored);
-        player.load_library();
+        player.library().load_library();
         let pcm = PcmRelay::spawn(spectrum_tap, player.audio().clone());
         let publishers = crate::publisher::spawn(&player, &downloads, events.clone(), pcm);
         let connections = Arc::new(ConnectionCounters::new());
@@ -179,7 +183,6 @@ impl Server {
         Ok(Self {
             player,
             downloads,
-            playlists,
             config: config_host,
             publishers,
             connections,
@@ -204,7 +207,6 @@ impl Server {
         pumps.start(
             self.player.clone(),
             self.downloads.clone(),
-            self.playlists.clone(),
             Arc::clone(&self.config),
             self.events.clone(),
         )
@@ -241,6 +243,7 @@ impl Server {
     pub async fn serve(&self, listener: UnixListener) -> Result<(), crate::Error> {
         let services = Arc::new(SessionServices {
             connections: Arc::clone(&self.connections),
+            details: Arc::new(Details::default()),
             publishers: self.publishers.clone(),
             downloads: self.downloads.clone(),
             config: Arc::clone(&self.config),
@@ -346,11 +349,13 @@ async fn heartbeat(player: PlayerCore, connections: Arc<ConnectionCounters>, int
                         .as_ref()
                         .and_then(|info| info.bitrate_bps)
                         .map_or_else(|| "-".to_owned(), |b| (b / 1000).to_string()),
-                    st.current_lyrics.is_some(),
+                    st.current_slot
+                        .as_ref()
+                        .is_some_and(|slot| slot.lyrics.is_some()),
                 )
             });
         let audio = player.audio().snapshot();
-        let tasks = player.task_snapshot();
+        let reads = player.library().reads().activity().borrow().clone();
         mineral_log::info!(
             target: "heartbeat",
             uptime_s = start.elapsed().as_secs(),
@@ -367,8 +372,9 @@ async fn heartbeat(player: PlayerCore, connections: Arc<ConnectionCounters>, int
             bitrate_kbps,
             lyrics_loaded,
             prefetched = player.prefetched_ready(),
-            tasks_running = tasks.running,
-            tasks_by_kind = ?tasks.by_kind,
+            reads_running = reads.running,
+            reads_queued = reads.queued,
+            reads_by_kind = ?reads.by_kind,
             "status"
         );
     }

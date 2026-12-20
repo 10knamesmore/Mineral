@@ -4,17 +4,27 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 use mineral_client::operation::Outcome;
+use mineral_common::revision::Revision;
 use mineral_model::{OutputDevice, RefreshScope, SongId};
-use mineral_protocol::QueueEditOutcome;
+use mineral_protocol::{QueueEditOutcome, SongStatsWire};
 
 /// 操作完成事件(daemon 结论回流到 UI)。
 #[derive(Debug)]
 pub(crate) enum Completion {
-    /// Cache invalidation acknowledgement; ordinary loading starts after local cleanup.
+    /// 刷新回执；目录由 daemon 主动发布，详情在清理后重新读取。
     Refresh {
         scope: RefreshScope,
 
         outcome: Outcome<()>,
+    },
+
+    /// 查询发出后若统计采集范围发生变化，旧结果失效。
+    SongStats {
+        id: SongId,
+
+        generation: Revision,
+
+        outcome: Outcome<Option<SongStatsWire>>,
     },
 
     /// 歌单操作的结构化结果。

@@ -13,13 +13,12 @@
 //!   「未提交」与「发送后结果未知」由 client 侧表达,不伪造为业务默认值。
 
 use mineral_common::revision::Revision;
-use mineral_model::{ArtistId, AudioSnapshot, PlaylistId, SearchKind, Song, SourceKind};
-use mineral_task::{Priority, Snapshot};
+use mineral_model::{AlbumId, ArtistId, AudioSnapshot, PlaylistId, SearchKind, Song, SourceKind};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     ClientInfo, DownloadId, DownloadStatus, DownloadSummary, Event, PlayerSync, PlayerVersions,
-    Request, Response, ServerHello, SongDownloadView, Subscription,
+    ReadActivity, ReadIntent, Request, Response, ServerHello, SongDownloadView, Subscription,
 };
 
 /// 会话内订阅标识。由 client 单调分配;取消后重订必须换新 id。
@@ -69,6 +68,12 @@ impl RequestId {
 /// 一次订阅声明的主题。
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SubscriptionTopic {
+    /// 专辑详情，可先返回缓存，再返回本次确认的结果。
+    Album(AlbumId),
+
+    /// 艺人简介和热门歌曲。
+    Artist(ArtistId),
+
     /// 按需读取某位艺人的专辑列表。
     ArtistAlbums(ArtistId),
 
@@ -93,8 +98,8 @@ pub enum SubscriptionTopic {
     /// 播放锚点([`AudioSnapshot`]):client 用本地单调钟推进展示位置。
     Playback,
 
-    /// scheduler 任务摘要([`Snapshot`])。
-    Tasks,
+    /// 曲库和歌词的读取数量。
+    Reads,
 
     /// 下载摘要([`DownloadSummary`]):小、常驻。
     DownloadsSummary,
@@ -105,7 +110,7 @@ pub enum SubscriptionTopic {
     /// PCM 样本流:有界推送,带播放代次与缺口标记。
     Pcm,
 
-    /// 事件类别(Toast / Lifecycle / ServiceInfo / Task / Property)。
+    /// 订阅指定类别的共享事件。
     Events(Subscription),
 }
 
@@ -128,8 +133,8 @@ pub struct AdvanceSubscription {
     /// 本次需要下一批还是完整结果。
     pub demand: SubscriptionDemand,
 
-    /// 本次取数的调度优先级。
-    pub priority: Priority,
+    /// 用户当前需要结果，或提前准备数据。
+    pub intent: ReadIntent,
 }
 
 /// 订阅请求:client 声明 id、主题与已持播放版本(Player 主题用于裁剪重段)。
@@ -256,8 +261,8 @@ pub enum UpdatePayload {
     /// 播放锚点(位置 / 音量 / 状态;client 用本地单调钟推进展示)。
     Playback(Box<AudioSnapshot>),
 
-    /// scheduler 任务摘要。
-    Tasks(Box<Snapshot>),
+    /// 当前排队和执行中的来源读取。
+    Reads(Box<ReadActivity>),
 
     /// 下载摘要。
     DownloadsSummary(DownloadSummary),

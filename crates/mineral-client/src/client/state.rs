@@ -1,10 +1,10 @@
-//! 本地播放状态、任务摘要与 PCM 读取，以及播放镜像就绪等待。
+//! 本地播放状态、读取活动与 PCM，以及播放镜像就绪等待。
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use mineral_model::AudioSnapshot;
-use mineral_task::Snapshot;
+use mineral_protocol::ReadActivity;
 
 use super::Client;
 use crate::state::{PcmBatch, PlayerMirror};
@@ -42,10 +42,10 @@ impl Client {
             .read_playback(|playback| playback.position_ms(std::time::Instant::now()))
     }
 
-    /// 任务摘要(本地镜像);尚未收到为 `None`。
+    /// daemon 正在执行和排队的读取；尚未收到为 `None`。
     #[must_use]
-    pub fn tasks_snapshot(&self) -> Option<Snapshot> {
-        self.mirror().tasks_snapshot()
+    pub fn read_activity(&self) -> Option<ReadActivity> {
+        self.mirror().read_activity()
     }
 
     /// 一次取走 PCM 近期窗口、对应的采样率和断续标记。

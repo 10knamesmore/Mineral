@@ -6,7 +6,6 @@
 use mineral_model::{
     AlbumId, ArtistId, OutputDevice, OutputTarget, PlaylistId, RefreshScope, Song, SongId,
 };
-use mineral_task::{Priority, TaskKind};
 use serde::{Deserialize, Serialize};
 use strum_macros::IntoStaticStr;
 use thiserror::Error;
@@ -149,12 +148,7 @@ pub enum Request {
     /// Selects the output route for this daemon session.
     SetAudioOutput(OutputTarget),
 
-    // ---- 任务调度 ----
-    /// 提交一个任务。返回 [`Response::Ok`]，不等待任务完成。
-    SubmitTask(TaskKind, Priority),
-
-    /// Invalidate collection reads. Refreshing the playlist list also imports remote favorites.
-    /// The caller submits ordinary collection reads after acknowledgement.
+    /// 刷新目录时 daemon 重读各来源；单项详情在确认后由请求者按需重新订阅。
     RefreshCollections(RefreshScope),
 
     // ---- Player 业务 ----(server 持权威 PlayerState)

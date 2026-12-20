@@ -1,31 +1,27 @@
-//! 用 mineral-client 会话实现 TUI 后端，统一处理任务提交和异步操作结论。
+//! 用 mineral-client 会话实现 TUI 后端，交付订阅更新和异步操作结论。
 
 use std::sync::Arc;
 
 use mineral_client::Client;
 use mineral_client::operation::{Outcome, Pending, SubmitError, UnknownReason};
 use mineral_client::state::{DownloadsDetailMirror, PcmBatch, PlaybackMirror, PlayerMirror};
-use mineral_model::{AudioSnapshot, OutputTarget, RefreshScope, Song, SongId};
+use mineral_common::revision::Revision;
+use mineral_model::{AlbumId, ArtistId, AudioSnapshot, OutputTarget, RefreshScope, Song, SongId};
 use mineral_protocol::{
-    AdvanceSubscription, DownloadId, DownloadTarget, Event, QueueContextWire, QueueOp, Request,
-    SubscriptionId, SubscriptionTopic,
+    AdvanceSubscription, DownloadId, DownloadTarget, Event, QueueContextWire, QueueOp,
+    ReadActivity, ReadIntent, Request, SubscriptionId, SubscriptionTopic,
 };
-use mineral_task::{Priority, Snapshot, TaskKind};
 
 use super::completion::{Completion, CompletionQueue};
 use super::port::{Backend, PlaybackCommand};
-use super::task_submissions::TaskSubmissions;
 
-/// 持有 TUI 会话，管理待提交任务和操作回执。
+/// 持有 TUI 会话和操作回执。
 pub(crate) struct ClientBackend {
     /// 会话 client。
     client: Client,
 
     /// 完成事件队列。
     completions: Arc<CompletionQueue>,
-
-    /// 所有任务共用的待提交队列，独立于页面和实体加载状态。
-    task_submissions: parking_lot::Mutex<TaskSubmissions>,
 }
 
 impl ClientBackend {
@@ -35,7 +31,6 @@ impl ClientBackend {
         Self {
             client,
             completions: CompletionQueue::new(),
-            task_submissions: parking_lot::Mutex::new(TaskSubmissions::default()),
         }
     }
 
@@ -76,8 +71,7 @@ impl Backend for ClientBackend {
     }
 
     fn invalidate_collection_reads(&self, scope: &RefreshScope) {
-        self.task_submissions.lock().invalidate(scope);
-        self.client.mirror().discard_collection_events(scope);
+        self.client.invalidate_collection_reads(scope);
     }
     fn playlist_operation(&self, op: mineral_protocol::PlaylistOp) {
         match op.clone() {
@@ -137,8 +131,8 @@ impl Backend for ClientBackend {
             .read_playback(PlaybackMirror::display_snapshot)
     }
 
-    fn tasks(&self) -> Option<Snapshot> {
-        self.client.tasks_snapshot()
+    fn read_activity(&self) -> Option<ReadActivity> {
+        self.client.read_activity()
     }
 
     fn downloads_summary(&self) -> mineral_protocol::DownloadSummary {
@@ -199,22 +193,12 @@ impl Backend for ClientBackend {
         self.spawn_pending(self.client.queue_edit_pending(op), Completion::QueueEdit);
     }
 
-    fn submit_task(&self, kind: TaskKind, priority: Priority) {
-        let mut tasks = self.task_submissions.lock();
-        tasks.enqueue(kind, priority);
-        if !tasks.is_blocked() {
-            tasks.flush(|kind, priority| self.client.try_fire(Request::SubmitTask(kind, priority)));
-        }
+    fn request_album(&self, id: AlbumId, intent: ReadIntent) -> Result<(), SubmitError> {
+        self.client.request_album(id, intent)
     }
 
-    fn flush_task_submissions(&self) {
-        self.task_submissions
-            .lock()
-            .flush(|kind, priority| self.client.try_fire(Request::SubmitTask(kind, priority)));
-    }
-
-    fn pending_task_count(&self) -> usize {
-        self.task_submissions.lock().pending_count()
+    fn request_artist(&self, id: ArtistId, intent: ReadIntent) -> Result<(), SubmitError> {
+        self.client.request_artist(id, intent)
     }
 
     fn download(&self, target: DownloadTarget) {
@@ -235,8 +219,14 @@ impl Backend for ClientBackend {
         });
     }
 
-    fn request_song_stats(&self, id: SongId) {
-        self.client.request_song_stats(id);
+    fn request_song_stats(&self, id: SongId, generation: Revision) -> Result<(), SubmitError> {
+        let pending = self.client.request_song_stats(id.clone())?;
+        self.spawn_pending(Ok(pending), move |outcome| Completion::SongStats {
+            id,
+            generation,
+            outcome,
+        });
+        Ok(())
     }
 
     fn report_terminal_state(&self, rows: u16, cols: u16, fullscreen: bool, focused: bool) {

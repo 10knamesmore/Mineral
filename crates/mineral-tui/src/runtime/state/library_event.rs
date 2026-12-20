@@ -1,27 +1,27 @@
-//! 把后台任务与数据 completion event 收敛进应用状态。
+//! 将曲库快照、分页结果和详情应用到界面。
 
 use std::collections::hash_map::Entry;
 
-use mineral_task::TaskEvent;
+use mineral_protocol::LibraryEvent;
 use rustc_hash::FxHashSet;
 
-use super::{AlbumDetail, AppState, CollectionTracks, LibraryUpdate};
+use super::{AlbumDetail, AppState, CollectionTracks, DetailFetch, LibraryUpdate};
 use crate::runtime::collection::{CollectionGroup, CollectionId};
 use crate::runtime::view_model::{AlbumView, PlaylistView, album_header};
 
 impl AppState {
     /// 单条事件也经过相同的批量提交边界。
     #[cfg(test)]
-    pub fn apply(&mut self, event: &TaskEvent) {
+    pub fn apply(&mut self, event: &LibraryEvent) {
         let mut update = LibraryUpdate::default();
-        self.apply_task(event, &mut update);
+        self.apply_library(event, &mut update);
         update.finish(self);
     }
 
     /// 应用业务数据；调用方处理完整批事件后调用 LibraryUpdate::finish 更新父列表。
-    pub(crate) fn apply_task(&mut self, event: &TaskEvent, update: &mut LibraryUpdate) {
+    pub(crate) fn apply_library(&mut self, event: &LibraryEvent, update: &mut LibraryUpdate) {
         match event {
-            TaskEvent::LibrarySnapshot { playlists } => {
+            LibraryEvent::LibrarySnapshot { playlists } => {
                 if self
                     .models
                     .library
@@ -70,11 +70,7 @@ impl AppState {
                     self.models.library.tracks_generation.next();
                 self.models.library.playlists = incoming_playlists;
             }
-            // server 已聚合进 LibrarySnapshot,理论不会到 client。defensive:跳过。
-            TaskEvent::PlaylistsFetched { .. } | TaskEvent::AlbumsFetched { .. } => {}
-            // 纯埋点信号,server 记录后不转发;client 永不收到,defensive:跳过。
-            TaskEvent::FetchDone { .. } => {}
-            TaskEvent::PlaylistDetailFetched { id, detail, fresh } => {
+            LibraryEvent::PlaylistDetailFetched { id, detail, fresh } => {
                 if *fresh {
                     self.models
                         .library
@@ -150,33 +146,17 @@ impl AppState {
                     *fresh,
                 );
             }
-            TaskEvent::PlaylistDetailFailed { id } => {
+            LibraryEvent::PlaylistDetailFailed { id } => {
                 self.models.library.finish_playlist(id, false, false);
+                self.ui
+                    .channel_search
+                    .fail_detail(&DetailFetch::PlaylistDetail(id.clone()));
             }
-            TaskEvent::LikedSongIdsFetched { source, ids } => {
+            LibraryEvent::LikedSongIdsFetched { source, ids } => {
                 self.models.library.liked_ids.insert(*source, ids.clone());
                 self.redecorate_for_source(*source);
             }
-            // Selected 只展示 Mineral 本地统计；远端累计播放次数不参与该投影。
-            TaskEvent::RemotePlayCountFetched { .. } => {}
-            TaskEvent::LocalPlayCountFetched { song_id, count } => {
-                let count = if self.records_local_plays_for(song_id.namespace()) {
-                    *count
-                } else {
-                    None
-                };
-                if self
-                    .models
-                    .library
-                    .local_play_counts
-                    .complete(song_id, count)
-                {
-                    self.redecorate_for_source(song_id.namespace());
-                }
-            }
-            // server 已 filter,理论不会到 client。defensive:跳过。
-            TaskEvent::LyricsReady { .. } => {}
-            TaskEvent::SearchResults {
+            LibraryEvent::SearchResults {
                 source,
                 kind,
                 query,
@@ -184,14 +164,21 @@ impl AppState {
                 payload,
                 complete,
             } => self.apply_search_results(*source, *kind, query, *batch, payload, *complete),
-            TaskEvent::SearchPageFailed {
+            LibraryEvent::SearchPageFailed {
                 source,
                 kind,
                 query,
                 batch,
             } => self.apply_search_page_failed(*source, *kind, query, *batch),
-            TaskEvent::ArtistDetailFetched { id, artist } => self.apply_artist_detail(id, artist),
-            TaskEvent::ArtistAlbumsFetched {
+            LibraryEvent::ArtistDetailFetched { id, artist } => {
+                self.apply_artist_detail(id, artist)
+            }
+            LibraryEvent::ArtistDetailFailed { id } => {
+                self.ui
+                    .channel_search
+                    .fail_detail(&DetailFetch::Artist(id.clone()));
+            }
+            LibraryEvent::ArtistAlbumsFetched {
                 id,
                 albums,
                 batch,
@@ -199,10 +186,10 @@ impl AppState {
             } => {
                 self.apply_artist_albums(id, albums, *batch, *complete);
             }
-            TaskEvent::ArtistAlbumsPageFailed { id, batch } => {
+            LibraryEvent::ArtistAlbumsPageFailed { id, batch } => {
                 self.apply_artist_albums_page_failed(id, *batch);
             }
-            TaskEvent::AlbumDetailFetched { id, album, fresh } => {
+            LibraryEvent::AlbumDetailFetched { id, album, fresh } => {
                 if !*fresh
                     && self
                         .models
@@ -248,12 +235,15 @@ impl AppState {
                 self.ui.browse.invalidate_expansions();
                 self.apply_pending_restore(&CollectionId::Album(id.clone()));
             }
-            TaskEvent::AlbumDetailFailed { id } => {
+            LibraryEvent::AlbumDetailFailed { id } => {
                 self.models
                     .library
                     .fail_album(id.clone(), self.ui.browse.nav.last_sel_change);
+                self.ui
+                    .channel_search
+                    .fail_detail(&DetailFetch::AlbumDetail(id.clone()));
             }
-            TaskEvent::SavedAlbumsSnapshot { albums } => {
+            LibraryEvent::SavedAlbumsSnapshot { albums } => {
                 if self
                     .models
                     .library
@@ -304,8 +294,6 @@ impl AppState {
                 self.ui.browse.invalidate_expansions();
                 mineral_log::debug!(target: "tui", albums = albums.len(), "saved album library updated");
             }
-            // 写成功后的列表收敛由 server 触发的 LibrarySnapshot 完成；完成事件本身不改 AppState。
-            TaskEvent::PlaylistWriteDone { .. } => {}
         }
     }
 }

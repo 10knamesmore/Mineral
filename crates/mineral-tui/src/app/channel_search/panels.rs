@@ -4,8 +4,7 @@ use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent};
 use mineral_model::Song;
-use mineral_protocol::QueueContextWire;
-use mineral_task::SearchPayload;
+use mineral_protocol::{QueueContextWire, SearchPayload};
 use ratatui::layout::{Margin, Rect};
 
 use super::{EntityRef, SearchCtx, SearchEffect, SearchFocus, SearchPage};
@@ -306,7 +305,7 @@ impl SearchPage {
 #[cfg(test)]
 mod tests {
     use mineral_model::{AlbumId, SearchKind, SourceKind};
-    use mineral_task::{SearchPayload, TaskEvent};
+    use mineral_protocol::{LibraryEvent, SearchPayload};
 
     use super::SearchEffect;
     use crate::runtime::state::SearchFocus;
@@ -320,7 +319,7 @@ mod tests {
         if let Some(s) = app.state.ui.channel_search.current_mut() {
             s.set_query("q");
         }
-        app.state.apply(&TaskEvent::SearchResults {
+        app.state.apply(&LibraryEvent::SearchResults {
             source: SourceKind::NETEASE,
             kind: SearchKind::Album,
             query: "q".to_owned(),
@@ -335,7 +334,7 @@ mod tests {
         });
         let songs = crate::test_support::endserenading(4);
         let want = songs.get(2).map(|s| s.id.clone());
-        app.state.apply(&TaskEvent::AlbumDetailFetched {
+        app.state.apply(&LibraryEvent::AlbumDetailFetched {
             fresh: true,
             id: AlbumId::new(SourceKind::NETEASE, "al1"),
             album: Box::new(
@@ -385,7 +384,7 @@ mod tests {
         if let Some(s) = app.state.ui.channel_search.current_mut() {
             s.set_query("q");
         }
-        app.state.apply(&TaskEvent::SearchResults {
+        app.state.apply(&LibraryEvent::SearchResults {
             source: SourceKind::NETEASE,
             kind: SearchKind::Album,
             query: "q".to_owned(),
@@ -398,7 +397,7 @@ mod tests {
             ]),
             complete: false,
         });
-        app.state.apply(&TaskEvent::AlbumDetailFetched {
+        app.state.apply(&LibraryEvent::AlbumDetailFetched {
             fresh: true,
             id: AlbumId::new(SourceKind::NETEASE, "al1"),
             album: Box::new(
@@ -430,7 +429,7 @@ mod tests {
             .id(ArtistId::new(SourceKind::NETEASE, "ar"))
             .name("ar".to_owned())
             .build();
-        app.state.apply(&TaskEvent::SearchResults {
+        app.state.apply(&LibraryEvent::SearchResults {
             source: SourceKind::NETEASE,
             kind: SearchKind::Artist,
             query: "q".to_owned(),
@@ -439,11 +438,11 @@ mod tests {
             complete: false,
         });
         let aid = ArtistId::new(SourceKind::NETEASE, "ar");
-        app.state.apply(&TaskEvent::ArtistDetailFetched {
+        app.state.apply(&LibraryEvent::ArtistDetailFetched {
             id: aid.clone(),
             artist: Box::new(artist),
         });
-        app.state.apply(&TaskEvent::ArtistAlbumsFetched {
+        app.state.apply(&LibraryEvent::ArtistAlbumsFetched {
             id: aid,
             batch: 0,
             complete: true,
@@ -483,7 +482,7 @@ mod tests {
         // 专辑详情到货(带曲目)。
         let songs = crate::test_support::endserenading(3);
         let want = songs.get(1).map(|s| s.id.clone());
-        app.state.apply(&TaskEvent::AlbumDetailFetched {
+        app.state.apply(&LibraryEvent::AlbumDetailFetched {
             fresh: true,
             id: AlbumId::new(SourceKind::NETEASE, "al1"),
             album: Box::new(
@@ -533,7 +532,7 @@ mod tests {
         if let Some(s) = app.state.ui.channel_search.current_mut() {
             s.set_query("q");
         }
-        app.state.apply(&TaskEvent::SearchResults {
+        app.state.apply(&LibraryEvent::SearchResults {
             source: SourceKind::NETEASE,
             kind: SearchKind::Album,
             query: "q".to_owned(),
@@ -546,7 +545,7 @@ mod tests {
             ]),
             complete: false,
         });
-        app.state.apply(&TaskEvent::AlbumDetailFetched {
+        app.state.apply(&LibraryEvent::AlbumDetailFetched {
             fresh: true,
             id: AlbumId::new(SourceKind::NETEASE, "al1"),
             album: Box::new(
@@ -592,7 +591,7 @@ mod tests {
         }
         let songs = crate::test_support::endserenading(4);
         let want = songs.get(2).map(|s| s.id.clone());
-        app.state.apply(&TaskEvent::SearchResults {
+        app.state.apply(&LibraryEvent::SearchResults {
             source: SourceKind::NETEASE,
             kind: SearchKind::Song,
             query: "q".to_owned(),
@@ -635,7 +634,7 @@ mod tests {
         if let Some(s) = app.state.ui.channel_search.current_mut() {
             s.set_query("q");
         }
-        app.state.apply(&TaskEvent::SearchResults {
+        app.state.apply(&LibraryEvent::SearchResults {
             source: SourceKind::NETEASE,
             kind: SearchKind::Album,
             query: "q".to_owned(),
@@ -682,7 +681,7 @@ mod tests {
         if let Some(s) = app.state.ui.channel_search.current_mut() {
             s.set_query("q");
         }
-        app.state.apply(&TaskEvent::SearchResults {
+        app.state.apply(&LibraryEvent::SearchResults {
             source: SourceKind::NETEASE,
             kind: SearchKind::Album,
             query: "q".to_owned(),
@@ -695,7 +694,7 @@ mod tests {
             ]),
             complete: false,
         });
-        app.state.apply(&TaskEvent::AlbumDetailFetched {
+        app.state.apply(&LibraryEvent::AlbumDetailFetched {
             fresh: true,
             id: AlbumId::new(SourceKind::NETEASE, "al1"),
             album: Box::new(
@@ -746,7 +745,7 @@ mod tests {
         if let Some(s) = app.state.ui.channel_search.current_mut() {
             s.set_query("q");
         }
-        app.state.apply(&TaskEvent::SearchResults {
+        app.state.apply(&LibraryEvent::SearchResults {
             source: SourceKind::NETEASE,
             kind: SearchKind::Song,
             query: "q".to_owned(),
@@ -812,7 +811,7 @@ mod tests {
             s.set_query("q");
         }
         let url = MediaUrl::remote("https://x.y/cover.jpg")?;
-        app.state.apply(&TaskEvent::SearchResults {
+        app.state.apply(&LibraryEvent::SearchResults {
             source: SourceKind::NETEASE,
             kind: SearchKind::Album,
             query: "q".to_owned(),

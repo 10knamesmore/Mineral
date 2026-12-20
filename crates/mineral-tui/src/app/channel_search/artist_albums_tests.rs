@@ -7,8 +7,7 @@ use color_eyre::eyre::eyre;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use mineral_channel_core::{ArtistSectionKind, ArtistSections, ChannelCaps};
 use mineral_model::{Album, AlbumId, Artist, ArtistId, SearchKind, SourceKind};
-use mineral_protocol::SubscriptionTopic;
-use mineral_task::{SearchPayload, TaskEvent};
+use mineral_protocol::{LibraryEvent, SearchPayload, SubscriptionTopic};
 
 use crate::App;
 use crate::runtime::state::{ArtistSection, DetailFrame, EntityRef};
@@ -16,7 +15,7 @@ use crate::test_support::TestClient;
 
 const BATCH_ALBUMS: u64 = 30;
 
-/// 已进入艺人 Albums 区的应用，后端探针保留实际任务提交次数。
+/// 已进入艺人 Albums 区的应用，后端探针保留实际读取次数。
 struct ArtistAlbumsTest {
     /// 真实按键与回包消费入口。
     app: App,
@@ -24,7 +23,7 @@ struct ArtistAlbumsTest {
     /// 待验证的艺人身份，包含来源 namespace。
     artist_id: ArtistId,
 
-    /// 后端请求记录，不执行 scheduler 去重。
+    /// 后端请求记录。
     submitted: Arc<TestClient>,
 }
 
@@ -39,7 +38,6 @@ impl ArtistAlbumsTest {
             SourceKind::BILIBILI,
             ChannelCaps::builder()
                 .searchable(vec![SearchKind::Artist, SearchKind::Album])
-                .playlist_edit(false)
                 .artist_sections(ArtistSections::new(vec![ArtistSectionKind::Albums]))
                 .build(),
         );
@@ -61,7 +59,7 @@ impl ArtistAlbumsTest {
             .name("Artist".to_owned())
             .songs(crate::test_support::endserenading(3))
             .build();
-        test.app.state.apply(&TaskEvent::SearchResults {
+        test.app.state.apply(&LibraryEvent::SearchResults {
             source,
             kind: SearchKind::Artist,
             query: "q".to_owned(),
@@ -75,7 +73,7 @@ impl ArtistAlbumsTest {
             .ok_or_else(|| eyre!("无法设置驻留时间"))?;
         crate::runtime::prefetch::tick(&mut test.app.state, &*test.app.client, Vec::new());
         assert_eq!(test.request_count()?, 1, "驻留预取首页");
-        test.app.state.apply(&TaskEvent::ArtistDetailFetched {
+        test.app.state.apply(&LibraryEvent::ArtistDetailFetched {
             id: test.artist_id.clone(),
             artist: Box::new(artist),
         });
@@ -116,7 +114,7 @@ impl ArtistAlbumsTest {
                     .build()
             })
             .collect();
-        self.app.state.apply(&TaskEvent::ArtistAlbumsFetched {
+        self.app.state.apply(&LibraryEvent::ArtistAlbumsFetched {
             id: self.artist_id.clone(),
             batch,
             albums,
@@ -331,12 +329,12 @@ fn failed_album_page_can_retry_after_returning_to_artist() -> color_eyre::Result
     ] {
         test.app
             .state
-            .apply(&TaskEvent::ArtistAlbumsPageFailed { id, batch });
+            .apply(&LibraryEvent::ArtistAlbumsPageFailed { id, batch });
         test.press(KeyCode::Char('j'));
         assert_eq!(test.request_count()?, 2);
     }
     test.press(KeyCode::Char('l'));
-    let failure = TaskEvent::ArtistAlbumsPageFailed {
+    let failure = LibraryEvent::ArtistAlbumsPageFailed {
         id: test.artist_id.clone(),
         batch: second,
     };

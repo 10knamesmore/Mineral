@@ -54,7 +54,7 @@ mod tests {
     use crate::test_support::{TestClient, app_with_queue};
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
     use mineral_model::{Playlist, PlaylistActions, PlaylistId, SourceKind};
-    use mineral_protocol::PlaylistOp;
+    use mineral_protocol::{LibraryEvent, PlaylistOp};
     use std::sync::{Arc, Mutex};
 
     /// 经 App 事件入口发送按键。
@@ -146,7 +146,7 @@ mod tests {
         key(&mut app, KeyCode::Char('r'));
         let mut another_playlist = original_playlist.clone();
         another_playlist.id = PlaylistId::new(SourceKind::MINERAL, "another");
-        app.state.apply(&mineral_task::TaskEvent::LibrarySnapshot {
+        app.state.apply(&LibraryEvent::LibrarySnapshot {
             playlists: vec![another_playlist, original_playlist.clone()],
         });
         key(&mut app, KeyCode::Backspace);
@@ -164,7 +164,7 @@ mod tests {
         for _ in 0..100 {
             app.overlays.tick();
         }
-        app.state.apply(&mineral_task::TaskEvent::LibrarySnapshot {
+        app.state.apply(&LibraryEvent::LibrarySnapshot {
             playlists: vec![original_playlist],
         });
         key(&mut app, KeyCode::Char('o'));
@@ -190,22 +190,21 @@ mod tests {
             .id(PlaylistId::new(SourceKind::MINERAL, "retained"))
             .name("Retained".to_owned())
             .build();
-        app.state.apply(&mineral_task::TaskEvent::LibrarySnapshot {
+        app.state.apply(&LibraryEvent::LibrarySnapshot {
             playlists: vec![playlist.clone(), retained.clone()],
         });
         for data in [&playlist, &retained] {
-            app.state
-                .apply(&mineral_task::TaskEvent::PlaylistDetailFetched {
-                    fresh: true,
-                    id: data.id.clone(),
-                    detail: Box::new(mineral_channel_core::PlaylistDetail::complete(data.clone())),
-                });
+            app.state.apply(&LibraryEvent::PlaylistDetailFetched {
+                fresh: true,
+                id: data.id.clone(),
+                detail: Box::new(mineral_channel_core::PlaylistDetail::complete(data.clone())),
+            });
         }
         app.state.ui.browse.nav.opened_collection = Some(id.clone().into());
         app.state.ui.browse.view.switch_to(View::Tracks);
         let mut renamed = playlist;
         renamed.name = "New".to_owned();
-        app.state.apply(&mineral_task::TaskEvent::LibrarySnapshot {
+        app.state.apply(&LibraryEvent::LibrarySnapshot {
             playlists: vec![retained.clone(), renamed.clone()],
         });
         assert_eq!(
@@ -216,7 +215,7 @@ mod tests {
             Some(&renamed)
         );
         assert!(app.state.models.library.playlist_complete(&id));
-        app.state.apply(&mineral_task::TaskEvent::LibrarySnapshot {
+        app.state.apply(&LibraryEvent::LibrarySnapshot {
             playlists: vec![retained.clone()],
         });
         assert!(app.state.opened_collection().is_none());
@@ -231,7 +230,7 @@ mod tests {
                 .contains_key(&retained.id)
         );
         assert_eq!(app.state.ui.browse.view.current(), View::Collections);
-        app.state.apply(&mineral_task::TaskEvent::LibrarySnapshot {
+        app.state.apply(&LibraryEvent::LibrarySnapshot {
             playlists: Vec::new(),
         });
         assert!(app.state.models.library.playlists.is_empty());

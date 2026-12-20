@@ -2,6 +2,7 @@
 
 mod artist_albums;
 mod connections;
+mod details;
 pub(crate) mod dispatch;
 mod playlist;
 mod search;
@@ -10,4 +11,5 @@ mod subscriptions;
 mod updates;
 
 pub(crate) use connections::ConnectionCounters;
+pub(crate) use details::Details;
 pub(crate) use session::{SessionServices, run};

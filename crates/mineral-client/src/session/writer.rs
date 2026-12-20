@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use mineral_protocol::{MessageBatch, SessionMessage, SessionRequest, SubscriptionId, WireSink};
+use mineral_protocol::{MessageBatch, SessionMessage, SessionRequest, WireSink};
 use tokio::sync::mpsc;
 
 use super::SessionShared;
@@ -14,7 +14,7 @@ use crate::connection::ClientConfig;
 pub(super) async fn writer_loop(
     mut sink: Box<dyn WireSink>,
     mut rx: mpsc::Receiver<Command>,
-    mut resync_rx: mpsc::UnboundedReceiver<SubscriptionId>,
+    mut control_rx: mpsc::UnboundedReceiver<Command>,
     shared: Arc<SessionShared>,
     config: ClientConfig,
 ) {
@@ -27,7 +27,7 @@ pub(super) async fn writer_loop(
                 Some(command) => command,
                 None => break,
             },
-            Some(id) = resync_rx.recv() => Command::Resync(id),
+            Some(command) = control_rx.recv() => command,
         };
         buf.clear();
         buf.push(first);
@@ -38,8 +38,8 @@ pub(super) async fn writer_loop(
             }
         }
         while buf.len() < config.max_batch {
-            match resync_rx.try_recv() {
-                Ok(id) => buf.push(Command::Resync(id)),
+            match control_rx.try_recv() {
+                Ok(command) => buf.push(command),
                 Err(_) => break,
             }
         }
@@ -83,6 +83,14 @@ fn build_batch(
             Command::Subscribe(request) => {
                 flush_requests(&mut messages, &mut requests);
                 messages.push(SessionMessage::Subscribe(request));
+            }
+            Command::ReadDetail(request, advance) => {
+                if !shared.mirror.subscription_active(request.id) {
+                    continue;
+                }
+                flush_requests(&mut messages, &mut requests);
+                messages.push(SessionMessage::Subscribe(request));
+                messages.push(SessionMessage::Advance(advance));
             }
             Command::Unsubscribe(id) => {
                 flush_requests(&mut messages, &mut requests);

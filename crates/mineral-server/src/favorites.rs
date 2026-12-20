@@ -1,65 +1,49 @@
-//! favorite(♥)编排:本地 persist 是事实来源,channel 只做可选远端镜像 / 导入。
-//!
-//! 三条路径:toggle(锁内读改写+推,镜像锁外)、set(显式设值,同上)、sync(先推本地 canonical,
-//! 锁外拉远端红心,锁内 add-only 导入+推)。本地为准:远端只进不出——导入从不删本地独有的收藏,
-//! 取消收藏只由本地 toggle/set 触发。
-//!
-//! 串行:所有 persist 读改写 + canonical 推送都在 [`Inner::favorites_lock`](crate::player) 内,
-//! 让 toggle 与并发的 sync 互斥(否则陈旧远端快照会复活刚取消的收藏、或乐观收藏被整源
-//! 桶替换清掉);远端网络调用(镜像 / fetch)一律在锁外,不阻塞其它收藏操作。
+//! 本地收藏的读改写与发布共用一把锁。远端拉取和镜像在锁外进行；
+//! 导入只补充新收藏，并排除拉取期间用户取消的歌曲。
 
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use futures_util::stream;
 use futures_util::{FutureExt, StreamExt};
 use mineral_channel_core::MusicChannel;
-use mineral_channel_mineral::favorites_playlist_id;
 use mineral_model::{CachePolicy, Song, SongId, SourceKind};
-use mineral_task::{ChannelFetchKind, Priority, TaskEvent, TaskKind};
+use mineral_protocol::LibraryEvent;
+use mineral_stats::{Actor, BehaviorEvent, LoveOrigin, StatsEvent};
 use rustc_hash::{FxHashMap, FxHashSet};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio_util::sync::CancellationToken;
 
-use crate::player::PlayerCore;
+use crate::library::Library;
+use crate::persistence::Error as StoreError;
 
 /// Failure to persist an authoritative local favorite transition.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum FavoriteError {
     /// The local favorite store failed.
     #[error("favorite storage failed")]
-    Store(#[from] crate::persistence::Error),
+    Store(#[from] StoreError),
 
     /// The read-then-write toggle produced no transition.
     #[error("favorite toggle did not change state")]
     NoTransition,
 }
 
-/// 聚合收藏补 meta 后台任务的状态 + 节流旋钮。
-///
-/// 状态是单飞用的两个 atomic:`running` 保证同时只一个 worker;`pending` 让"worker 运行中又被
-/// 触发"不丢——收尾看到它再扫一轮(coalesce sync 分源晚到的那批导入)。旋钮由 config 注入。
+/// 收藏元数据回填。多个来源先后导入时，正在运行的 worker 会合并后续扫描请求。
 pub(crate) struct Backfill {
-    /// 单飞闸:`true` = 已有 worker 在跑。
     running: AtomicBool,
 
-    /// 待办标志:运行中被再次触发时置位,worker 收尾据此决定是否再扫一轮。
     pending: AtomicBool,
 
-    /// 每次 `songs_detail` 调用处理的 id 数(刷新粒度 + 限住单次调用时长)。
+    /// 每次 `songs_detail` 调用处理的歌曲数上限。
     chunk_size: usize,
 
-    /// 并行 `songs_detail` 调用数上限(并发即节流)。
+    /// 并行 `songs_detail` 调用数上限。
     max_concurrent: usize,
 }
 
 impl Backfill {
-    /// 新建:旋钮由 `sources.mineral.backfill` 注入,状态置初值(未在跑、无待办)。
-    ///
-    /// # Params:
-    ///   - `chunk_size`: 每次 `songs_detail` 调用处理的 id 数
-    ///   - `max_concurrent`: 并行 `songs_detail` 调用数上限
-    ///
-    /// # Return:
-    ///   初值 [`Backfill`]。
     pub(crate) fn new(chunk_size: usize, max_concurrent: usize) -> Self {
         Self {
             running: AtomicBool::new(false),
@@ -101,24 +85,19 @@ fn filter_import(
     }
 }
 
-impl PlayerCore {
-    /// 设/取消一首歌的收藏(♥)为显式值:锁内**写 persist(事实来源,所有源通用)+ 推 canonical**,
-    /// 锁外尽力镜像远端(+ 记 love_changes;采集在此单点,client / 脚本入口同享)。
-    ///
-    /// # Params:
-    ///   - `id`: 目标歌曲;namespace 决定 persist scope 与远端 channel。
-    ///   - `loved`: `true` 收藏、`false` 取消。
-    ///   - `actor`: 发起方(界面 / 脚本 / CLI)。
+impl Library {
+    /// 仅在本地收藏状态变化时发布、记统计并尝试同步远端。
     pub(crate) async fn set_favorite(
         &self,
         id: &SongId,
         loved: bool,
-        actor: mineral_stats::Actor,
-    ) -> Result<(), crate::persistence::Error> {
+        actor: Actor,
+    ) -> Result<(), StoreError> {
         let ns = id.namespace();
         let changed = {
             let mut imports = self.inner.favorites_lock.lock().await;
-            let changed = self.persist().scope(ns).set_loved(id, loved).await?;
+            let changed = self.inner.persist.scope(ns).set_loved(id, loved).await?;
+            // 本地尚无这首歌时，显式取消仍须阻止在途导入。
             if !loved {
                 imports.removed(id);
             }
@@ -130,9 +109,8 @@ impl PlayerCore {
         if !changed {
             return Ok(());
         }
-        self.record_love_change(id, loved, actor, mineral_stats::LoveOrigin::User);
-        // script/CLI love 只握 id(不像 TUI toggle 自带整首 Song):触发后台补 meta,让缺 meta
-        // 的这首(及其它待补的)渐进进聚合视图。取消收藏无需 meta。
+        self.record_love_change(id, loved, actor, LoveOrigin::User);
+        // 脚本和 CLI 只传歌曲身份，缺少元数据的收藏在后台补齐后进入聚合歌单。
         if loved {
             self.spawn_meta_backfill();
         }
@@ -143,45 +121,28 @@ impl PlayerCore {
 
     /// love 变更的埋点出口(显式设值 / 翻转共用);远端镜像结果未回传到此入口,
     /// 因此 `remote_mirror` 记为 `None`。
-    fn record_love_change(
-        &self,
-        id: &SongId,
-        loved: bool,
-        actor: mineral_stats::Actor,
-        origin: mineral_stats::LoveOrigin,
-    ) {
-        self.record_behavior(
+    fn record_love_change(&self, id: &SongId, loved: bool, actor: Actor, origin: LoveOrigin) {
+        self.inner.stats.event(StatsEvent::Behavior {
             actor,
-            mineral_stats::BehaviorEvent::LoveChange {
+            event: BehaviorEvent::LoveChange {
                 song: id.clone(),
                 loved,
                 origin,
                 remote_mirror: None,
             },
-        );
+        });
     }
 
-    /// 切换一首歌的收藏(♥):锁内**读当前态 → 翻转 → 写 persist → 推 canonical**(原子,防与
-    /// sync 交错),锁外尽力镜像远端。
-    ///
-    /// 携带整首 [`Song`]:落 love 的同时顺手 `upsert_meta`,跨源聚合视图(全源收藏)才能
-    /// 离线重建歌名 / 艺人。meta 写失败只 warn 不阻断——love 是主操作,meta 是装饰。
-    ///
-    /// # Params:
-    ///   - `song`: 目标歌曲(id 的 namespace 决定 persist scope 与远端 channel)。
-    ///   - `actor`: 发起方(界面 / 脚本 / CLI)。
-    ///
-    /// # Return:
-    ///   切换后的新 loved 态。
+    /// 原子切换本地收藏并返回新状态。元数据写入或远端镜像失败不影响收藏结果。
     pub(crate) async fn toggle_favorite(
         &self,
         song: &Song,
-        actor: mineral_stats::Actor,
+        actor: Actor,
     ) -> Result<bool, FavoriteError> {
         let ns = song.id.namespace();
         let new = {
             let mut imports = self.inner.favorites_lock.lock().await;
-            let scope = self.persist().scope(ns);
+            let scope = self.inner.persist.scope(ns);
             if let Err(e) = scope.upsert_meta(song).await {
                 mineral_log::warn!(
                     target: "favorites",
@@ -201,37 +162,48 @@ impl PlayerCore {
             self.push_current_favorited_ids(ns).await;
             new
         };
-        self.record_love_change(&song.id, new, actor, mineral_stats::LoveOrigin::User);
+        self.record_love_change(&song.id, new, actor, LoveOrigin::User);
         self.refresh_aggregate_favorites().await;
         self.mirror_remote_favorite(&song.id, new).await;
         Ok(new)
     }
 
     /// daemon 启动和用户刷新歌单目录时，从各来源导入收藏。
-    pub(crate) fn sync_all_favorites(&self) {
-        for channel in self.channels() {
-            let player = self.clone();
+    pub(crate) fn sync_all_favorites(&self, generation: &CancellationToken) {
+        for channel in self.reads().channels() {
+            let library = self.clone();
             let channel = Arc::clone(channel);
+            let generation = generation.clone();
             tokio::spawn(async move {
-                player.sync_favorites(channel.as_ref()).await;
+                library.sync_favorites(channel.as_ref(), &generation).await;
             });
         }
     }
 
     /// 先发布本地收藏，再从远端补充新增项。拉取期间的本地取消优先。
-    pub(crate) async fn sync_favorites(&self, channel: &dyn MusicChannel) {
+    pub(crate) async fn sync_favorites(
+        &self,
+        channel: &dyn MusicChannel,
+        generation: &CancellationToken,
+    ) {
         let source = channel.source();
         let (before, removals) = {
             let mut imports = self.inner.favorites_lock.lock().await;
             let Some(ids) = self.load_favorited_ids(source).await else {
                 return;
             };
+            if generation.is_cancelled() {
+                return;
+            }
             self.emit_favorited_ids(source, ids.clone());
             (ids, imports.watch_removals())
         };
-        let mut remote = match channel.liked_song_ids().await {
-            Ok(remote) => remote,
-            Err(e) => {
+        let mut remote = match generation
+            .run_until_cancelled(channel.liked_song_ids())
+            .await
+        {
+            Some(Ok(remote)) => remote,
+            Some(Err(e)) => {
                 mineral_log::debug!(
                     target: "favorites",
                     source = source.name(),
@@ -240,14 +212,15 @@ impl PlayerCore {
                 );
                 return;
             }
+            None => return,
         };
         let imported = {
             let _guard = self.inner.favorites_lock.lock().await;
             filter_import(&mut remote, &before, removals);
-            if remote.is_empty() {
+            if generation.is_cancelled() || remote.is_empty() {
                 return;
             }
-            let imported = match self.persist().import_favorites(&remote).await {
+            let imported = match self.inner.persist.import_favorites(&remote).await {
                 Ok(imported) => imported,
                 Err(e) => {
                     mineral_log::warn!(
@@ -266,51 +239,28 @@ impl PlayerCore {
             imported
         };
         for id in &imported {
-            self.record_love_change(
-                id,
-                /*loved*/ true,
-                mineral_stats::Actor::System,
-                mineral_stats::LoveOrigin::Import,
-            );
+            self.record_love_change(id, true, Actor::System, LoveOrigin::Import);
         }
         self.refresh_aggregate_favorites().await;
         self.spawn_meta_backfill();
     }
 
-    /// 收藏集变化后重合成聚合歌单(mineral 源)并重推
-    pub(crate) async fn refresh_aggregate_favorites(&self) {
-        if self.channel_for(SourceKind::MINERAL).is_none() {
-            return;
-        }
-        let _rebuild = self.inner.aggregate_rebuild.lock().await;
-        let lists = self.submit_my_playlists(SourceKind::MINERAL);
-        let detail = self.inner.scheduler.submit(
-            TaskKind::ChannelFetch(ChannelFetchKind::PlaylistDetail {
-                id: favorites_playlist_id(),
-            }),
-            Priority::User,
-        );
-        lists.done().await;
-        detail.done().await;
-    }
-
-    /// 触发后台补 meta(单飞):sync 导入的红心先只有 id,后台扫全部缺 meta 的 loved 歌,逐源
-    /// 分块拉 `songs_detail` 回填 persist,渐进填满聚合面。已有 worker 在跑则只置 `pending`,由它
-    /// 收尾再扫一轮(coalesce sync 分源晚到的导入)。fire-and-forget,daemon 退出随 runtime 收。
+    /// 后台扫描缺少元数据的收藏。扫描期间又有导入时，当前 worker 完成后再扫一轮。
     pub(crate) fn spawn_meta_backfill(&self) {
         self.inner.backfill.pending.store(true, Ordering::SeqCst);
         if self.inner.backfill.running.swap(true, Ordering::SeqCst) {
             return; // 已有 worker;它会看到 pending 再扫一轮
         }
-        let player = self.clone();
+        let library = self.clone();
         tokio::spawn(async move {
+            let backfill = &library.inner.backfill;
             loop {
-                player.inner.backfill.pending.store(false, Ordering::SeqCst);
-                player.run_meta_backfill().await;
-                player.inner.backfill.running.store(false, Ordering::SeqCst);
+                backfill.pending.store(false, Ordering::SeqCst);
+                library.run_meta_backfill().await;
+                backfill.running.store(false, Ordering::SeqCst);
                 // 收尾后若又有 pending,重新抢占续跑;抢不到(别的触发已接手)就退,避免双 worker。
-                if !player.inner.backfill.pending.load(Ordering::SeqCst)
-                    || player.inner.backfill.running.swap(true, Ordering::SeqCst)
+                if !backfill.pending.load(Ordering::SeqCst)
+                    || backfill.running.swap(true, Ordering::SeqCst)
                 {
                     break;
                 }
@@ -318,11 +268,9 @@ impl PlayerCore {
         });
     }
 
-    /// 扫一遍缺 meta 的 loved 歌,逐源分块拉 `songs_detail` 回填 persist,每块补完刷一次聚合面
-    /// (渐进填充)。**source-neutral**:按各歌 namespace 走各自 channel、`buffer_unordered` 限并发,
-    /// 不假设 `songs_detail` 是批量还是逐个。best-effort:无该源 channel / 不支持 / 失败都只 debug。
+    /// 按歌曲来源分批读取详情，每批写入后重建聚合收藏。
     async fn run_meta_backfill(&self) {
-        let missing = match self.persist().missing_meta_loved_ids().await {
+        let missing = match self.inner.persist.missing_meta_loved_ids().await {
             Ok(ids) => ids,
             Err(e) => {
                 mineral_log::debug!(
@@ -344,7 +292,7 @@ impl PlayerCore {
         let chunk_size = self.inner.backfill.chunk_size.max(1);
         let mut jobs = Vec::<(Arc<dyn MusicChannel>, Vec<SongId>)>::new();
         for (source, ids) in by_source {
-            let Some(channel) = self.channel_for(source) else {
+            let Some(channel) = self.reads().channel_for(source) else {
                 continue;
             };
             for chunk in ids.chunks(chunk_size) {
@@ -360,8 +308,8 @@ impl PlayerCore {
                 async move { channel.songs_detail(&chunk, CachePolicy::UseCache).await }.boxed()
             })
             .collect::<Vec<_>>();
-        let stream = futures_util::stream::iter(futures).buffer_unordered(max_concurrent);
-        let mut stream = std::pin::pin!(stream);
+        let stream = stream::iter(futures).buffer_unordered(max_concurrent);
+        let mut stream = pin!(stream);
         while let Some(result) = stream.next().await {
             let songs = match result {
                 Ok(songs) => songs,
@@ -379,7 +327,8 @@ impl PlayerCore {
             }
             for song in &songs {
                 if let Err(e) = self
-                    .persist()
+                    .inner
+                    .persist
                     .scope(song.id.namespace())
                     .upsert_meta(song)
                     .await
@@ -392,16 +341,15 @@ impl PlayerCore {
                     );
                 }
             }
-            // 补完一块就刷聚合面,渐进填充(而非全补完才一次性出现)。
+            // 每补完一块就更新聚合收藏。
             self.refresh_aggregate_favorites().await;
         }
     }
 
-    /// 远端镜像(best-effort,**锁外**):把新态同步到该源远端(如网易云红心)。无该源 channel /
-    /// 不支持 / 未登录 / 网络失败都无害——本地已写。
+    /// 本地写入完成后尝试镜像到来源账号，网络请求期间不占用收藏锁。
     async fn mirror_remote_favorite(&self, id: &SongId, loved: bool) {
         let ns = id.namespace();
-        if let Some(channel) = self.channel_for(ns)
+        if let Some(channel) = self.reads().channel_for(ns)
             && let Err(e) = channel.set_loved(id, loved).await
         {
             mineral_log::debug!(
@@ -416,7 +364,7 @@ impl PlayerCore {
 
     /// 读取失败时跳过本次发布，保留客户端上一次确认的收藏。
     async fn load_favorited_ids(&self, source: SourceKind) -> Option<FxHashSet<SongId>> {
-        match self.persist().scope(source).loved_ids().await {
+        match self.inner.persist.scope(source).loved_ids().await {
             Ok(ids) => Some(ids),
             Err(e) => {
                 mineral_log::warn!(
@@ -430,22 +378,17 @@ impl PlayerCore {
         }
     }
 
-    /// 把给定 favorited 集经 event hub 推给订阅 client(供 client 装饰)。
     fn emit_favorited_ids(&self, source: SourceKind, ids: FxHashSet<SongId>) {
-        self.notify()
-            .task_event(TaskEvent::LikedSongIdsFetched { source, ids });
+        self.inner
+            .notify
+            .library_event(LibraryEvent::LikedSongIdsFetched { source, ids });
     }
 
-    /// 各已注册 source 的 canonical 收藏集(persist 现读)。握手重放用:
-    /// 新订阅 client 先拿当前状态,再进实时流。
+    /// 订阅重放时从本地读取各注册来源的收藏。
     pub(crate) async fn favorited_ids_by_source(&self) -> Vec<(SourceKind, FxHashSet<SongId>)> {
-        let sources = self
-            .channels()
-            .iter()
-            .map(|ch| ch.source())
-            .collect::<Vec<SourceKind>>();
-        let mut out = Vec::with_capacity(sources.len());
-        for source in sources {
+        let mut out = Vec::with_capacity(self.reads().channels().len());
+        for channel in self.reads().channels() {
+            let source = channel.source();
             if let Some(ids) = self.load_favorited_ids(source).await {
                 out.push((source, ids));
             }
@@ -453,8 +396,7 @@ impl PlayerCore {
         out
     }
 
-    /// 读 persist canonical + 推。**调用方须持 [`Inner::favorites_lock`](crate::player)**,
-    /// 保证推出的集与刚写入的 persist 一致。
+    /// 调用方持有收藏锁，确保读取和发布之间没有另一笔收藏写入。
     async fn push_current_favorited_ids(&self, source: SourceKind) {
         if let Some(ids) = self.load_favorited_ids(source).await {
             self.emit_favorited_ids(source, ids);

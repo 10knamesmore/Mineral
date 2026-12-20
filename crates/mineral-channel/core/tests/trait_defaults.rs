@@ -1,13 +1,13 @@
 //! `MusicChannel` 可选方法默认实现的契约测试。
 //!
-//! 写操作与 `artist_albums` 未被实现方覆盖时返回 [`Error::NotSupported`]，作为 caps 声明之外的
+//! `artist_albums` 未被实现方覆盖时返回 [`Error::NotSupported`]，作为 caps 声明之外的
 //! 运行时防线。
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use mineral_channel_core::{ChannelCaps, Error, MusicChannel};
 use mineral_model::CachePolicy;
-use mineral_model::{ArtistId, Lyrics, PlaylistId, Song, SongId, SourceKind};
+use mineral_model::{ArtistId, Lyrics, Song, SongId, SourceKind};
 
 /// 只实现必需方法的最小桩 channel,所有可选能力全部走 trait 默认实现。
 struct BareChannel;
@@ -21,7 +21,6 @@ impl MusicChannel for BareChannel {
     fn caps(&self) -> ChannelCaps {
         ChannelCaps::builder()
             .searchable(Vec::new())
-            .playlist_edit(false)
             .artist_sections(mineral_channel_core::ArtistSections::new(vec![
                 mineral_channel_core::ArtistSectionKind::TopSongs,
                 mineral_channel_core::ArtistSectionKind::Albums,
@@ -40,41 +39,6 @@ impl MusicChannel for BareChannel {
     async fn lyrics(&self, _id: &SongId) -> mineral_channel_core::Result<Lyrics> {
         Err(Error::NotSupported)
     }
-}
-
-#[tokio::test]
-async fn playlist_writes_default_to_not_supported() -> color_eyre::Result<()> {
-    let chan = BareChannel;
-    let pl = PlaylistId::new(SourceKind::LOCAL, "pl-1");
-    let song = SongId::new(SourceKind::LOCAL, "song-1");
-
-    assert!(matches!(
-        chan.create_playlist("新歌单").await,
-        Err(Error::NotSupported)
-    ));
-    assert!(matches!(
-        chan.delete_playlist(&pl).await,
-        Err(Error::NotSupported)
-    ));
-    assert!(matches!(
-        chan.playlist_add_songs(&pl, std::slice::from_ref(&song))
-            .await,
-        Err(Error::NotSupported)
-    ));
-    assert!(matches!(
-        chan.playlist_remove_songs(&pl, std::slice::from_ref(&song))
-            .await,
-        Err(Error::NotSupported)
-    ));
-    assert!(matches!(
-        chan.rename_playlist(&pl, "改名").await,
-        Err(Error::NotSupported)
-    ));
-    assert!(matches!(
-        chan.set_playlist_description(&pl, "新描述").await,
-        Err(Error::NotSupported)
-    ));
-    Ok(())
 }
 
 #[tokio::test]

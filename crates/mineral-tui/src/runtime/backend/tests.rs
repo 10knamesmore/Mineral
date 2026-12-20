@@ -1,124 +1,128 @@
-//! 生产任务提交器在真实 socket 背压下的恢复验证。
+//! 真实 socket 上的详情提交、队列背压与恢复。
 
 use std::time::Duration;
 
 use color_eyre::eyre::eyre;
 use mineral_client::Client;
 use mineral_client::connection::ClientConfig;
-use mineral_model::{AlbumId, ArtistId, PlaylistId, SourceKind};
+use mineral_client::operation::SubmitError;
+use mineral_common::revision::Revision;
+use mineral_model::{Album, AlbumId, SourceKind};
 use mineral_protocol::{
-    MessageBatch, OperationResult, Request, ServerHello, SessionMessage, SessionResult, SocketWire,
-    Wire,
+    Event, LibraryEvent, MessageBatch, ReadIntent, ServerHello, SessionMessage, SocketWire,
+    Subscription, SubscriptionDemand, SubscriptionId, SubscriptionTopic, UpdateEnvelope,
+    UpdatePayload, Wire,
 };
-use mineral_task::{ChannelFetchKind, Priority, TaskKind};
+use tokio::net::UnixStream;
+use tokio::time::timeout;
 
 use super::{Backend, ClientBackend};
 
-/// 页面各提交一次即可；统一推进在容量恢复后发完任务，不依赖页面重新登记任务。
+async fn receive(wire: &mut SocketWire) -> color_eyre::Result<Vec<SessionMessage>> {
+    Ok(timeout(Duration::from_secs(5), wire.recv())
+        .await??
+        .ok_or_else(|| eyre!("client disconnected"))?
+        .messages)
+}
+
+fn update(subscription: SubscriptionId, version: Revision, event: Event) -> SessionMessage {
+    SessionMessage::Update(UpdateEnvelope {
+        subscription,
+        version,
+        parts: 1,
+        index: 0,
+        payload: UpdatePayload::Event(Box::new(event)),
+    })
+}
+
+/// 单个待发位置可以建立并推进详情；前台升级未提交时，容量恢复后能复用原订阅重试。
 #[tokio::test]
-async fn shared_submitter_delivers_tasks_after_socket_backpressure() -> color_eyre::Result<()> {
-    for (outbound_capacity, max_in_flight, initially_submitted) in [(8, 2, 2), (1, 64, 1)] {
-        let tasks = vec![
-            TaskKind::ChannelFetch(ChannelFetchKind::PlaylistDetail {
-                id: PlaylistId::new(SourceKind::NETEASE, "playlist"),
-            }),
-            TaskKind::ChannelFetch(ChannelFetchKind::AlbumDetail {
-                id: AlbumId::new(SourceKind::NETEASE, "album"),
-            }),
-            TaskKind::ChannelFetch(ChannelFetchKind::ArtistDetail {
-                id: ArtistId::new(SourceKind::NETEASE, "artist"),
-            }),
-            TaskKind::ChannelFetch(ChannelFetchKind::Search {
-                source: SourceKind::NETEASE,
-                kind: mineral_model::SearchKind::Song,
-                query: "query".to_owned(),
-            }),
-        ];
-        let (client_socket, server_socket) = tokio::net::UnixStream::pair()?;
-        let (release, wait_for_capacity) = tokio::sync::oneshot::channel();
-        let expected_count = tasks.len();
-        let server = tokio::spawn(async move {
-            let mut wire = SocketWire::from_stream(server_socket);
-            wire.recv()
-                .await?
-                .ok_or_else(|| eyre!("missing handshake"))?;
-            wire.send(MessageBatch::one(SessionMessage::Welcome(
-                ServerHello::accept(),
-            )))
-            .await?;
-            wait_for_capacity.await?;
-            let mut received = Vec::new();
-            while received.len() < expected_count {
-                let batch = wire
-                    .recv()
-                    .await?
-                    .ok_or_else(|| eyre!("connection ended before all tasks arrived"))?;
-                let mut results = Vec::new();
-                for message in batch.messages {
-                    if let SessionMessage::Requests(requests) = message {
-                        for request in requests {
-                            let Request::SubmitTask(kind, _) = request.request else {
-                                return Err(eyre!("unexpected request"));
-                            };
-                            received.push(kind);
-                            results.push(SessionResult {
-                                id: request.id,
-                                result: OperationResult::Accepted,
-                            });
-                        }
-                    }
-                }
-                wire.send(MessageBatch::one(SessionMessage::Results(results)))
-                    .await?;
-            }
-            Ok::<_, color_eyre::Report>(received)
-        });
-        let client = Client::from_wire(
+async fn album_read_recovers_after_socket_backpressure() -> color_eyre::Result<()> {
+    let (client_socket, server_socket) = UnixStream::pair()?;
+    let client = tokio::spawn(async move {
+        Client::from_wire(
             Box::new(SocketWire::from_stream(client_socket)),
-            "task-submit",
+            "album-read",
             ClientConfig {
-                outbound_capacity,
-                max_in_flight,
+                outbound_capacity: 1,
+                event_capacity: 1,
                 ..ClientConfig::default()
             },
         )
-        .await?;
-        let backend = ClientBackend::new(client);
-        for task in &tasks {
-            backend.submit_task(task.clone(), Priority::Background);
-        }
-        assert_eq!(
-            backend.pending_task_count(),
-            tasks.len() - initially_submitted
-        );
-        let selected = tasks.last().ok_or_else(|| eyre!("missing selected task"))?;
-        backend.submit_task(selected.clone(), Priority::User);
-        release
-            .send(())
-            .map_err(|()| eyre!("server stopped before release"))?;
-        let received = tokio::time::timeout(Duration::from_secs(5), async {
-            while backend.pending_task_count() > 0 {
-                backend.flush_task_submissions();
-                tokio::task::yield_now().await;
-            }
-            server.await?
-        })
-        .await??;
-        let mut expected = tasks
-            .iter()
-            .take(initially_submitted)
-            .cloned()
-            .collect::<Vec<_>>();
-        expected.push(selected.clone());
-        expected.extend(
-            tasks
-                .iter()
-                .take(tasks.len() - 1)
-                .skip(initially_submitted)
-                .cloned(),
-        );
-        assert_eq!(received, expected);
-        assert_eq!(backend.pending_task_count(), 0);
-    }
+        .await
+    });
+    let mut wire = SocketWire::from_stream(server_socket);
+    receive(&mut wire).await?;
+    wire.send(MessageBatch::one(SessionMessage::Welcome(
+        ServerHello::accept(),
+    )))
+    .await?;
+    let backend = ClientBackend::new(client.await??);
+    let notices = backend.subscribe(SubscriptionTopic::Events(Subscription::Toast))?;
+    receive(&mut wire).await?;
+
+    let id = AlbumId::new(SourceKind::NETEASE, "album");
+    backend.request_album(id.clone(), ReadIntent::Prefetch)?;
+    backend.request_album(id.clone(), ReadIntent::Prefetch)?;
+    assert_eq!(
+        backend.request_album(id.clone(), ReadIntent::Foreground),
+        Err(SubmitError::QueueFull)
+    );
+    let first = receive(&mut wire).await?;
+    let [
+        SessionMessage::Subscribe(request),
+        SessionMessage::Advance(initial),
+    ] = first.as_slice()
+    else {
+        return Err(eyre!("missing initial album read"));
+    };
+    assert_eq!(request.topic, SubscriptionTopic::Album(id.clone()));
+    assert_eq!(initial.subscription, request.id);
+    assert_eq!(initial.demand, SubscriptionDemand::Complete);
+    assert_eq!(initial.intent, ReadIntent::Prefetch);
+    backend.request_album(id.clone(), ReadIntent::Foreground)?;
+    backend.request_album(id.clone(), ReadIntent::Foreground)?;
+    let upgrade = receive(&mut wire).await?;
+    let [SessionMessage::Advance(advance)] = upgrade.as_slice() else {
+        return Err(eyre!("expected a single foreground upgrade"));
+    };
+    assert_eq!(advance.subscription, request.id);
+    assert_eq!(advance.intent, ReadIntent::Foreground);
+
+    let cached = Event::Library(Box::new(LibraryEvent::AlbumDetailFetched {
+        id: id.clone(),
+        fresh: false,
+        album: Box::new(
+            Album::builder()
+                .id(id.clone())
+                .name("cached".to_owned())
+                .build(),
+        ),
+    }));
+    let failed = Event::Library(Box::new(LibraryEvent::AlbumDetailFailed { id: id.clone() }));
+    let first = Revision::default().next();
+    let notice = Event::DismissToast { id: "hint".into() };
+    wire.send(MessageBatch {
+        messages: vec![
+            update(request.id, first, cached.clone()),
+            update(notices, first, notice.clone()),
+            update(request.id, first.next(), failed.clone()),
+            update(notices, first.next(), notice.clone()),
+        ],
+    })
+    .await?;
+    let release = receive(&mut wire).await?;
+    assert!(matches!(
+        release.as_slice(),
+        [SessionMessage::Unsubscribe(released)] if *released == request.id
+    ));
+    assert_eq!(backend.drain_events(), vec![cached, failed, notice]);
+    assert_eq!(backend.events_dropped(), 1);
+    backend.request_album(id, ReadIntent::Foreground)?;
+    let retry = receive(&mut wire).await?;
+    assert!(matches!(
+        retry.as_slice(),
+        [SessionMessage::Subscribe(retry), SessionMessage::Advance(_)] if retry.id != request.id
+    ));
     Ok(())
 }

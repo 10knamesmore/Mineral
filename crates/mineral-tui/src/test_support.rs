@@ -13,14 +13,14 @@ use mineral_client::operation::{Outcome, SubmitError};
 use mineral_client::state::{DownloadsDetailMirror, PcmBatch, PlaybackMirror, PlayerMirror};
 use mineral_common::revision::Revision;
 use mineral_model::{
-    Album, AudioSnapshot, MediaUrl, OutputTarget, Playlist, PlaylistEntry, PlaylistId,
-    RefreshScope, SearchKind, Song, SongId, SourceKind,
+    Album, AlbumId, ArtistId, AudioSnapshot, MediaUrl, OutputTarget, Playlist, PlaylistEntry,
+    PlaylistId, RefreshScope, SearchKind, Song, SongId, SourceKind,
 };
 use mineral_protocol::{
-    AdvanceSubscription, DownloadSummary, Event, FailureKind, PlayerSync, QueueContextWire,
-    QueueEditOutcome, QueueOp, SubscriptionId, SubscriptionTopic,
+    AdvanceSubscription, DownloadSummary, Event, FailureKind, LibraryEvent, PlayerSync,
+    QueueContextWire, QueueEditOutcome, QueueOp, ReadActivity, ReadIntent, SearchPayload,
+    SubscriptionId, SubscriptionTopic,
 };
-use mineral_task::{Priority, Snapshot, TaskKind};
 
 use crate::app::App;
 use crate::config::TuiConfig;
@@ -225,8 +225,8 @@ pub(crate) struct TestClient {
     /// `request_daemon_shutdown` 调用计数(Shift+Q「退出并停止 daemon」路径断言用)。
     pub(crate) daemon_shutdowns: Arc<AtomicUsize>,
 
-    /// `submit_task` 收到的任务序列(深度搜索全量补拉等提交路径断言用)。
-    pub(crate) submitted: Arc<Mutex<Vec<TaskKind>>>,
+    /// 经 Client 管理的专辑与艺人详情读取。
+    pub(crate) detail_reads: Mutex<Vec<(SubscriptionTopic, ReadIntent)>>,
 
     /// `request_song_stats` 收到的歌曲 ID 序列(Selected 本地播放次数查询断言用)。
     pub(crate) song_stats_requests: Arc<Mutex<Vec<SongId>>>,
@@ -261,8 +261,8 @@ pub(crate) struct TestClient {
     /// 播放锚点镜像。
     pub(crate) playback: PlaybackMirror,
 
-    /// 任务摘要。
-    pub(crate) tasks: Option<Snapshot>,
+    /// 读取活动摘要。
+    pub(crate) reads: Option<ReadActivity>,
 
     /// 下载摘要。
     pub(crate) downloads_summary: DownloadSummary,
@@ -347,8 +347,8 @@ impl Backend for TestClient {
         self.playback.display_snapshot()
     }
 
-    fn tasks(&self) -> Option<Snapshot> {
-        self.tasks.clone()
+    fn read_activity(&self) -> Option<ReadActivity> {
+        self.reads.clone()
     }
 
     fn downloads_summary(&self) -> DownloadSummary {
@@ -477,22 +477,29 @@ impl Backend for TestClient {
             )));
     }
 
-    fn submit_task(&self, kind: TaskKind, _priority: Priority) {
-        if let Ok(mut v) = self.submitted.lock() {
-            v.push(kind);
+    fn request_album(&self, id: AlbumId, intent: ReadIntent) -> Result<(), SubmitError> {
+        if let Some(error) = self.control_error {
+            return Err(error);
         }
+        if let Ok(mut reads) = self.detail_reads.lock() {
+            reads.push((SubscriptionTopic::Album(id), intent));
+        }
+        Ok(())
+    }
+
+    fn request_artist(&self, id: ArtistId, intent: ReadIntent) -> Result<(), SubmitError> {
+        if let Some(error) = self.control_error {
+            return Err(error);
+        }
+        if let Ok(mut reads) = self.detail_reads.lock() {
+            reads.push((SubscriptionTopic::Artist(id), intent));
+        }
+        Ok(())
     }
 
     fn refresh_collections(&self, _scope: RefreshScope) {}
 
     fn invalidate_collection_reads(&self, _scope: &RefreshScope) {}
-
-    // 测试后端立即接收任务，没有待提交积压。
-    fn flush_task_submissions(&self) {}
-
-    fn pending_task_count(&self) -> usize {
-        0
-    }
 
     fn download(&self, _target: mineral_protocol::DownloadTarget) {}
 
@@ -517,10 +524,14 @@ impl Backend for TestClient {
         }
     }
 
-    fn request_song_stats(&self, id: SongId) {
+    fn request_song_stats(&self, id: SongId, _generation: Revision) -> Result<(), SubmitError> {
+        if let Some(error) = self.control_error {
+            return Err(error);
+        }
         if let Ok(mut requests) = self.song_stats_requests.lock() {
             requests.push(id);
         }
+        Ok(())
     }
 
     fn report_terminal_state(&self, _rows: u16, _cols: u16, _fullscreen: bool, _focused: bool) {}
@@ -675,9 +686,6 @@ pub(crate) fn app_in_search_morph(
     cache_browse: bool,
     cache_detail: bool,
 ) -> color_eyre::Result<App> {
-    use mineral_model::{Album, AlbumId};
-    use mineral_task::{SearchPayload, TaskEvent};
-
     let mut app = app_with_library(/*len*/ 3, /*sel_track*/ 0)?;
     let url_a = MediaUrl::remote("https://x.y/browse-a.jpg")?;
     let pid = PlaylistId::new(SourceKind::NETEASE, "p1");
@@ -703,7 +711,6 @@ pub(crate) fn app_in_search_morph(
         SourceKind::NETEASE,
         ChannelCaps::builder()
             .searchable(vec![SearchKind::Album])
-            .playlist_edit(false)
             .artist_sections(mineral_channel_core::ArtistSections::new(vec![]))
             .build(),
     );
@@ -711,7 +718,7 @@ pub(crate) fn app_in_search_morph(
     if let Some(session) = app.state.ui.channel_search.current_mut() {
         session.set_query("q");
     }
-    app.state.apply(&TaskEvent::SearchResults {
+    app.state.apply(&LibraryEvent::SearchResults {
         source: SourceKind::NETEASE,
         kind: SearchKind::Album,
         query: "q".to_owned(),
@@ -846,7 +853,7 @@ fn seed_fullscreen(mut app: App) -> App {
 
 /// 造一个**已稳态进入 Search 布局态**、注入单源(NETEASE)caps 的 probed [`App`]。
 ///
-/// `searchable` 决定默认 kind / 可搜性；返回后端以检查任务和订阅命令。
+/// `searchable` 决定默认 kind / 可搜性；返回后端以检查读取和订阅命令。
 pub(crate) fn app_with_channel_search_probed(
     searchable: Vec<SearchKind>,
 ) -> color_eyre::Result<(App, Arc<TestClient>)> {
@@ -856,7 +863,6 @@ pub(crate) fn app_with_channel_search_probed(
         SourceKind::NETEASE,
         ChannelCaps::builder()
             .searchable(searchable)
-            .playlist_edit(false)
             .artist_sections(mineral_channel_core::ArtistSections::new(vec![
                 mineral_channel_core::ArtistSectionKind::TopSongs,
                 mineral_channel_core::ArtistSectionKind::Albums,
@@ -887,7 +893,6 @@ pub(crate) fn app_with_channel_search_qprobed(
         SourceKind::NETEASE,
         ChannelCaps::builder()
             .searchable(searchable)
-            .playlist_edit(false)
             .artist_sections(mineral_channel_core::ArtistSections::new(vec![
                 mineral_channel_core::ArtistSectionKind::TopSongs,
                 mineral_channel_core::ArtistSectionKind::Albums,

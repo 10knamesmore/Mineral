@@ -51,7 +51,6 @@ mineral-media = { workspace = true }
 assert_cmd       = { workspace = true }
 insta            = { workspace = true }
 mineral-stats    = { workspace = true, features = ["fixture"] }
-mineral-task     = { workspace = true }
 mineral-test     = { workspace = true }
 predicates       = { workspace = true }
 rustc-hash       = { workspace = true }

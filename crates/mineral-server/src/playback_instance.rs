@@ -1,6 +1,8 @@
 //! Process-local identity and cancellation for current and prefetched playback attempts.
 
-use mineral_model::{Envelope, SongId};
+use std::sync::Arc;
+
+use mineral_model::{Envelope, Lyrics, SongId};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -30,8 +32,11 @@ pub(crate) struct PlaybackSlot {
     /// Defensive domain identity paired with the attempt.
     pub(crate) song_id: SongId,
 
-    /// Root cancellation token for resolve, hook, open, reader, and instance-only envelope work.
+    /// Root cancellation token for media, lyrics, and instance-only envelope work.
     pub(crate) cancellation: CancellationToken,
+
+    /// Loaded once the slot becomes current. Media reporting shares the completed lyrics.
+    pub(crate) lyrics: Option<Arc<Lyrics>>,
 
     /// Envelope retained only for this attempt and moved with gapless promotion.
     pub(crate) envelope: Option<Envelope>,
@@ -47,6 +52,7 @@ impl PlaybackSlot {
             instance_id: PlaybackInstanceId::new(),
             song_id,
             cancellation: CancellationToken::new(),
+            lyrics: None,
             envelope: None,
         }
     }

@@ -3,9 +3,9 @@
 use async_stream::stream;
 use futures_util::StreamExt;
 use mineral_channel_core::{BatchStream, Error};
-use mineral_model::{SearchKind, Song, SourceKind};
+use mineral_model::{Song, SourceKind};
+use mineral_protocol::{ReadIntent, ReadKind};
 use mineral_script::{QueryId, ResolveValue};
-use mineral_task::{ChannelFetchKind, Priority};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::player::PlayerCore;
@@ -41,7 +41,7 @@ pub(crate) async fn run(
     mut requests: mpsc::UnboundedReceiver<QueryId>,
     mut closed: oneshot::Receiver<()>,
 ) {
-    let scheduler = &player.inner.scheduler;
+    let reads = player.library().reads();
     let mut sources = player
         .channels()
         .iter()
@@ -81,14 +81,12 @@ pub(crate) async fn run(
             let mut items = Vec::new();
             let mut index = 0;
             while let Some(current) = sources.get_mut(index) {
-                let result = scheduler
-                    .run_channel(
-                        ChannelFetchKind::Search {
-                            source: current.source,
-                            kind: SearchKind::Song,
-                            query: term.clone(),
-                        },
-                        Priority::User,
+                let result = reads
+                    .run(
+                        current.source,
+                        ReadKind::Search,
+                        None,
+                        ReadIntent::Foreground,
                         async {
                             current.stream.next().await.ok_or(Error::InvalidData {
                                 field: "search stream ended before complete",

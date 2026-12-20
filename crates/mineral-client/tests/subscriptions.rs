@@ -12,8 +12,8 @@ use mineral_common::revision::Revision;
 use mineral_model::AudioSnapshot;
 use mineral_protocol::{
     DownloadDetailDelta, DownloadDetailUpdate, DownloadId, DownloadOrigin, DownloadStatus,
-    DownloadSummary, MessageBatch, Request, SessionMessage, SessionResult, SongDownloadView,
-    SubscriptionId, SubscriptionTopic, UpdateEnvelope, UpdatePayload,
+    DownloadSummary, MessageBatch, ReadActivity, Request, SessionMessage, SessionResult,
+    SongDownloadView, SubscriptionId, SubscriptionTopic, UpdateEnvelope, UpdatePayload,
 };
 use tokio::time::timeout;
 
@@ -248,15 +248,16 @@ async fn summary_and_event_updates_reach_mirror() -> color_eyre::Result<()> {
             let mut wire = server_wire;
             accept_handshake(&mut wire).await?;
             let subscription = read_subscription(&mut wire).await?;
-            let tasks = mineral_task::Snapshot {
+            let reads = ReadActivity {
                 running: 3,
-                by_kind: rustc_hash::FxHashMap::default(),
+                queued: 2,
+                ..ReadActivity::default()
             };
             send_update(
                 &mut wire,
                 subscription,
                 Revision::default().next(),
-                UpdatePayload::Tasks(Box::new(tasks)),
+                UpdatePayload::Reads(Box::new(reads)),
             )
             .await?;
             send_update(
@@ -290,7 +291,7 @@ async fn summary_and_event_updates_reach_mirror() -> color_eyre::Result<()> {
             Ok::<(), color_eyre::Report>(())
         });
         let client = Client::from_wire(client_wire, "contract", ClientConfig::default()).await?;
-        client.subscribe(SubscriptionTopic::Tasks)?;
+        client.subscribe(SubscriptionTopic::Reads)?;
         let mut service_info_seen = false;
         timeout(Duration::from_secs(5), async {
             loop {
@@ -306,12 +307,12 @@ async fn summary_and_event_updates_reach_mirror() -> color_eyre::Result<()> {
                         | mineral_protocol::Event::DownloadCompleted { .. }
                         | mineral_protocol::Event::StoreChanged { .. }
                         | mineral_protocol::Event::DismissToast { .. }
-                        | mineral_protocol::Event::Task(_) => {}
+                        | mineral_protocol::Event::Library(_) => {}
                     }
                 }
                 let ready = client
-                    .tasks_snapshot()
-                    .is_some_and(|snapshot| snapshot.running == 3)
+                    .read_activity()
+                    .is_some_and(|snapshot| snapshot.running == 3 && snapshot.queued == 2)
                     && client
                         .mirror()
                         .read_downloads_summary(|summary| summary.active == 2)

@@ -4,7 +4,7 @@ use super::LibraryData;
 use super::queue::Queue;
 use crate::runtime::playback::Playback;
 use mineral_model::SourceKind;
-use mineral_protocol::PlayerVersions;
+use mineral_protocol::{PlayerVersions, ReadActivity};
 use rustc_hash::FxHashMap;
 
 /// 各界面可共享的领域模型；组件经独立输入借用所需部分。
@@ -21,12 +21,8 @@ pub(crate) struct AppModels {
     /// 已应用到界面的队列与当前曲版本，供增量同步和队列编辑确认使用。
     pub(crate) versions: PlayerVersions,
 
-    /// 后台 server scheduler 当前快照(每 tick 由 App 从 `Client::task_snapshot`
-    /// 灌入)。**只含**:server 端 ChannelFetch lane(playlists / tracks /
-    /// song-url / lyrics / liked)。封面由客户端图片管线管理,
-    /// 不在这里。
-    /// `by_kind` 给 top_status 显示「pl:N tr:N ...」按 kind 拆分用。
-    pub(crate) tasks_snapshot: mineral_task::Snapshot,
+    /// daemon 读取活动，按类别统计排队和执行中的读取。
+    pub(crate) reads: ReadActivity,
 
     /// Small download summary polled every tick.
     pub(crate) downloads_summary: mineral_protocol::DownloadSummary,
@@ -50,10 +46,7 @@ impl AppModels {
             queue: Queue::default(),
             playback: Playback::new(),
             versions: PlayerVersions::default(),
-            tasks_snapshot: mineral_task::Snapshot {
-                running: 0,
-                by_kind: FxHashMap::default(),
-            },
+            reads: ReadActivity::default(),
             downloads_summary: mineral_protocol::DownloadSummary::default(),
             downloads: Vec::new(),
             caps: FxHashMap::default(),

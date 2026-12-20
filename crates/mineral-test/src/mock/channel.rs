@@ -33,7 +33,6 @@ impl MusicChannel for UrlChannel {
     fn caps(&self) -> ChannelCaps {
         ChannelCaps::builder()
             .searchable(Vec::new())
-            .playlist_edit(false)
             .artist_sections(ArtistSections::new(vec![
                 ArtistSectionKind::TopSongs,
                 ArtistSectionKind::Albums,
@@ -152,7 +151,6 @@ impl MusicChannel for CannedChannel {
     fn caps(&self) -> ChannelCaps {
         ChannelCaps::builder()
             .searchable(Vec::new())
-            .playlist_edit(false)
             .artist_sections(ArtistSections::new(vec![
                 ArtistSectionKind::TopSongs,
                 ArtistSectionKind::Albums,
@@ -197,7 +195,6 @@ impl MusicChannel for DetailChannel {
     fn caps(&self) -> ChannelCaps {
         ChannelCaps::builder()
             .searchable(Vec::new())
-            .playlist_edit(false)
             .artist_sections(ArtistSections::new(vec![
                 ArtistSectionKind::TopSongs,
                 ArtistSectionKind::Albums,

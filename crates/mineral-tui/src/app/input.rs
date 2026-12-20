@@ -411,7 +411,7 @@ mod tests {
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
     use mineral_common::revision::Revision;
     use mineral_model::{SearchKind, SourceKind};
-    use mineral_protocol::{PlayCursor, PlayerSync, PlayerVersions};
+    use mineral_protocol::{LibraryEvent, PlayCursor, PlayerSync, PlayerVersions, SearchPayload};
 
     use super::App;
     use crate::test_support::{
@@ -1021,7 +1021,7 @@ mod tests {
 
     /// Enter 建立搜索订阅并推进首批，焦点落结果列。
     #[test]
-    fn enter_submits_search_task_and_focuses_results() -> color_eyre::Result<()> {
+    fn enter_starts_search_and_focuses_results() -> color_eyre::Result<()> {
         use color_eyre::eyre::eyre;
         use mineral_protocol::SubscriptionTopic;
 
@@ -1064,15 +1064,13 @@ mod tests {
 
     /// 造一个已提交并落了 `n` 首结果、焦点在结果列的 App(j/k 导航测试前置)。
     fn app_with_results(n: usize) -> color_eyre::Result<App> {
-        use mineral_task::{SearchPayload, TaskEvent};
-
         use crate::test_support::endserenading;
 
         let (mut app, _submitted) =
             crate::test_support::app_with_channel_search_probed(vec![SearchKind::Song])?;
         press(&mut app, KeyCode::Char('x'));
         press(&mut app, KeyCode::Enter);
-        app.state.apply(&TaskEvent::SearchResults {
+        app.state.apply(&LibraryEvent::SearchResults {
             source: SourceKind::NETEASE,
             kind: SearchKind::Song,
             query: "x".to_owned(),
@@ -1132,7 +1130,6 @@ mod tests {
     #[test]
     fn results_prefetch_dispatches_next_page_near_bottom() -> color_eyre::Result<()> {
         use color_eyre::eyre::eyre;
-        use mineral_task::{SearchPayload, TaskEvent};
 
         use crate::test_support::endserenading;
 
@@ -1140,7 +1137,7 @@ mod tests {
             crate::test_support::app_with_channel_search_probed(vec![SearchKind::Song])?;
         press(&mut app, KeyCode::Char('x'));
         press(&mut app, KeyCode::Enter);
-        app.state.apply(&TaskEvent::SearchResults {
+        app.state.apply(&LibraryEvent::SearchResults {
             source: SourceKind::NETEASE,
             kind: SearchKind::Song,
             query: "x".to_owned(),
@@ -1344,7 +1341,6 @@ mod tests {
     #[test]
     fn artist_detail_section_drill_and_back() -> color_eyre::Result<()> {
         use mineral_model::{Artist, ArtistId};
-        use mineral_task::{SearchPayload, TaskEvent};
 
         use crate::runtime::state::{ArtistSection, SearchFocus};
 
@@ -1360,7 +1356,7 @@ mod tests {
         if let Some(s) = app.state.ui.channel_search.current_mut() {
             s.set_query("q");
         }
-        app.state.apply(&TaskEvent::SearchResults {
+        app.state.apply(&LibraryEvent::SearchResults {
             source: SourceKind::NETEASE,
             kind: SearchKind::Artist,
             query: "q".to_owned(),
@@ -1369,11 +1365,11 @@ mod tests {
             complete: true,
         });
         let id = ArtistId::new(SourceKind::NETEASE, "ar1");
-        app.state.apply(&TaskEvent::ArtistDetailFetched {
+        app.state.apply(&LibraryEvent::ArtistDetailFetched {
             id: id.clone(),
             artist: Box::new(artist(crate::test_support::endserenading(2))),
         });
-        app.state.apply(&TaskEvent::ArtistAlbumsFetched {
+        app.state.apply(&LibraryEvent::ArtistAlbumsFetched {
             id,
             batch: 0,
             albums: vec![test_album("a1"), test_album("a2")],
@@ -1418,7 +1414,6 @@ mod tests {
     #[test]
     fn detail_jk_scrolls_list() -> color_eyre::Result<()> {
         use mineral_model::AlbumId;
-        use mineral_task::{SearchPayload, TaskEvent};
 
         use crate::runtime::state::SearchFocus;
 
@@ -1427,7 +1422,7 @@ mod tests {
         if let Some(s) = app.state.ui.channel_search.current_mut() {
             s.set_query("q");
         }
-        app.state.apply(&TaskEvent::SearchResults {
+        app.state.apply(&LibraryEvent::SearchResults {
             source: SourceKind::NETEASE,
             kind: SearchKind::Album,
             query: "q".to_owned(),
@@ -1435,7 +1430,7 @@ mod tests {
             payload: SearchPayload::Albums(vec![test_album("al1")]),
             complete: true,
         });
-        app.state.apply(&TaskEvent::AlbumDetailFetched {
+        app.state.apply(&LibraryEvent::AlbumDetailFetched {
             fresh: true,
             id: AlbumId::new(SourceKind::NETEASE, "al1"),
             album: Box::new(
@@ -1556,7 +1551,7 @@ mod tests {
 
         use color_eyre::eyre::eyre;
         use mineral_model::{Album, AlbumId, Artist, ArtistId, Playlist, PlaylistId, Song, SongId};
-        use mineral_task::{SearchPayload, TaskEvent};
+        use mineral_protocol::{LibraryEvent, SearchPayload};
 
         use super::{App, KeyCode, SearchKind, SourceKind, press, press_ctrl};
         use crate::runtime::state::{EntityRef, PromptSegment, SearchFocus, View};
@@ -1587,7 +1582,7 @@ mod tests {
                 press(&mut app, KeyCode::Char(c));
             }
             press(&mut app, KeyCode::Enter);
-            app.state.apply(&TaskEvent::SearchResults {
+            app.state.apply(&LibraryEvent::SearchResults {
                 source: SourceKind::NETEASE,
                 kind,
                 query: "remote".to_owned(),
@@ -1596,9 +1591,9 @@ mod tests {
                 complete: !has_more,
             });
             client
-                .submitted
+                .detail_reads
                 .lock()
-                .map_err(|e| eyre!("任务探针锁中毒: {e}"))?
+                .map_err(|e| eyre!("详情读取探针锁中毒: {e}"))?
                 .clear();
             client.advances.lock().map_err(|e| eyre!("{e}"))?.clear();
             assert_browse_unchanged(&app);
@@ -1710,7 +1705,7 @@ mod tests {
                 .clone();
             let mut detailed_album = album;
             detailed_album.tracks = mineral_model::AlbumTrack::enumerate(songs);
-            app.state.apply(&TaskEvent::AlbumDetailFetched {
+            app.state.apply(&LibraryEvent::AlbumDetailFetched {
                 fresh: true,
                 id: detailed_album.id.clone(),
                 album: Box::new(detailed_album),
@@ -1781,11 +1776,11 @@ mod tests {
                 SearchPayload::Artists(vec![artist.clone()]),
                 false,
             )?;
-            app.state.apply(&TaskEvent::ArtistDetailFetched {
+            app.state.apply(&LibraryEvent::ArtistDetailFetched {
                 id: artist.id.clone(),
                 artist: Box::new(artist.clone()),
             });
-            app.state.apply(&TaskEvent::ArtistAlbumsFetched {
+            app.state.apply(&LibraryEvent::ArtistAlbumsFetched {
                 id: artist.id,
                 batch: 0,
                 albums: vec![album()],
@@ -1841,7 +1836,7 @@ mod tests {
                 client
                     .advances
                     .lock()
-                    .map_err(|e| eyre!("任务探针锁中毒: {e}"))?
+                    .map_err(|e| eyre!("订阅探针锁中毒: {e}"))?
                     .is_empty()
             );
             Ok(())
@@ -1881,7 +1876,7 @@ mod tests {
                 let submitted = client
                     .advances
                     .lock()
-                    .map_err(|e| eyre!("任务探针锁中毒: {e}"))?;
+                    .map_err(|e| eyre!("订阅探针锁中毒: {e}"))?;
                 assert_eq!(submitted.len(), 1);
                 let subscriptions = client.subscriptions.lock().map_err(|e| eyre!("{e}"))?;
                 assert!(submitted.first().is_some_and(|request| {
@@ -1912,10 +1907,10 @@ mod tests {
             let requests_before_exhausted = client
                 .advances
                 .lock()
-                .map_err(|e| eyre!("任务探针锁中毒: {e}"))?
+                .map_err(|e| eyre!("订阅探针锁中毒: {e}"))?
                 .len();
 
-            app.state.apply(&TaskEvent::SearchResults {
+            app.state.apply(&LibraryEvent::SearchResults {
                 source: SourceKind::NETEASE,
                 kind: SearchKind::Song,
                 query: "remote".to_owned(),
@@ -1928,7 +1923,7 @@ mod tests {
                 client
                     .advances
                     .lock()
-                    .map_err(|e| eyre!("任务探针锁中毒: {e}"))?
+                    .map_err(|e| eyre!("订阅探针锁中毒: {e}"))?
                     .len(),
                 requests_before_exhausted,
                 "榨干后不再提交分页"
@@ -1949,7 +1944,7 @@ mod tests {
             let mut detailed_album = album;
             detailed_album.description = "line\n".repeat(40);
             detailed_album.tracks = mineral_model::AlbumTrack::enumerate(search_songs(3));
-            app.state.apply(&TaskEvent::AlbumDetailFetched {
+            app.state.apply(&LibraryEvent::AlbumDetailFetched {
                 fresh: true,
                 id: detailed_album.id.clone(),
                 album: Box::new(detailed_album),
@@ -1972,9 +1967,9 @@ mod tests {
             }
             assert!(
                 client
-                    .submitted
+                    .detail_reads
                     .lock()
-                    .map_err(|e| eyre!("任务探针锁中毒: {e}"))?
+                    .map_err(|e| eyre!("详情读取探针锁中毒: {e}"))?
                     .is_empty()
             );
             Ok(())
@@ -2014,9 +2009,9 @@ mod tests {
                 );
                 assert!(
                     client
-                        .submitted
+                        .detail_reads
                         .lock()
-                        .map_err(|e| eyre!("任务探针锁中毒: {e}"))?
+                        .map_err(|e| eyre!("详情读取探针锁中毒: {e}"))?
                         .is_empty()
                 );
                 assert_browse_unchanged(&app);

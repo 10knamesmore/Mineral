@@ -3,6 +3,7 @@
 
 mod audit;
 mod config;
+mod playback_events;
 mod recorder;
 
 pub use config::params_from_config;

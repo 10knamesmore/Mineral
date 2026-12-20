@@ -5,10 +5,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
-use mineral_protocol::{PlayCountAvailability, ServiceInfo};
+use mineral_client::operation::Outcome;
+use mineral_protocol::{PlayCountAvailability, ServiceInfo, SongStatsWire};
 use mineral_script::CopyTemplateCtx;
 
 use crate::app::App;
+use crate::runtime::backend::Completion;
 use crate::runtime::tui_script::{ERROR_CARD_ID, TuiStartup};
 use crate::test_support::{
     TestClient, app_with_library, app_with_queue, app_with_queue_volume_probed,
@@ -482,11 +484,18 @@ fn service_info_changes_refresh_play_counts() -> color_eyre::Result<()> {
         },
     };
     app.apply_service_info(enabled.clone());
-    app.state
-        .apply(&mineral_task::TaskEvent::LocalPlayCountFetched {
-            song_id: id.clone(),
-            count: Some(3),
-        });
+    app.client.completions().push(Completion::SongStats {
+        id: id.clone(),
+        generation: app.state.models.library.local_play_counts.generation(),
+        outcome: Outcome::Applied(Some(SongStatsWire {
+            play_count: 3,
+            skip_count: 1,
+            total_listen_ms: 4000,
+            last_played_at: None,
+            loved: false,
+        })),
+    });
+    app.drain_completions();
     assert_eq!(
         app.state.models.library.local_play_counts.get(&id),
         Some(&3)

@@ -18,7 +18,7 @@ use crate::components::layout::shared::text::display_width;
 use crate::components::layout::shared::thumbnails::{THUMBNAIL_COLUMNS, render_table_thumbnails};
 use crate::render::theme::Theme;
 use crate::runtime::scroll::list::ScrollList;
-use crate::runtime::state::{ArtistSection, DetailFrame};
+use crate::runtime::state::{ArtistSection, DetailFrame, EntityRef};
 
 use super::geometry::split_artist_body;
 use super::meta::{publish_year, with_commas};
@@ -123,7 +123,13 @@ fn draw_section(
                 draw_album_list(buf, list, albs.items(), paint, state, theme);
             }
         }
-        // 该区数据未到货 → 旋转 loading。
+        None if section == ArtistSection::Hot && dframe.read_failed() => {
+            let message = match dframe.entity {
+                EntityRef::Artist(_) => "Could not load top songs",
+                _ => "Could not load tracks",
+            };
+            draw_empty(buf, list, message, theme);
+        }
         None => draw_loading(buf, list, state.loading, theme),
     }
 }

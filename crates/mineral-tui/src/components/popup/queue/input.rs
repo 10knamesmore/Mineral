@@ -7,11 +7,12 @@ use ratatui::layout::Rect;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::time::Instant;
 
-/// 队列组件所需的数据，既不持有模型也不能提交任务。
+/// 队列组件借用的只读数据。
 #[derive(Clone, Copy)]
 pub(crate) struct QueueInput<'a> {
     /// 后端确认的队列顺序，重复歌曲保留各自位置。
     pub(crate) queue: &'a [Song],
+
     pub(crate) version: Option<Revision>,
 
     /// 当前播放在队列中的准确位置，悬空时为空。

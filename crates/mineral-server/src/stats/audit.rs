@@ -2,7 +2,7 @@
 //!
 //! 两层穷尽 `match`(项目规约禁 `_ =>` 兜底):
 //!
-//! - **入口层**:[`Request`] / [`ScriptCmd`] / [`ChannelFetchKind`] / [`PlaylistWriteOp`]
+//! - **入口层**:[`Request`] / [`ScriptCmd`]
 //!   ——加变体不补这里 → 编译错误 → 逼开发者对新入口做出「记 / 不记」的显式决策。
 //! - **事件层**:[`BehaviorEvent`] / [`SystemEvent`]——加变体(= 建新事件类型)不补发射
 //!   点账本 → 编译错误 → 逼开发者声明**谁发它**,防「有表有变体但无发出站点」的恒零列。
@@ -18,7 +18,6 @@
 use mineral_protocol::Request;
 use mineral_script::ScriptCmd;
 use mineral_stats::{BehaviorEvent, SystemEvent};
-use mineral_task::{ChannelFetchKind, PlaylistWriteOp};
 
 /// 一个行为入口变体的埋点归属决策。
 enum TrackingDecision {
@@ -42,9 +41,7 @@ fn audit_request(req: &Request) -> TrackingDecision {
             NotAnEvent("session control: recorded in audio structured logs")
         }
         Request::SetVolume(..) => Recorded("volume_changes"),
-        Request::SubmitTask(..) | Request::RefreshCollections(..) => {
-            NotAnEvent("任务提交;取数事件在 task 终态记,见 audit_fetch_kind")
-        }
+        Request::RefreshCollections(..) => NotAnEvent("实际读取结束时记录 fetches"),
         Request::PlaySong(..) => Recorded("plays"),
         Request::PlayQueue { .. } => Recorded("queue_ops"),
         Request::QueueInsertNext { .. } => Recorded("queue_ops"),
@@ -71,7 +68,7 @@ fn audit_request(req: &Request) -> TrackingDecision {
 }
 
 /// 脚本命令入口的埋点归属(穷尽)。镜像用户动作的命令落各行为表(actor=script);读类
-/// 与「触发取数 task」类不在此直接记(事件在 task 终态由 [`audit_fetch_kind`] 归属)。
+/// 在来源读取或搜索完成时记录。
 fn audit_script_cmd(cmd: &ScriptCmd) -> TrackingDecision {
     use TrackingDecision::{NotAnEvent, Recorded};
     match cmd {
@@ -89,13 +86,9 @@ fn audit_script_cmd(cmd: &ScriptCmd) -> TrackingDecision {
         ScriptCmd::StoreSet { .. } => Recorded("store_writes"),
         ScriptCmd::QueueList { .. } => NotAnEvent("读:队列查询"),
         ScriptCmd::QueueSet { .. } => Recorded("queue_ops"),
-        ScriptCmd::LibraryPlaylists { .. } => {
-            NotAnEvent("触发取数 task;fetches 在终态记,见 audit_fetch_kind")
-        }
-        ScriptCmd::LibraryTracks { .. } => NotAnEvent("触发取数 task;fetches 在终态记"),
-        ScriptCmd::LibrarySearch { .. } => {
-            NotAnEvent("触发搜索 task;searches 在终态记,见 audit_fetch_kind")
-        }
+        ScriptCmd::LibraryPlaylists { .. } => NotAnEvent("读取曲库快照"),
+        ScriptCmd::LibraryTracks { .. } => NotAnEvent("读取整张歌单"),
+        ScriptCmd::LibrarySearch { .. } => NotAnEvent("搜索完成时记录 searches"),
         ScriptCmd::LibrarySongUrl { .. } => {
             NotAnEvent("查询 direct media capability;stream_resolutions 在 provider resolve 终态记")
         }
@@ -104,41 +97,11 @@ fn audit_script_cmd(cmd: &ScriptCmd) -> TrackingDecision {
     }
 }
 
-/// 取数 task 入口的埋点归属
-fn audit_fetch_kind(kind: &ChannelFetchKind) -> TrackingDecision {
-    use TrackingDecision::Recorded;
-    match kind {
-        ChannelFetchKind::Search { .. } => Recorded("searches"),
-        ChannelFetchKind::MyAlbums { .. } | ChannelFetchKind::MyPlaylists { .. } => {
-            Recorded("fetches")
-        }
-        ChannelFetchKind::PlaylistDetail { .. } => Recorded("fetches"),
-        ChannelFetchKind::Lyrics { .. } => Recorded("fetches"),
-        ChannelFetchKind::RemotePlayCount { .. } => Recorded("fetches"),
-        ChannelFetchKind::ArtistDetail { .. } => Recorded("fetches"),
-        ChannelFetchKind::ArtistAlbums { .. } => Recorded("fetches"),
-        ChannelFetchKind::AlbumDetail { .. } => Recorded("fetches"),
-    }
-}
-
-/// 歌单写操作入口的埋点归属(穷尽)。全部落 `playlist_ops`(outcome/error_kind 在终态填)。
-fn audit_playlist_op(op: &PlaylistWriteOp) -> TrackingDecision {
-    use TrackingDecision::Recorded;
-    match op {
-        PlaylistWriteOp::Create { .. } => Recorded("playlist_ops"),
-        PlaylistWriteOp::Delete { .. } => Recorded("playlist_ops"),
-        PlaylistWriteOp::AddSongs { .. } => Recorded("playlist_ops"),
-        PlaylistWriteOp::RemoveSongs { .. } => Recorded("playlist_ops"),
-        PlaylistWriteOp::Rename { .. } => Recorded("playlist_ops"),
-        PlaylistWriteOp::SetDescription { .. } => Recorded("playlist_ops"),
-    }
-}
-
 /// 行为域事件的发射点账本(穷尽)。新增 [`BehaviorEvent`] 变体不补此处即编译失败。
 /// 保留历史表示的已撤销能力明确标为「仅历史数据」,其余条目索引当前发射点。
 fn audit_behavior_emitters(event: &BehaviorEvent) -> &'static str {
     match event {
-        BehaviorEvent::Search { .. } => "channel_fetch 终态 + script_bridge library.search",
+        BehaviorEvent::Search { .. } => "搜索订阅与脚本 library.search",
         BehaviorEvent::Seek { .. } => "PlayerCore::seek_playback(client / 脚本 / 媒体键统一出口)",
         BehaviorEvent::Pause { .. } => {
             "PlayerCore::pause_playback / resume_playback(client / 脚本 / 媒体键统一出口)"
@@ -147,14 +110,10 @@ fn audit_behavior_emitters(event: &BehaviorEvent) -> &'static str {
         BehaviorEvent::ModeChange { .. } => {
             "PlayerCore::record_mode_change(cycle / 直设 / 脚本共用)"
         }
-        BehaviorEvent::LoveChange { .. } => {
-            "PlayerCore::record_love_change(set_favorite / toggle_favorite / sync import 共用)"
-        }
+        BehaviorEvent::LoveChange { .. } => "Library::record_love_change",
         BehaviorEvent::QueueOp { .. } => "ClientHandle 的 play_queue / insert_next / append",
-        BehaviorEvent::PlaylistOp { .. } => {
-            "playlist 写 task 终态(events.rs) 与 playlists::playlist_operation"
-        }
-        BehaviorEvent::Fetch { .. } => "channel_fetch 终态(events.rs)",
+        BehaviorEvent::PlaylistOp { .. } => "Library::playlist_operation",
+        BehaviorEvent::Fetch { .. } => "ActiveRead::drop",
         BehaviorEvent::Download { .. } => "download.rs record_download(三种结局)",
         BehaviorEvent::CopyRender { .. } => "仅历史数据:复制模板在 client 本地执行",
         BehaviorEvent::ActionInvocation { .. } => "仅历史数据:具名脚本动作入口已删除",

@@ -99,59 +99,6 @@ pub trait MusicChannel: Send + Sync {
         page_batches(|_page| async { Err(Error::NotSupported) })
     }
 
-    // ---------- 歌单管理(可选写操作) ----------
-    // 前置条件(调用方保证,server 在边界校验):涉及的 SongId 必须与歌单
-    // PlaylistId 同 namespace——远程歌单装不下别源的歌,channel 实现不做
-    // 防御性检查。写操作失败语义见 [`Error`];实现方不得把远端的"已存在"
-    // 等业务态伪装成成功。
-
-    /// 创建歌单(可选)。
-    ///
-    /// # Params:
-    ///   - `name`: 歌单名
-    ///
-    /// # Return:
-    ///   新建的歌单。实现方应从创建响应直接映射,避免"建完再拉列表"的额外往返。
-    async fn create_playlist(&self, _name: &str) -> Result<Playlist> {
-        Err(Error::NotSupported)
-    }
-
-    /// 删除自己创建的歌单(可选)。
-    async fn delete_playlist(&self, _id: &PlaylistId) -> Result<()> {
-        Err(Error::NotSupported)
-    }
-
-    /// 向歌单追加歌曲(可选)。
-    ///
-    /// 歌曲已在歌单中时透传远端语义(如网易云 code 502 的
-    /// [`Error::Api`]),由上层翻译,不伪装成功。
-    ///
-    /// # Params:
-    ///   - `id`: 目标歌单
-    ///   - `songs`: 待追加歌曲(与歌单同 namespace)
-    async fn playlist_add_songs(&self, _id: &PlaylistId, _songs: &[SongId]) -> Result<()> {
-        Err(Error::NotSupported)
-    }
-
-    /// 从歌单移除歌曲(可选)。
-    ///
-    /// # Params:
-    ///   - `id`: 目标歌单
-    ///   - `songs`: 待移除歌曲(与歌单同 namespace)
-    async fn playlist_remove_songs(&self, _id: &PlaylistId, _songs: &[SongId]) -> Result<()> {
-        Err(Error::NotSupported)
-    }
-
-    /// 歌单改名(可选)。
-    async fn rename_playlist(&self, _id: &PlaylistId, _name: &str) -> Result<()> {
-        Err(Error::NotSupported)
-    }
-
-    /// 修改歌单描述(可选)。
-    async fn set_playlist_description(&self, _id: &PlaylistId, _desc: &str) -> Result<()> {
-        Err(Error::NotSupported)
-    }
-
     /// 拉取一首歌的歌词(可选)。
     async fn lyrics(&self, _id: &SongId) -> Result<Lyrics> {
         Err(Error::NotSupported)
@@ -197,22 +144,6 @@ pub trait MusicChannel: Send + Sync {
     ///   - `id`: 目标歌曲
     ///   - `loved`: `true` 喜欢、`false` 取消
     async fn set_loved(&self, _id: &SongId, _loved: bool) -> Result<()> {
-        Err(Error::NotSupported)
-    }
-
-    /// 拉取该 channel 远端记录的「当前用户对这首歌的真实累计播放次数」。
-    ///
-    /// 语义上**与本地 persist 统计无关**:这是音乐源服务端的事实(如网易云
-    /// 网页 + App + 本客户端的全渠道累计),而非本地这台机器上播了几次。
-    /// 默认 [`Error::NotSupported`](而非 `Ok(0)`),让上层能区分「该源无此能力 /
-    /// 未登录」(不显示)与「确实播了 0 次」(显示 0)。
-    ///
-    /// # Params:
-    ///   - `id`: 目标歌曲
-    ///
-    /// # Return:
-    ///   远端累计播放次数;不支持 / 未登录返回 [`Error::NotSupported`]。
-    async fn remote_play_count(&self, _id: &SongId) -> Result<u32> {
         Err(Error::NotSupported)
     }
 }

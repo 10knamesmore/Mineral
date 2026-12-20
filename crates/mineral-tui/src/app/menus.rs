@@ -701,7 +701,7 @@ mod tests {
         Album, AlbumId, AlbumRef, Artist, ArtistId, MediaUrl, Playlist, PlaylistId, SearchKind,
         SourceKind,
     };
-    use mineral_task::{SearchPayload, TaskEvent};
+    use mineral_protocol::{LibraryEvent, SearchPayload};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
@@ -1419,7 +1419,7 @@ mod tests {
                 false,
             );
         }
-        app.state.apply(&TaskEvent::AlbumDetailFetched {
+        app.state.apply(&LibraryEvent::AlbumDetailFetched {
             album: Box::new(album_with_tracks(&al_id, 3)),
             id: al_id,
             fresh: true,

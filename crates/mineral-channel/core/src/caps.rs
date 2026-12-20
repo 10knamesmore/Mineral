@@ -46,7 +46,7 @@ impl ArtistSections {
     }
 }
 
-/// channel 能力声明:UI 据此决定渲染哪些入口(搜索类型、歌单管理键)。
+/// channel 能力声明:UI 据此决定渲染哪些入口。
 ///
 /// 只是展示提示,不代替运行时错误处理——实现仍可能在运行时返回
 /// [`Error::NotSupported`](crate::Error::NotSupported),两者互为防线:
@@ -58,9 +58,6 @@ pub struct ChannelCaps {
     /// 可全库搜索的实体类型。**空 = 不支持全库搜索;顺序即推荐顺序**
     /// (UI 切源联动时,默认搜索类型取第一项)。
     searchable: Vec<SearchKind>,
-
-    /// 是否支持歌单写操作(建/删歌单、加/删歌、改名/改描述)。
-    playlist_edit: bool,
 
     /// artist 详情的分区能力(见 [`ArtistSections`];每个源显式声明,无默认)。
     artist_sections: ArtistSections,

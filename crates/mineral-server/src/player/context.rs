@@ -11,34 +11,23 @@ use mineral_common::revision::Revision;
 use mineral_model::{AudioSnapshot, BitRate, SourceKind};
 use mineral_playback::PlaybackRegistry;
 use mineral_protocol::{PlayerSync, PlayerVersions};
-use mineral_task::{ChannelFetchKind, Priority, Scheduler, Snapshot, TaskKind};
 use parking_lot::Mutex;
-use tokio::sync::{Mutex as AsyncMutex, watch};
+use tokio::sync::watch;
 
-use crate::favorites::FavoriteImports;
+use crate::library::Library;
 use crate::media_cache::MediaCache;
 use crate::state::State;
 
 /// 服务端 PlayerCore。`Clone` 通过 `Arc` 廉价。
 #[derive(Clone)]
 pub struct PlayerCore {
-    /// 共享内部状态(audio handle / scheduler / 注入 channel / 播放上下文)。
     pub(crate) inner: Arc<Inner>,
 }
 
 /// `PlayerCore` 的真实状态。
 pub(crate) struct Inner {
-    /// Serializes collection invalidation, event forwarding and script-pipeline publication.
-    pub(crate) collection_publication: Mutex<()>,
-
     /// 底层音频引擎句柄。
     pub(crate) audio: AudioHandle,
-
-    /// 任务调度器(用于提交 Lyrics / Playlists 等 channel 取数任务)。
-    pub(crate) scheduler: Scheduler,
-
-    /// 已注入的 channel 列表(用于按 [`SourceKind`] 路由)。
-    pub(super) channels: Vec<Arc<dyn MusicChannel>>,
 
     /// Playback providers keyed by source identity.
     pub(super) playback: PlaybackRegistry,
@@ -81,16 +70,7 @@ pub(crate) struct Inner {
     /// 包络离线计算的 in-flight 守卫:播放请求按实例、无播放归属的收割按歌曲去重。
     pub(crate) envelope_inflight: Mutex<rustc_hash::FxHashSet<String>>,
 
-    /// 用户歌单库聚合态(原始数据唯一事实源 + curate 出口变换,见 [`crate::library`])。
-    pub(super) library: crate::library::Library,
-
-    /// 收藏(♥)persist 读改写 + canonical 推送的串行锁:让 toggle 与 connect 期 sync_favorites
-    /// 互斥,防并发交错导致陈旧远端快照复活刚取消的收藏、或乐观收藏被整源桶替换清掉。
-    /// 只护 persist 读写 + 推送,**不**跨远端网络调用(镜像 / fetch 都在锁外)。
-    pub(crate) favorites_lock: AsyncMutex<FavoriteImports>,
-
-    /// Serialize aggregate read submissions so overlapping membership changes cannot dedup away the last rebuild.
-    pub(crate) aggregate_rebuild: AsyncMutex<()>,
+    pub(super) library: Library,
 
     /// 上次「周期 position 刷新」落盘时刻;background_loop 按 `session_save` 节流。
     pub(crate) last_session_save: Mutex<Instant>,
@@ -124,9 +104,6 @@ pub(crate) struct Inner {
 
     /// 同步拦截 hook 软超时(配置 `script.hook_timeout_ms`)。
     pub(super) hook_timeout: Duration,
-
-    /// 聚合收藏补 meta 后台任务的状态 + 节流旋钮(单飞闸 / 待办标志 / 并发参数,见 [`crate::favorites`])。
-    pub(crate) backfill: crate::favorites::Backfill,
 }
 
 impl PlayerCore {
@@ -147,13 +124,7 @@ impl PlayerCore {
         &self.inner.audio
     }
 
-    /// 直通:scheduler 状态。
-    pub fn task_snapshot(&self) -> Snapshot {
-        self.inner.scheduler.snapshot()
-    }
-
-    /// 用户歌单库聚合态句柄(管线与脚本查询在 [`crate::library`] 消费)。
-    pub(crate) fn library(&self) -> &crate::library::Library {
+    pub(crate) fn library(&self) -> &Library {
         &self.inner.library
     }
 
@@ -165,12 +136,12 @@ impl PlayerCore {
     /// # Return:
     ///   命中的 channel handle 引用,无则 `None`。
     pub(crate) fn channel_for(&self, source: SourceKind) -> Option<&Arc<dyn MusicChannel>> {
-        self.inner.channels.iter().find(|ch| ch.source() == source)
+        self.library().reads().channel_for(source)
     }
 
     /// 已注入的全部音乐源(脚本 `library.playlists` 跨源聚合用)。
     pub(crate) fn channels(&self) -> &[Arc<dyn MusicChannel>] {
-        &self.inner.channels
+        self.library().reads().channels()
     }
 
     /// Returns the process-local playback provider registry.
@@ -260,15 +231,5 @@ impl PlayerCore {
     /// 底层 audio handle 的播放状态快照(gapless 编排读 finished_seq / playing / 下完标记)。
     pub(crate) fn audio_snapshot(&self) -> AudioSnapshot {
         self.inner.audio.snapshot()
-    }
-
-    /// 把 client 请求交给 scheduler；返回时不等待任务完成。
-    pub fn submit_task(&self, kind: TaskKind, priority: Priority) {
-        if let TaskKind::ChannelFetch(ChannelFetchKind::MyPlaylists { source }) = kind {
-            self.submit_my_playlists(source);
-            return;
-        }
-        let _publication = self.inner.collection_publication.lock();
-        self.inner.scheduler.submit(kind, priority);
     }
 }

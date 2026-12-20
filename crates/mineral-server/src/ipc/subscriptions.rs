@@ -1,64 +1,61 @@
-//! 按连接登记订阅任务，处理订阅、退订、重同步与 PCM 游标归还。
+//! 每条连接独立登记订阅，按订阅 ID 推进和交付曲库读取。
 
 use std::sync::Arc;
 
-use mineral_model::{CollectionCategory, RefreshScope};
+use futures_util::{Stream, StreamExt};
+use mineral_channel_core::{Error, Result as ChannelResult};
+use mineral_common::revision::Revision;
+use mineral_model::{CollectionCategory, RefreshScope, SourceKind};
 use mineral_protocol::{
-    AdvanceSubscription, SessionMessage, SubscribeRequest, Subscription, SubscriptionId,
-    SubscriptionTopic,
+    AdvanceSubscription, Event, LibraryEvent, ReadKind, SessionMessage, SubscribeRequest,
+    SubscriptionDemand, SubscriptionId, SubscriptionTopic, UpdateEnvelope, UpdatePayload,
 };
 use rustc_hash::FxHashMap;
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::mpsc::error::SendError;
+use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 
 use super::artist_albums::pump_artist_albums;
+use super::details::{Detail, Details};
 use super::playlist::pump_playlist;
 use super::search::pump_search;
 use super::session::SessionServices;
 use super::updates::{
     pump_downloads_detail, pump_downloads_summary, pump_events, pump_playback, pump_player,
-    pump_tasks,
+    pump_reads,
 };
 use crate::client::ClientHandle;
 use crate::pcm_relay::{PcmRelay, PcmSubscription};
+use crate::reads::SourceReads;
 
-/// 订阅泵句柄。
 struct Pump {
-    /// Retained to stop affected reads before acknowledging a refresh.
     topic: SubscriptionTopic,
 
-    /// 泵任务。
     handle: JoinHandle<()>,
 
-    /// 重同步唤醒(Player / DownloadsDetail 用)。
     resync: Arc<Notify>,
 
-    /// Flush already-published task results into the session's ordered output before an ack.
-    flush_events: Option<mpsc::UnboundedSender<oneshot::Sender<()>>>,
-
-    /// Demand for a stream owned by this pump; dropping the pump drops the stream.
     advance: Option<mpsc::UnboundedSender<AdvanceSubscription>>,
 }
 
-/// 一条连接的订阅登记。
-#[derive(Default)]
 pub(super) struct Subscriptions {
-    /// 订阅 id → 泵。
     pumps: FxHashMap<SubscriptionId, Pump>,
 
     /// PCM 由 writer 按需取样，无需转发任务。
     pcm: FxHashMap<SubscriptionId, PcmSubscription>,
+
+    details: Arc<Details>,
 }
 
 impl Subscriptions {
-    /// 启动一个订阅泵(重复 id 直接忽略)。
-    ///
-    /// # Params:
-    ///   - `request`: 订阅请求
-    ///   - `client`: 业务句柄
-    ///   - `services`: 服务集合
-    ///   - `out`: 本连接出口
-    ///   - `pcm_ready`: 通知本连接的 writer 取样
+    pub(super) fn new(details: Arc<Details>) -> Self {
+        Self {
+            pumps: FxHashMap::default(),
+            pcm: FxHashMap::default(),
+            details,
+        }
+    }
+
     pub(super) fn subscribe(
         &mut self,
         request: &SubscribeRequest,
@@ -76,65 +73,61 @@ impl Subscriptions {
             return;
         }
         let resync = Arc::new(Notify::new());
-        let mut flush_events = None;
         let mut advance = None;
-        let handle = match &request.topic {
-            SubscriptionTopic::ArtistAlbums(id) => {
-                let (tx, rx) = mpsc::unbounded_channel();
-                advance = Some(tx);
-                tokio::spawn(pump_artist_albums(
-                    client.clone(),
-                    request.id,
-                    id.clone(),
-                    rx,
-                    out.clone(),
-                ))
+        let mut library = || {
+            let (tx, demands) = mpsc::unbounded_channel();
+            advance = Some(tx);
+            LibrarySubscription {
+                id: request.id,
+                version: Revision::default(),
+                demands,
+                out: out.clone(),
             }
+        };
+        let handle = match &request.topic {
+            SubscriptionTopic::Album(id) => tokio::spawn(Arc::clone(&self.details).pump(
+                client.reads().clone(),
+                library(),
+                Detail::Album(id.clone()),
+            )),
+            SubscriptionTopic::Artist(id) => tokio::spawn(Arc::clone(&self.details).pump(
+                client.reads().clone(),
+                library(),
+                Detail::Artist(id.clone()),
+            )),
+            SubscriptionTopic::ArtistAlbums(id) => tokio::spawn(pump_artist_albums(
+                client.reads().clone(),
+                library(),
+                id.clone(),
+            )),
             SubscriptionTopic::Search {
                 source,
                 kind,
                 query,
-            } => {
-                let (tx, rx) = mpsc::unbounded_channel();
-                advance = Some(tx);
-                tokio::spawn(pump_search(
-                    client.clone(),
-                    request.id,
-                    *source,
-                    *kind,
-                    query.clone(),
-                    rx,
-                    out.clone(),
-                ))
-            }
+            } => tokio::spawn(pump_search(
+                client.clone(),
+                library(),
+                *source,
+                *kind,
+                query.clone(),
+            )),
             SubscriptionTopic::Playlist(id) => {
-                let (tx, rx) = mpsc::unbounded_channel();
-                advance = Some(tx);
-                tokio::spawn(pump_playlist(
-                    client.clone(),
-                    request.id,
-                    id.clone(),
-                    rx,
-                    out.clone(),
-                ))
+                tokio::spawn(pump_playlist(client.reads().clone(), library(), id.clone()))
             }
-            SubscriptionTopic::Player => {
-                let known = request.known_player.unwrap_or_default();
-                tokio::spawn(pump_player(
-                    client.clone(),
-                    request.id,
-                    known,
-                    Arc::clone(&resync),
-                    out.clone(),
-                ))
-            }
+            SubscriptionTopic::Player => tokio::spawn(pump_player(
+                client.clone(),
+                request.id,
+                request.known_player.unwrap_or_default(),
+                Arc::clone(&resync),
+                out.clone(),
+            )),
             SubscriptionTopic::Playback => tokio::spawn(pump_playback(
                 services.publishers.playback(),
                 request.id,
                 out.clone(),
             )),
-            SubscriptionTopic::Tasks => tokio::spawn(pump_tasks(
-                services.publishers.tasks(),
+            SubscriptionTopic::Reads => tokio::spawn(pump_reads(
+                services.publishers.reads(),
                 request.id,
                 out.clone(),
             )),
@@ -157,20 +150,13 @@ impl Subscriptions {
                 self.pcm.insert(request.id, token);
                 return;
             }
-            SubscriptionTopic::Events(category) => {
-                let (flush_tx, flush_rx) = mpsc::unbounded_channel();
-                if *category == Subscription::Task {
-                    flush_events = Some(flush_tx);
-                }
-                tokio::spawn(pump_events(
-                    services.publishers.events(),
-                    *category,
-                    request.id,
-                    client.clone(),
-                    out.clone(),
-                    flush_rx,
-                ))
-            }
+            SubscriptionTopic::Events(category) => tokio::spawn(pump_events(
+                services.publishers.events(),
+                *category,
+                request.id,
+                client.clone(),
+                out.clone(),
+            )),
         };
         self.pumps.insert(
             request.id,
@@ -178,29 +164,11 @@ impl Subscriptions {
                 topic: request.topic.clone(),
                 handle,
                 resync,
-                flush_events,
                 advance,
             },
         );
     }
 
-    /// Acknowledgements must not overtake results waiting in a task subscription's broadcast receiver.
-    pub(super) async fn flush_task_events(&self) {
-        for pump in self.pumps.values() {
-            if let Some(flush) = &pump.flush_events {
-                let (done, waiting) = oneshot::channel();
-                if flush.send(done).is_ok() {
-                    let _ = waiting.await;
-                }
-            }
-        }
-    }
-
-    /// 取消订阅。
-    ///
-    /// # Params:
-    ///   - `id`: 订阅 id
-    ///   - `pcm`: PCM 中继(归还游标)
     pub(super) fn unsubscribe(&mut self, id: SubscriptionId, pcm: &PcmRelay) {
         if let Some(token) = self.pcm.remove(&id) {
             pcm.unsubscribe(token);
@@ -209,10 +177,6 @@ impl Subscriptions {
         }
     }
 
-    /// 请求重新快照。
-    ///
-    /// # Params:
-    ///   - `id`: 订阅 id
     pub(super) fn resync(&self, id: SubscriptionId) {
         if let Some(pump) = self.pumps.get(&id) {
             pump.resync.notify_one();
@@ -229,42 +193,98 @@ impl Subscriptions {
         }
     }
 
-    /// Stops affected streams before cache invalidation; awaiting abort drops an in-flight poll.
+    /// 等待本连接的旧读取退出，避免旧结果在刷新回执之后进入出口。
     pub(super) async fn invalidate(&mut self, scope: &RefreshScope) {
-        let ids = self
-            .pumps
-            .iter()
-            .filter_map(|(subscription, pump)| match (&pump.topic, scope) {
-                (
-                    SubscriptionTopic::Playlist(_),
-                    RefreshScope::Collections(CollectionCategory::Playlists),
-                ) => Some(*subscription),
-                (SubscriptionTopic::Playlist(id), RefreshScope::Playlist(target))
-                    if id == target =>
-                {
-                    Some(*subscription)
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        for id in ids {
-            if let Some(pump) = self.pumps.remove(&id) {
-                pump.handle.abort();
-                let _ = pump.handle.await;
-            }
+        let affected = self.pumps.extract_if(|_, pump| match (&pump.topic, scope) {
+            (
+                SubscriptionTopic::Playlist(_),
+                RefreshScope::Collections(CollectionCategory::Playlists),
+            )
+            | (
+                SubscriptionTopic::Album(_),
+                RefreshScope::Collections(CollectionCategory::Albums),
+            ) => true,
+            (SubscriptionTopic::Playlist(id), RefreshScope::Playlist(target)) => id == target,
+            (SubscriptionTopic::Album(id), RefreshScope::Album(target)) => id == target,
+            _ => false,
+        });
+        for (_, pump) in affected {
+            pump.handle.abort();
+            let _ = pump.handle.await;
         }
+        self.details.invalidate(scope);
     }
 
-    /// 连接收尾:停掉全部泵并归还 PCM 游标。
-    ///
-    /// # Params:
-    ///   - `pcm`: PCM 中继
     pub(super) fn shutdown(&mut self, pcm: &PcmRelay) {
         for (_id, pump) in self.pumps.drain() {
             pump.handle.abort();
         }
         for (_id, token) in self.pcm.drain() {
             pcm.unsubscribe(token);
+        }
+    }
+}
+
+/// 业务批次序号只在成功后递增，订阅版本则覆盖每一次交付（包括失败）。
+pub(super) struct LibrarySubscription {
+    id: SubscriptionId,
+
+    version: Revision,
+
+    pub(super) demands: mpsc::UnboundedReceiver<AdvanceSubscription>,
+
+    out: mpsc::Sender<SessionMessage>,
+}
+
+impl LibrarySubscription {
+    pub(super) async fn send(
+        &mut self,
+        event: LibraryEvent,
+    ) -> Result<(), SendError<SessionMessage>> {
+        self.version = self.version.next();
+        self.out
+            .send(SessionMessage::Update(UpdateEnvelope {
+                subscription: self.id,
+                version: self.version,
+                parts: 1,
+                index: 0,
+                payload: UpdatePayload::Event(Box::new(Event::Library(Box::new(event)))),
+            }))
+            .await
+    }
+
+    pub(super) async fn pump_pages<T>(
+        mut self,
+        reads: &SourceReads,
+        source: SourceKind,
+        kind: ReadKind,
+        target: Option<String>,
+        mut pages: impl Stream<Item = ChannelResult<(T, bool)>> + Unpin,
+        event: impl Fn(u64, ChannelResult<(T, bool)>) -> LibraryEvent,
+    ) {
+        let mut batch = 0;
+        while let Some(request) = self.demands.recv().await {
+            loop {
+                let result = reads
+                    .run(source, kind, target.clone(), request.intent, async {
+                        pages.next().await.ok_or(Error::InvalidData {
+                            field: "page stream ended before complete",
+                        })?
+                    })
+                    .await;
+                let complete = result.as_ref().ok().map(|(_, complete)| *complete);
+                if self.send(event(batch, result)).await.is_err() {
+                    return;
+                }
+                match complete {
+                    Some(true) => return,
+                    Some(false) => batch += 1,
+                    None => break,
+                }
+                if request.demand == SubscriptionDemand::Next {
+                    break;
+                }
+            }
         }
     }
 }

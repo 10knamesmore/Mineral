@@ -13,8 +13,8 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Notify, mpsc};
 
 use super::connections::{ConnectionCounters, ConnectionLifetime};
-use super::dispatch;
 use super::subscriptions::Subscriptions;
+use super::{Details, dispatch};
 use crate::client::ClientHandle;
 use crate::config::ConfigHost;
 use crate::download::DownloadManager;
@@ -43,6 +43,8 @@ const PCM_READY_CAPACITY: usize = 8;
 pub(crate) struct SessionServices {
     /// 连接 ID 分配与在线数量。
     pub(crate) connections: Arc<ConnectionCounters>,
+
+    pub(crate) details: Arc<Details>,
 
     /// 领域发布器。
     pub(crate) publishers: DomainPublishers,
@@ -195,7 +197,7 @@ async fn read_loop(
     out: &mpsc::Sender<SessionMessage>,
     pcm_ready: &mpsc::Sender<PcmSubscription>,
 ) {
-    let mut subscriptions = Subscriptions::default();
+    let mut subscriptions = Subscriptions::new(Arc::clone(&services.details));
     loop {
         let batch = match source.recv().await {
             Ok(Some(batch)) => batch,
@@ -276,11 +278,7 @@ async fn handle_request(
                 subscriptions.invalidate(scope).await;
             }
             let is_shutdown = matches!(other, Request::Shutdown);
-            let invalidates_collections = matches!(other, Request::RefreshCollections(_));
             let result = dispatch::execute_sync(client, other);
-            if invalidates_collections {
-                subscriptions.flush_task_events().await;
-            }
             if is_shutdown {
                 // ack 先入队、再唤醒关停:给 writer 把应答写出去的机会。
                 let _ = out

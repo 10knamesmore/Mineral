@@ -8,10 +8,11 @@ use std::sync::Arc;
 use mineral_common::revision::Revision;
 use mineral_model::AudioSnapshot;
 use mineral_protocol::{
-    DOWNLOAD_DETAIL_PART_ROWS, PlayerVersions, SessionMessage, SongDownloadView, SubscriptionId,
-    UpdateEnvelope, UpdatePayload, fragment_download_detail, fragment_player_update,
+    DOWNLOAD_DETAIL_PART_ROWS, PlayerVersions, ReadActivity, SessionMessage, SongDownloadView,
+    SubscriptionId, UpdateEnvelope, UpdatePayload, fragment_download_detail,
+    fragment_player_update,
 };
-use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
+use tokio::sync::{Notify, broadcast, mpsc, watch};
 
 use crate::client::ClientHandle;
 use crate::download::DownloadSnapshot;
@@ -93,14 +94,13 @@ pub(super) async fn pump_playback(
     .await;
 }
 
-/// 任务摘要泵。
-pub(super) async fn pump_tasks(
-    rx: watch::Receiver<Arc<mineral_task::Snapshot>>,
+pub(super) async fn pump_reads(
+    rx: watch::Receiver<ReadActivity>,
     id: SubscriptionId,
     out: mpsc::Sender<SessionMessage>,
 ) {
-    pump_watch(rx, id, out, |tasks| {
-        UpdatePayload::Tasks(Box::new(tasks.as_ref().clone()))
+    pump_watch(rx, id, out, |activity| {
+        UpdatePayload::Reads(Box::new(activity))
     })
     .await;
 }
@@ -174,39 +174,19 @@ pub(super) async fn pump_events(
     id: SubscriptionId,
     client: ClientHandle,
     out: mpsc::Sender<SessionMessage>,
-    mut flush: mpsc::UnboundedReceiver<oneshot::Sender<()>>,
 ) {
     let mut version = Revision::default();
     let replay = client.replay_frames(&[category]).await;
-    if send_events(&replay, id, &mut version, &out).await.is_err() {
+    if send_events(replay, id, &mut version, &out).await.is_err() {
         return;
     }
     loop {
-        let received = tokio::select! {
-            Some(done) = flush.recv() => {
-                // Bound the drain to the backlog at the barrier, not newly arriving results.
-                for _ in 0..rx.len() {
-                    match rx.try_recv() {
-                        Ok(event) if event.subscription() == category => {
-                            if send_events(&[event], id, &mut version, &out).await.is_err() {
-                                return;
-                            }
-                        }
-                        Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => {}
-                        Err(broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed) => break,
-                    }
-                }
-                let _ = done.send(());
-                continue;
-            }
-            received = rx.recv() => received,
-        };
-        match received {
+        match rx.recv().await {
             Ok(event) => {
                 if event.subscription() != category {
                     continue;
                 }
-                if send_events(&[event], id, &mut version, &out).await.is_err() {
+                if send_events([event], id, &mut version, &out).await.is_err() {
                     return;
                 }
             }
@@ -218,7 +198,7 @@ pub(super) async fn pump_events(
                     "事件积压,尝试补发当前快照"
                 );
                 let replay = client.replay_frames(&[category]).await;
-                if send_events(&replay, id, &mut version, &out).await.is_err() {
+                if send_events(replay, id, &mut version, &out).await.is_err() {
                     return;
                 }
             }
@@ -235,7 +215,7 @@ pub(super) async fn pump_events(
 ///   - `version`: 该订阅的版本计数器(就地递增)
 ///   - `out`: 会话出口
 async fn send_events(
-    events: &[mineral_protocol::Event],
+    events: impl IntoIterator<Item = mineral_protocol::Event>,
     id: SubscriptionId,
     version: &mut Revision,
     out: &mpsc::Sender<SessionMessage>,
@@ -247,7 +227,7 @@ async fn send_events(
             version: *version,
             parts: 1,
             index: 0,
-            payload: UpdatePayload::Event(Box::new(event.clone())),
+            payload: UpdatePayload::Event(Box::new(event)),
         });
         out.send(message).await?;
     }

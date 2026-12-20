@@ -29,7 +29,6 @@ mineral-persist      = { workspace = true }
 mineral-playback     = { workspace = true }
 mineral-protocol     = { workspace = true }
 mineral-stats        = { workspace = true }
-mineral-task         = { workspace = true }
 mineral-channel-mineral = { workspace = true }
 
 bytes          = { workspace = true }

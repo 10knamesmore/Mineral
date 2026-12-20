@@ -5,8 +5,7 @@ use std::sync::Arc;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use mineral_common::revision::Revision;
 use mineral_model::{PlaylistId, SourceKind};
-use mineral_protocol::QueueContextWire;
-use mineral_task::TaskEvent;
+use mineral_protocol::{LibraryEvent, QueueContextWire};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 
@@ -226,7 +225,8 @@ fn opened_playlist_identity_survives_parent_reordering() -> color_eyre::Result<(
         .rev()
         .map(|p| p.data.clone())
         .collect();
-    app.state.apply(&TaskEvent::LibrarySnapshot { playlists });
+    app.state
+        .apply(&LibraryEvent::LibrarySnapshot { playlists });
     frame(&app)?;
     press(&mut app, KeyCode::Enter);
     let contexts = client
@@ -296,7 +296,7 @@ fn deep_search_updates_keep_selection_during_navigation() -> color_eyre::Result<
         }
         frame(&app)?;
         let new_match = PlaylistId::new(SourceKind::NETEASE, "p00");
-        app.state.apply(&TaskEvent::PlaylistDetailFetched {
+        app.state.apply(&LibraryEvent::PlaylistDetailFetched {
             fresh: true,
             id: new_match.clone(),
             detail: Box::new(mineral_channel_core::PlaylistDetail::complete(

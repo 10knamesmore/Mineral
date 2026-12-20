@@ -139,7 +139,6 @@ impl App {
                 self.overlays.tick();
                 self.tick_images();
                 self.poll_clipboard();
-                self.client.flush_task_submissions();
                 self.notifications.tick();
                 // 每 tick 抄一份本地钟点,供队列剩余时长算「预计播完钟点」(渲染只持 &state)。
                 self.state.ui.now = chrono::Local::now();
@@ -218,7 +217,6 @@ impl App {
             playlists = s.models.library.playlists.len(),
             tracks_cached = s.models.library.tracks.len(),
             tracks_requested = s.models.library.tracks_requested.len(),
-            tasks_pending = self.client.pending_task_count(),
             lyrics_cached = s.models.library.lyrics.len(),
             covers_cached = s.resources.images.cache.len(),
             covers_pending = s.resources.images.loading_count(),

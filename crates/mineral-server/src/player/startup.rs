@@ -6,15 +6,13 @@ use std::time::{Duration, Instant};
 
 use crate::persistence::ServerStore;
 use mineral_audio::AudioHandle;
-use mineral_model::SourceKind;
-use mineral_task::Scheduler;
+use mineral_playback::PlaybackRegistry;
 use parking_lot::Mutex;
-use tokio::sync::Mutex as AsyncMutex;
 
 use super::{Inner, PlayerCore};
 use crate::config::ServerConfig;
+use crate::library::Library;
 use crate::media_cache::MediaCache;
-use crate::server::SourceBackends;
 use crate::state::State;
 use crate::tagging::TaggingQueue;
 
@@ -43,19 +41,11 @@ pub(crate) struct PlayerStorage {
 }
 
 impl PlayerCore {
-    /// 起 PlayerCore 并 spawn 长跑 task(events drain + auto-next + prefetch tick)。
-    ///
-    /// # Params:
-    ///   - `audio`: 底层音频引擎句柄。
-    ///   - `scheduler`: 任务调度器。
-    ///   - `sources`: Catalog channels and playback providers.
-    ///   - `storage`: Local persistence, playback cache, and permanent download root.
-    ///   - `config`: 播放配置。
-    ///   - `sinks`: 事件通知 + 埋点 recorder 两个 fire-and-forget 出口。
+    /// 启动播放器和自动续播、预排及会话保存循环。
     pub(crate) fn spawn(
         audio: AudioHandle,
-        scheduler: Scheduler,
-        sources: SourceBackends,
+        playback: PlaybackRegistry,
+        library: Library,
         storage: PlayerStorage,
         config: &ServerConfig,
         sinks: Sinks,
@@ -67,19 +57,9 @@ impl PlayerCore {
             music_dir,
             tagging,
         } = storage;
-        let SourceBackends { channels, playback } = sources;
-        let library = crate::library::Library::new(
-            channels
-                .iter()
-                .map(|ch| ch.source())
-                .collect::<Vec<SourceKind>>(),
-        );
         let (publisher, state_changes) = crate::state::StatePublisher::new();
         let inner = Arc::new(Inner {
-            collection_publication: Mutex::new(()),
             audio,
-            scheduler,
-            channels,
             playback,
             persist,
             media_cache: Arc::new(media_cache),
@@ -94,8 +74,6 @@ impl PlayerCore {
             last_seen_finished_seq: AtomicU64::new(0),
             envelope_inflight: Mutex::new(rustc_hash::FxHashSet::default()),
             library,
-            favorites_lock: Default::default(),
-            aggregate_rebuild: AsyncMutex::new(()),
             last_session_save: Mutex::new(Instant::now()),
             playback_quality: *config.playback_quality(),
             playback_prefetch_bytes: *config.engine().prefetch_bytes(),
@@ -107,10 +85,6 @@ impl PlayerCore {
             media_report_interval_ms: *config.timing().report_interval_ms(),
             media_seek_threshold_ms: *config.timing().seek_threshold_ms(),
             hook_timeout: Duration::from_millis(*config.hook_timeout_ms()),
-            backfill: crate::favorites::Backfill::new(
-                *config.favorites_backfill_chunk_size(),
-                *config.favorites_backfill_max_concurrent(),
-            ),
         });
         inner.state.lock().publisher = Some(publisher);
         let me = Self { inner };

@@ -1,29 +1,38 @@
-//! TUI 后端接口：读取本地镜像，提交操作，并由统一提交层管理待发送任务。
+//! TUI 后端接口：读取本地镜像、订阅曲库并提交操作。
 
 use std::sync::Arc;
 
 use mineral_client::operation::SubmitError;
 use mineral_client::state::{DownloadsDetailMirror, PcmBatch, PlayerMirror};
-use mineral_model::{AudioSnapshot, OutputTarget, RefreshScope, Song, SongId};
+use mineral_common::revision::Revision;
+use mineral_model::{AlbumId, ArtistId, AudioSnapshot, OutputTarget, RefreshScope, Song, SongId};
 use mineral_protocol::{
     AdvanceSubscription, DownloadId, DownloadTarget, Event, QueueContextWire, QueueOp,
-    SubscriptionId, SubscriptionTopic,
+    ReadActivity, ReadIntent, SubscriptionId, SubscriptionTopic,
 };
-use mineral_task::{Priority, Snapshot, TaskKind};
 
 use super::completion::CompletionQueue;
 
 /// 由播放镜像反映结果的控制动作。需要操作回执的请求有独立入口。
 pub(crate) enum PlaybackCommand {
     Pause,
+
     Resume,
+
     Seek(u64),
+
     SetVolume(u8),
+
     CyclePlayMode,
+
     PrevOrRestart,
+
     NextSong,
+
     PlaySong(Box<Song>),
+
     InsertNext(Vec<Song>, QueueContextWire),
+
     Append(Vec<Song>, QueueContextWire),
 }
 
@@ -32,10 +41,12 @@ pub(crate) trait Backend: Send + Sync {
     /// Request server cache invalidation; the completion carries its target back to the requester.
     fn refresh_collections(&self, scope: RefreshScope);
 
-    /// After acknowledgement, discard this client's unsent reads and buffered results.
+    /// 刷新成功后取消旧详情读取，保留已到达的目录。
     fn invalidate_collection_reads(&self, scope: &RefreshScope);
+
     /// 保存或管理歌单，结论进入完成队列。
     fn playlist_operation(&self, op: mineral_protocol::PlaylistOp);
+
     /// Queries output devices and delivers the result through the completion queue.
     fn audio_outputs(&self);
 
@@ -63,8 +74,8 @@ pub(crate) trait Backend: Send + Sync {
     /// 读取带本地展示位置的播放快照。
     fn display_snapshot(&self) -> AudioSnapshot;
 
-    /// 任务摘要;尚未就绪为 `None`。
-    fn tasks(&self) -> Option<Snapshot>;
+    /// 读取活动；尚未就绪为 `None`。
+    fn read_activity(&self) -> Option<ReadActivity>;
 
     /// 下载摘要。
     fn downloads_summary(&self) -> mineral_protocol::DownloadSummary;
@@ -106,18 +117,11 @@ pub(crate) trait Backend: Send + Sync {
     ///   - `op`: 编辑操作
     fn queue_edit(&self, op: QueueOp);
 
-    /// 接收 scheduler 任务；提交层统一保留容量不足时的任务并在后续 tick 重试。
-    ///
-    /// # Params:
-    ///   - `kind`: 任务类型
-    ///   - `priority`: 优先级
-    fn submit_task(&self, kind: TaskKind, priority: Priority);
+    /// 读取专辑详情，缓存和新鲜结果均由曲库事件交付。
+    fn request_album(&self, id: AlbumId, intent: ReadIntent) -> Result<(), SubmitError>;
 
-    /// 推进所有待提交任务；不依赖具体页面，已发出的请求不会重发。
-    fn flush_task_submissions(&self);
-
-    /// 本地仍在等待提交的后台任务数量。
-    fn pending_task_count(&self) -> usize;
+    /// 读取艺人详情，专辑列表另行按需订阅。
+    fn request_artist(&self, id: ArtistId, intent: ReadIntent) -> Result<(), SubmitError>;
 
     /// 提交下载。
     ///
@@ -137,11 +141,8 @@ pub(crate) trait Backend: Send + Sync {
     ///   - `song`: 目标歌曲
     fn toggle_love(&self, song: Song);
 
-    /// 后台查询本地播放统计(结果经事件流回流)。
-    ///
-    /// # Params:
-    ///   - `id`: 目标歌曲
-    fn request_song_stats(&self, id: SongId);
+    /// 查询当前统计能力下的本地播放记录，结果经完成队列交付。
+    fn request_song_stats(&self, id: SongId, generation: Revision) -> Result<(), SubmitError>;
 
     /// 上报终端 UI 状态。
     ///

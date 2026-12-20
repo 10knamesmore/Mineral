@@ -64,7 +64,7 @@ pub(super) async fn run_downloads(
     let mut attempts = FuturesUnordered::new();
     let mut playlists = FuturesUnordered::new();
     let mut pending = VecDeque::new();
-    let reader = &runtime.playlists;
+    let reader = &runtime.reads;
     let publish = sleep(SNAPSHOT_DELAY);
     tokio::pin!(publish);
     let mut changed = false;
@@ -73,7 +73,7 @@ pub(super) async fn run_downloads(
         while playlists.len() < state.max_concurrent {
             let Some(id) = pending.pop_front() else { break };
             playlists.push(async move {
-                let result = reader.read(&id).await;
+                let result = reader.complete_playlist(&id).await;
                 (id, result)
             });
         }

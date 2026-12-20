@@ -20,7 +20,6 @@ use tokio::sync::broadcast;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio_util::sync::CancellationToken;
 
-use crate::complete_playlist::CompletePlaylists;
 use crate::config::ConfigHost;
 use crate::download::DownloadManager;
 use crate::player::PlayerCore;
@@ -182,7 +181,6 @@ impl ScriptPumps {
         self,
         player: PlayerCore,
         downloads: DownloadManager,
-        playlists: CompletePlaylists,
         config: Arc<ConfigHost>,
         sink: broadcast::Sender<Event>,
     ) -> ScriptReloadParts {
@@ -229,7 +227,7 @@ impl ScriptPumps {
         });
         tokio::spawn(async move {
             while let Some(cmd) = cmd_rx.recv().await {
-                apply_cmd(&player, &downloads, &playlists, &config, cmd);
+                apply_cmd(&player, &downloads, &config, cmd);
             }
         });
         ScriptReloadParts {
@@ -343,7 +341,6 @@ fn record_store_write(
 fn apply_cmd(
     player: &PlayerCore,
     downloads: &DownloadManager,
-    playlists: &CompletePlaylists,
     config: &ConfigHost,
     cmd: ScriptCmd,
 ) {
@@ -452,7 +449,7 @@ fn apply_cmd(
         ScriptCmd::LibraryPlaylists { query } => {
             // 读聚合快照,与 client 严格同一份出口变换结果(不逐源真拉)。
             // 初始完备前(daemon 启动早期)query 停靠,完备时刻由管线统一 resolve。
-            if let Some(snapshot) = player.library_snapshot_or_park(query) {
+            if let Some(snapshot) = player.library().library_snapshot_or_park(query) {
                 let briefs = snapshot
                     .iter()
                     .map(PlaylistBrief::from)
@@ -462,9 +459,8 @@ fn apply_cmd(
         }
         ScriptCmd::LibraryTracks { playlist, query } => {
             let player = player.clone();
-            let playlists = playlists.clone();
             tokio::spawn(async move {
-                match playlists.read(&playlist).await {
+                match player.library().reads().complete_playlist(&playlist).await {
                     Ok(playlist) => {
                         resolve_ok(
                             &player,
@@ -514,6 +510,7 @@ fn apply_cmd(
                 // 走 server 统一路径:锁内写本地 persist(事实来源)+ 推 canonical(脚本路径无
                 // client 乐观翻转,靠这条让装饰即时更新),锁外尽力镜像远端。
                 if let Err(e) = player
+                    .library()
                     .set_favorite(&song, loved, mineral_stats::Actor::Script)
                     .await
                 {

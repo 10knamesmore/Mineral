@@ -2,16 +2,18 @@
 //! 往返(codec 可换,不绑死 bincode)。
 
 use color_eyre::eyre::eyre;
+use mineral_channel_core::PlaylistDetail;
 use mineral_common::revision::Revision;
-
-use mineral_model::SongId;
+use mineral_model::{Playlist, PlaylistId, SongId, SourceKind};
 use mineral_protocol::{
-    ClientInfo, CloseReason, CodecError, DownloadDetailDelta, DownloadDetailUpdate, DownloadId,
-    DownloadOrigin, DownloadStatus, DownloadSummary, DownloadWave, FailureKind, FailureNotice,
-    MessageBatch, OperationFailure, OperationResult, PcmChunk, PlayerSync, Request, RequestId,
+    AdvanceSubscription, ClientInfo, CloseReason, CodecError, DownloadDetailDelta,
+    DownloadDetailUpdate, DownloadId, DownloadOrigin, DownloadStatus, DownloadSummary,
+    DownloadWave, Event, FailureKind, FailureNotice, LibraryEvent, MessageBatch, OperationFailure,
+    OperationResult, PcmChunk, PlayerSync, ReadActivity, ReadIntent, ReadKind, Request, RequestId,
     Response, ServerHello, SessionMessage, SessionRequest, SessionResult, SocketWire,
-    SongDownloadView, SubscribeRequest, Subscription, SubscriptionId, SubscriptionTopic,
-    UpdateEnvelope, UpdatePayload, Wire, WireError, decode, encode, framed, recv, send,
+    SongDownloadView, SubscribeRequest, Subscription, SubscriptionDemand, SubscriptionId,
+    SubscriptionTopic, UpdateEnvelope, UpdatePayload, Wire, WireError, decode, encode, framed,
+    recv, send,
 };
 use tokio::io::{AsyncWriteExt, duplex};
 
@@ -63,6 +65,8 @@ fn download_row() -> SongDownloadView {
 #[tokio::test]
 async fn session_batch_round_trips() -> color_eyre::Result<()> {
     let subscription = SubscriptionId::new(7);
+    let reads = SubscriptionId::new(8);
+    let playlist = SubscriptionId::new(9);
     let batch = MessageBatch {
         messages: vec![
             SessionMessage::Hello(ClientInfo::new("codec")),
@@ -79,6 +83,37 @@ async fn session_batch_round_trips() -> color_eyre::Result<()> {
                 id: subscription,
                 topic: SubscriptionTopic::Player,
                 known_player: None,
+            }),
+            SessionMessage::Subscribe(SubscribeRequest {
+                id: reads,
+                topic: SubscriptionTopic::Reads,
+                known_player: None,
+            }),
+            SessionMessage::Subscribe(SubscribeRequest {
+                id: playlist,
+                topic: SubscriptionTopic::Playlist(PlaylistId::new(SourceKind::NETEASE, "p")),
+                known_player: None,
+            }),
+            SessionMessage::Advance(AdvanceSubscription {
+                subscription: playlist,
+                demand: SubscriptionDemand::Next,
+                intent: ReadIntent::Prefetch,
+            }),
+            SessionMessage::Advance(AdvanceSubscription {
+                subscription: playlist,
+                demand: SubscriptionDemand::Complete,
+                intent: ReadIntent::Foreground,
+            }),
+            SessionMessage::Update(UpdateEnvelope {
+                subscription: reads,
+                version: Revision::default().next(),
+                parts: 1,
+                index: 0,
+                payload: UpdatePayload::Reads(Box::new(ReadActivity {
+                    running: 1,
+                    queued: 2,
+                    by_kind: [(ReadKind::PlaylistDetail, 3)].into_iter().collect(),
+                })),
             }),
             SessionMessage::Update(UpdateEnvelope {
                 subscription,
@@ -195,7 +230,7 @@ async fn session_batch_round_trips() -> color_eyre::Result<()> {
 async fn player_update_preserves_non_unicode_media_path() -> color_eyre::Result<()> {
     use std::{ffi::OsString, os::unix::ffi::OsStringExt, path::PathBuf};
 
-    use mineral_model::{AudioFormat, DirectMedia, PlaybackMediaInfo, SourceKind};
+    use mineral_model::{AudioFormat, DirectMedia, PlaybackMediaInfo};
     use mineral_protocol::CurrentSync;
 
     let path = PathBuf::from(OsString::from_vec(b"/music/track-\xff.wav".to_vec()));
@@ -245,45 +280,38 @@ async fn player_update_preserves_non_unicode_media_path() -> color_eyre::Result<
     Ok(())
 }
 
-/// 任务回包随会话更新传输，保留来源、实体身份和载荷。
+/// 曲库目录、收藏和歌单详情随会话更新传输，保留来源、实体身份和载荷。
 #[tokio::test]
-async fn task_events_round_trip() -> color_eyre::Result<()> {
-    use mineral_model::{PlaylistId, SourceKind};
-    use mineral_task::TaskEvent;
-
+async fn library_events_round_trip() -> color_eyre::Result<()> {
+    let playlist = Playlist::builder()
+        .id(PlaylistId::new(SourceKind::NETEASE, "p"))
+        .name("fixture".to_owned())
+        .build();
     let cases = [
-        TaskEvent::PlaylistsFetched {
-            source: SourceKind::NETEASE,
-            playlists: vec![],
+        LibraryEvent::LibrarySnapshot {
+            playlists: vec![playlist.clone()],
         },
-        TaskEvent::LikedSongIdsFetched {
+        LibraryEvent::LikedSongIdsFetched {
             source: SourceKind::NETEASE,
             ids: [SongId::new(SourceKind::NETEASE, "liked")]
                 .into_iter()
                 .collect(),
         },
-        TaskEvent::LocalPlayCountFetched {
-            song_id: SongId::new(SourceKind::NETEASE, "s"),
-            count: Some(7),
-        },
-        TaskEvent::PlaylistDetailFetched {
-            id: PlaylistId::new(SourceKind::NETEASE, "p"),
+        LibraryEvent::PlaylistDetailFetched {
+            id: playlist.id.clone(),
             fresh: true,
-            detail: Box::new(mineral_channel_core::PlaylistDetail::complete(
-                mineral_model::Playlist::builder()
-                    .id(PlaylistId::new(SourceKind::NETEASE, "p"))
-                    .name("fixture".to_owned())
-                    .build(),
-            )),
+            detail: Box::new(PlaylistDetail::complete(playlist)),
         },
     ];
     for event in cases {
+        let event = Event::Library(Box::new(event));
+        assert_eq!(event.subscription(), Subscription::Library);
         let message = SessionMessage::Update(UpdateEnvelope {
             subscription: SubscriptionId::new(7),
             version: Revision::default().next(),
             parts: 1,
             index: 0,
-            payload: UpdatePayload::Event(Box::new(mineral_protocol::Event::Task(Box::new(event)))),
+            payload: UpdatePayload::Event(Box::new(event)),
         });
         json_round_trips(&message)?;
         framed_round_trips(message).await?;

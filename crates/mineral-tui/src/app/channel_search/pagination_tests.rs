@@ -5,8 +5,7 @@ use std::sync::Arc;
 use color_eyre::eyre::eyre;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use mineral_model::{SearchKind, Song, SongId, SourceKind};
-use mineral_protocol::{SubscriptionDemand, SubscriptionTopic};
-use mineral_task::{SearchPayload, TaskEvent};
+use mineral_protocol::{LibraryEvent, SearchPayload, SubscriptionDemand, SubscriptionTopic};
 use rustc_hash::FxHashSet;
 
 use crate::App;
@@ -93,9 +92,9 @@ fn song_id(index: u64) -> SongId {
 }
 
 /// 每批使用独立的歌曲 ID 区间。
-fn results(batch: u64, has_more: bool) -> TaskEvent {
+fn results(batch: u64, has_more: bool) -> LibraryEvent {
     let start = batch * BATCH_SONGS;
-    TaskEvent::SearchResults {
+    LibraryEvent::SearchResults {
         source: SourceKind::NETEASE,
         kind: SearchKind::Song,
         query: "q".to_owned(),
@@ -166,7 +165,7 @@ fn failed_page_retries_without_advancing_or_clearing_other_requests() -> color_e
         (SourceKind::NETEASE, SearchKind::Song, "old", second),
         (SourceKind::NETEASE, SearchKind::Song, "q", 2),
     ] {
-        test.app.state.apply(&TaskEvent::SearchPageFailed {
+        test.app.state.apply(&LibraryEvent::SearchPageFailed {
             source,
             kind,
             query: query.to_owned(),
@@ -180,7 +179,7 @@ fn failed_page_retries_without_advancing_or_clearing_other_requests() -> color_e
         .ui
         .channel_search
         .select_kind(SearchKind::Album);
-    let failure = TaskEvent::SearchPageFailed {
+    let failure = LibraryEvent::SearchPageFailed {
         source: SourceKind::NETEASE,
         kind: SearchKind::Song,
         query: "q".to_owned(),
@@ -266,13 +265,13 @@ fn editing_query_discards_pending_page_and_old_replies() -> color_eyre::Result<(
     test.press(KeyCode::Char('x'));
     test.press(KeyCode::Enter);
     let mut first = results(0, true);
-    if let TaskEvent::SearchResults { query, .. } = &mut first {
+    if let LibraryEvent::SearchResults { query, .. } = &mut first {
         *query = "qx".to_owned();
     }
     test.app.state.apply(&first);
     test.press(KeyCode::Char('G'));
     test.app.state.apply(&results(second, true));
-    test.app.state.apply(&TaskEvent::SearchPageFailed {
+    test.app.state.apply(&LibraryEvent::SearchPageFailed {
         source: SourceKind::NETEASE,
         kind: SearchKind::Song,
         query: "q".to_owned(),
@@ -282,7 +281,7 @@ fn editing_query_discards_pending_page_and_old_replies() -> color_eyre::Result<(
     test.assert_song_ids(limit)?;
     assert_eq!(test.requested_queries()?, vec!["q", "qx"]);
     let mut next = results(second, false);
-    if let TaskEvent::SearchResults { query, .. } = &mut next {
+    if let LibraryEvent::SearchResults { query, .. } = &mut next {
         *query = "qx".to_owned();
     }
     test.app.state.apply(&next);

@@ -10,7 +10,7 @@ use crate::runtime::cover_collage;
 use crate::runtime::state::LibraryData;
 use mineral_model::MediaUrl;
 
-/// 歌单与深度搜索所需的共享模型，不包含播放器或任务调度器。
+/// 曲库与深度搜索所需的共享模型和目录加载状态。
 #[derive(Clone, Copy)]
 pub(crate) struct CollectionInput<'a> {
     /// 歌单和已加载曲目，供深度搜索及显示时长使用。

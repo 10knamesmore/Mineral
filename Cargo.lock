@@ -3121,7 +3121,6 @@ dependencies = [
  "mineral-script",
  "mineral-server",
  "mineral-stats",
- "mineral-task",
  "mineral-test",
  "mineral-tui",
  "nix",
@@ -3358,7 +3357,6 @@ dependencies = [
  "mineral-log",
  "mineral-model",
  "mineral-protocol",
- "mineral-task",
  "mineral-test",
  "parking_lot",
  "rustc-hash 2.1.2",
@@ -3519,7 +3517,6 @@ dependencies = [
  "mineral-channel-core",
  "mineral-common",
  "mineral-model",
- "mineral-task",
  "mineral-test",
  "pretty_assertions",
  "proptest",
@@ -3586,7 +3583,6 @@ dependencies = [
  "mineral-protocol",
  "mineral-script",
  "mineral-stats",
- "mineral-task",
  "mineral-test",
  "num-traits",
  "parking_lot",
@@ -3639,26 +3635,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mineral-task"
-version = "0.6.1"
-dependencies = [
- "async-stream",
- "async-trait",
- "color-eyre",
- "futures-util",
- "mineral-channel-core",
- "mineral-common",
- "mineral-log",
- "mineral-model",
- "parking_lot",
- "rustc-hash 2.1.2",
- "serde",
- "thiserror 1.0.69",
- "tokio",
- "tokio-util",
-]
-
-[[package]]
 name = "mineral-test"
 version = "0.6.1"
 dependencies = [
@@ -3704,7 +3680,6 @@ dependencies = [
  "mineral-protocol",
  "mineral-script",
  "mineral-spectrum",
- "mineral-task",
  "mineral-test",
  "nix",
  "nucleo-matcher",

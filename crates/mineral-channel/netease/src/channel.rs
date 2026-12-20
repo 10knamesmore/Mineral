@@ -149,7 +149,6 @@ impl MusicChannel for NeteaseChannel {
                 SearchKind::Album,
                 SearchKind::Playlist,
             ])
-            .playlist_edit(true)
             // 音乐源:artist 详情有热门曲区 + 专辑区。
             .artist_sections(ArtistSections::new(vec![
                 ArtistSectionKind::TopSongs,
@@ -252,44 +251,6 @@ impl MusicChannel for NeteaseChannel {
         })
     }
 
-    async fn create_playlist(&self, name: &str) -> Result<Playlist> {
-        let dto = api::playlist_edit::create_playlist(&self.transport, name)
-            .await
-            .map_err(map_err)?;
-        // 建单响应只带新歌单元信息,无曲目。
-        convert::playlist_info_to_model(&dto.playlist, Vec::new()).map_err(map_err)
-    }
-
-    async fn delete_playlist(&self, id: &PlaylistId) -> Result<()> {
-        api::playlist_edit::delete_playlist(&self.transport, id)
-            .await
-            .map_err(map_err)
-    }
-
-    async fn playlist_add_songs(&self, id: &PlaylistId, songs: &[SongId]) -> Result<()> {
-        api::playlist_edit::playlist_add_songs(&self.transport, id, songs)
-            .await
-            .map_err(map_err)
-    }
-
-    async fn playlist_remove_songs(&self, id: &PlaylistId, songs: &[SongId]) -> Result<()> {
-        api::playlist_edit::playlist_remove_songs(&self.transport, id, songs)
-            .await
-            .map_err(map_err)
-    }
-
-    async fn rename_playlist(&self, id: &PlaylistId, name: &str) -> Result<()> {
-        api::playlist_edit::rename_playlist(&self.transport, id, name)
-            .await
-            .map_err(map_err)
-    }
-
-    async fn set_playlist_description(&self, id: &PlaylistId, desc: &str) -> Result<()> {
-        api::playlist_edit::set_playlist_description(&self.transport, id, desc)
-            .await
-            .map_err(map_err)
-    }
-
     async fn songs_detail(&self, ids: &[SongId], _cache: CachePolicy) -> Result<Vec<Song>> {
         let dtos = api::song::songs_detail(&self.transport, ids)
             .await
@@ -387,13 +348,6 @@ impl MusicChannel for NeteaseChannel {
     /// 本地 persist 由 server 统一写，这里只同步远端。
     async fn set_loved(&self, id: &SongId, loved: bool) -> Result<()> {
         api::song::like_song(&self.transport, id, loved)
-            .await
-            .map_err(map_err)
-    }
-
-    /// 从回忆坐标查询当前账号的远端累计播放次数。
-    async fn remote_play_count(&self, id: &SongId) -> Result<u32> {
-        api::song::remote_play_count(&self.transport, id)
             .await
             .map_err(map_err)
     }

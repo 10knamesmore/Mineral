@@ -117,17 +117,17 @@ async fn run_app(
     ui_prefs: UiPrefs,
     startup: runtime::tui_script::TuiStartup,
 ) -> Result<()> {
-    // 常驻订阅:播放 / 锚点 / 任务 / 下载摘要 / 事件类别 / PCM。
+    // 常驻订阅:播放 / 锚点 / 读取活动 / 下载摘要 / 事件类别 / PCM。
     for topic in [
         SubscriptionTopic::Player,
         SubscriptionTopic::Playback,
-        SubscriptionTopic::Tasks,
+        SubscriptionTopic::Reads,
         SubscriptionTopic::DownloadsSummary,
         SubscriptionTopic::Pcm,
         SubscriptionTopic::Events(Subscription::Toast),
         SubscriptionTopic::Events(Subscription::Lifecycle),
         SubscriptionTopic::Events(Subscription::ServiceInfo),
-        SubscriptionTopic::Events(Subscription::Task),
+        SubscriptionTopic::Events(Subscription::Library),
     ] {
         client.subscribe(topic)?;
     }

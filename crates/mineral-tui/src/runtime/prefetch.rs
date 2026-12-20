@@ -12,8 +12,7 @@ use crate::image::graphics::GraphicsProtocol;
 use crate::runtime::backend::Backend;
 use mineral_client::operation::SubmitError;
 use mineral_model::{MediaUrl, PlaylistId, Song, SongId, SourceKind};
-use mineral_protocol::{AdvanceSubscription, SubscriptionDemand, SubscriptionTopic};
-use mineral_task::{ChannelFetchKind, Priority, TaskKind};
+use mineral_protocol::{AdvanceSubscription, ReadIntent, SubscriptionDemand, SubscriptionTopic};
 
 use crate::runtime::collection::{CollectionGroup, CollectionRef};
 use crate::runtime::state::{AppState, DetailFetch, LibraryData, View};
@@ -193,13 +192,13 @@ fn request_playlist_tracks(state: &mut AppState, client: &dyn Backend) {
             .chain(library.playlists.iter().map(|p| &p.data.id))
             .find(|id| library.needs_playlist(id, demand, false));
         if let Some(id) = next {
-            let priority = if selected == Some(id) {
-                Priority::User
+            let intent = if selected == Some(id) {
+                ReadIntent::Foreground
             } else {
-                Priority::Background
+                ReadIntent::Prefetch
             };
             let id = id.clone();
-            let _ = request_playlist(client, &mut state.models.library, id, demand, priority);
+            let _ = request_playlist(client, &mut state.models.library, id, demand, intent);
         }
         return;
     }
@@ -239,18 +238,13 @@ fn request_playlist_tracks(state: &mut AppState, client: &dyn Backend) {
             .needs_playlist(&id, SubscriptionDemand::Next, false)
     };
     if needed {
-        let priority = if opened {
-            Priority::User
-        } else {
-            Priority::Background
-        };
-        mineral_log::debug!(target: "prefetch", playlist_id = %id, ?priority, "request playlist page");
+        mineral_log::debug!(target: "prefetch", playlist_id = %id, "request playlist page");
         let _ = request_playlist(
             client,
             &mut state.models.library,
             id,
             SubscriptionDemand::Next,
-            priority,
+            ReadIntent::Foreground,
         );
     }
 }
@@ -279,7 +273,7 @@ pub(crate) fn request_playlist(
     library: &mut LibraryData,
     id: PlaylistId,
     demand: SubscriptionDemand,
-    priority: Priority,
+    intent: ReadIntent,
 ) -> Result<(), SubmitError> {
     let topic = SubscriptionTopic::Playlist(id.clone());
     let requests = library.tracks_requested.entry(id.clone()).or_default();
@@ -298,7 +292,7 @@ pub(crate) fn request_playlist(
     client.advance(AdvanceSubscription {
         subscription,
         demand,
-        priority,
+        intent,
     })?;
     requests.release_requested = false;
     library.request_playlist(id, demand);
@@ -323,11 +317,10 @@ pub(crate) fn request_play_count(state: &mut AppState, client: &dyn Backend) {
         state.models.library.local_play_counts.leave_selection();
         return;
     }
-    if !state.models.library.local_play_counts.enter_selection(&id) {
-        return;
-    }
-    mineral_log::debug!(target: "prefetch", song_id = id.as_str(), source = ?id.namespace(), "query local completed play count");
-    client.request_song_stats(id);
+    state.models.library.local_play_counts.request(id, |id, generation| {
+        mineral_log::debug!(target: "prefetch", song_id = id.as_str(), source = ?id.namespace(), "query local completed play count");
+        client.request_song_stats(id, generation)
+    });
 }
 
 /// 为 detail 的选中副头图与 Kitty 行缩略图预取封面，请求去重由图片引擎管理。
@@ -390,33 +383,25 @@ fn collect_detail_cover_candidates(
     out
 }
 
-/// 按调用方的优先级派详情任务；手动操作使用 User，自动预览由调用方区分实体。
+/// 手动操作和自动预览共用同一详情读取，成功提交后登记等待。
 /// 艺人这里只读取热门曲详情；专辑列表由详情帧通过订阅按需读取。
-pub(crate) fn submit_detail_tasks(
+pub(crate) fn read_detail(
     client: &dyn Backend,
-    library: &mut crate::runtime::state::LibraryData,
+    library: &mut LibraryData,
     fetch: DetailFetch,
-    priority: Priority,
+    intent: ReadIntent,
 ) -> Result<(), SubmitError> {
     match fetch {
         DetailFetch::AlbumDetail(id) => {
-            library.request_album(id.clone(), priority);
-            client.submit_task(
-                TaskKind::ChannelFetch(ChannelFetchKind::AlbumDetail { id }),
-                priority,
-            );
+            client.request_album(id.clone(), intent)?;
+            library.request_album(id, intent);
+            Ok(())
         }
         DetailFetch::PlaylistDetail(id) => {
-            request_playlist(client, library, id, SubscriptionDemand::Complete, priority)?;
+            request_playlist(client, library, id, SubscriptionDemand::Complete, intent)
         }
-        DetailFetch::Artist(id) => {
-            client.submit_task(
-                TaskKind::ChannelFetch(ChannelFetchKind::ArtistDetail { id }),
-                priority,
-            );
-        }
+        DetailFetch::Artist(id) => client.request_artist(id, intent),
     }
-    Ok(())
 }
 
 /// 当前 Library 选中行的歌曲 id(filtered 索引);无选中 / 空列表返回 `None`。
@@ -437,10 +422,17 @@ fn request_album_tracks(state: &mut AppState, client: &dyn Backend) {
         && state
             .models
             .library
-            .needs_album(&selected.data.id, Priority::User, changed)
+            .needs_album(&selected.data.id, ReadIntent::Foreground, changed)
     {
         let fetch = DetailFetch::AlbumDetail(selected.data.id.clone());
-        if submit_detail_tasks(client, &mut state.models.library, fetch, Priority::User).is_err() {
+        if read_detail(
+            client,
+            &mut state.models.library,
+            fetch,
+            ReadIntent::Foreground,
+        )
+        .is_err()
+        {
             return;
         }
     }
@@ -449,11 +441,11 @@ fn request_album_tracks(state: &mut AppState, client: &dyn Backend) {
     }
     let library = &mut state.models.library;
     if let Some(id) = library.next_album_to_index(changed).cloned() {
-        let _ = submit_detail_tasks(
+        let _ = read_detail(
             client,
             library,
             DetailFetch::AlbumDetail(id),
-            Priority::Background,
+            ReadIntent::Prefetch,
         );
     }
 }
@@ -467,8 +459,9 @@ mod tests {
         Album, AlbumId, AlbumRef, AlbumTrack, Artist, ArtistId, MediaUrl, Playlist, PlaylistEntry,
         PlaylistId, SearchKind, Song, SongId, SourceKind,
     };
-    use mineral_protocol::FinishReason;
-    use mineral_task::TaskEvent;
+    use mineral_protocol::{
+        FinishReason, LibraryEvent, ReadIntent, SearchPayload, SubscriptionTopic,
+    };
 
     use super::{collect_cover_candidates, collect_detail_cover_candidates, request_play_count};
     use crate::image::graphics::GraphicsProtocol;
@@ -483,7 +476,7 @@ mod tests {
         let mut state = crate::test_support::state_with_playlists()?;
         let client = TestClient::default();
         let id = PlaylistId::new(SourceKind::NETEASE, "p1");
-        let tasks = || -> color_eyre::Result<Vec<mineral_protocol::AdvanceSubscription>> {
+        let advances = || -> color_eyre::Result<Vec<mineral_protocol::AdvanceSubscription>> {
             Ok(client
                 .advances
                 .lock()
@@ -491,7 +484,7 @@ mod tests {
                 .clone())
         };
         super::request_playlist_tracks(&mut state, &client);
-        let initial = tasks()?;
+        let initial = advances()?;
         assert_eq!(initial.len(), 1);
         assert!(
             initial
@@ -500,19 +493,19 @@ mod tests {
         );
         state.ui.browse.nav.last_sel_change = Instant::now() - std::time::Duration::from_secs(1);
         super::request_playlist_tracks(&mut state, &client);
-        assert_eq!(tasks()?, initial, "停留不请求完整歌单");
+        assert_eq!(advances()?, initial, "停留不请求完整歌单");
         state.ui.browse.nav.opened_collection = Some(id.clone().into());
         state.ui.browse.view.switch_to(View::Tracks);
         super::request_playlist_tracks(&mut state, &client);
-        assert_eq!(tasks()?, initial, "进入歌单不升级为全量，也不重复首批");
+        assert_eq!(advances()?, initial, "进入歌单不升级为全量，也不重复首批");
         // 部分身份没有详情；client 不再用曲目数量计算远端进度。
         deliver_playlist_page(&mut state, &id, 19, false);
         super::request_playlist_tracks(&mut state, &client);
-        assert_eq!(tasks()?, initial, "刚进入首行不续页");
+        assert_eq!(advances()?, initial, "刚进入首行不续页");
         state.ui.browse.tracks.select(10);
         super::request_playlist_tracks(&mut state, &client);
-        let page_tasks = tasks()?;
-        assert_eq!(page_tasks.len(), 2);
+        let page_reads = advances()?;
+        assert_eq!(page_reads.len(), 2);
         let first_subscription = state
             .models
             .library
@@ -520,11 +513,11 @@ mod tests {
             .get(&id)
             .and_then(|requests| requests.subscription);
         assert_eq!(
-            page_tasks.last().map(|request| request.subscription),
+            page_reads.last().map(|request| request.subscription),
             first_subscription
         );
         super::request_playlist_tracks(&mut state, &client);
-        assert_eq!(tasks()?, page_tasks, "同一批尚未到达不重复提交");
+        assert_eq!(advances()?, page_reads, "同一批尚未到达不重复提交");
         deliver_playlist_page(&mut state, &id, 39, false);
         assert_eq!(
             state.ui.browse.tracks.scroll().sel(),
@@ -532,18 +525,18 @@ mod tests {
             "追加曲目保留当前光标"
         );
         super::request_playlist_tracks(&mut state, &client);
-        assert_eq!(tasks()?, page_tasks, "新一批到达后不自动继续拉满");
+        assert_eq!(advances()?, page_reads, "新一批到达后不自动继续拉满");
         state.ui.browse.tracks.select(38);
         super::request_playlist_tracks(&mut state, &client);
-        assert_eq!(tasks()?.len(), 3);
+        assert_eq!(advances()?.len(), 3);
         assert_eq!(
-            tasks()?.last().map(|request| request.subscription),
+            advances()?.last().map(|request| request.subscription),
             first_subscription
         );
         deliver_playlist_page(&mut state, &id, 45, true);
         state.ui.browse.tracks.select(44);
         super::request_playlist_tracks(&mut state, &client);
-        assert_eq!(tasks()?.len(), 3, "完整结果停止续页");
+        assert_eq!(advances()?.len(), 3, "完整结果停止续页");
         assert_eq!(
             state
                 .models
@@ -586,7 +579,7 @@ mod tests {
         );
         client.control_error = None;
         super::request_playlist_tracks(&mut state, &client);
-        state.apply(&TaskEvent::PlaylistDetailFailed { id: id.clone() });
+        state.apply(&LibraryEvent::PlaylistDetailFailed { id: id.clone() });
         super::request_playlist_tracks(&mut state, &client);
         assert_eq!(
             client
@@ -620,7 +613,7 @@ mod tests {
 
     /// 模拟 channel 返回累计快照，完整性不从 metadata 数量推断。
     fn deliver_playlist_page(state: &mut AppState, id: &PlaylistId, count: usize, complete: bool) {
-        state.apply(&TaskEvent::PlaylistDetailFetched {
+        state.apply(&LibraryEvent::PlaylistDetailFetched {
             fresh: true,
             id: id.clone(),
             detail: Box::new(mineral_channel_core::PlaylistDetail {
@@ -752,9 +745,7 @@ mod tests {
     fn selected_uses_local_completed_play_count_for_bilibili() -> color_eyre::Result<()> {
         let mut state = selected_bilibili_state()?;
         let queries = Arc::new(Mutex::new(Vec::new()));
-        let submitted = Arc::new(Mutex::new(Vec::new()));
         let client = TestClient {
-            submitted: Arc::clone(&submitted),
             song_stats_requests: Arc::clone(&queries),
             ..TestClient::default()
         };
@@ -767,13 +758,6 @@ mod tests {
             .map_err(|e| color_eyre::eyre::eyre!("统计查询探针锁中毒: {e}"))?;
         assert_eq!(recorded_queries.as_slice(), std::slice::from_ref(&id));
         assert!(
-            submitted
-                .lock()
-                .map_err(|e| color_eyre::eyre::eyre!("任务探针锁中毒: {e}"))?
-                .is_empty(),
-            "本地统计不应提交 ChannelFetch::RemotePlayCount"
-        );
-        assert!(
             state
                 .models
                 .library
@@ -782,12 +766,9 @@ mod tests {
             "后台结果到达前不应伪造同步值"
         );
 
-        state.apply(&TaskEvent::LocalPlayCountFetched {
-            song_id: id.clone(),
-            count: Some(7),
-        });
+        state.apply_local_play_count(&id, Some(0));
 
-        assert_eq!(state.models.library.local_play_counts.get(&id), Some(&7));
+        assert_eq!(state.models.library.local_play_counts.get(&id), Some(&0));
         Ok(())
     }
 
@@ -804,10 +785,7 @@ mod tests {
         let netease = SongId::new(SourceKind::NETEASE, "1");
 
         request_play_count(&mut state, &client);
-        state.apply(&TaskEvent::LocalPlayCountFetched {
-            song_id: bilibili.clone(),
-            count: Some(2),
-        });
+        state.apply_local_play_count(&bilibili, Some(2));
         state.apply_track_finished(&bilibili, FinishReason::Eof);
         request_play_count(&mut state, &client);
 
@@ -819,10 +797,7 @@ mod tests {
 
         state.ui.browse.tracks.select(0);
         request_play_count(&mut state, &client);
-        state.apply(&TaskEvent::LocalPlayCountFetched {
-            song_id: netease.clone(),
-            count: None,
-        });
+        state.apply_local_play_count(&netease, None);
         request_play_count(&mut state, &client);
 
         state.ui.browse.tracks.select(1);
@@ -861,10 +836,7 @@ mod tests {
 
         request_play_count(&mut state, &client);
         state.apply_track_finished(&id, FinishReason::Eof);
-        state.apply(&TaskEvent::LocalPlayCountFetched {
-            song_id: id.clone(),
-            count: Some(2),
-        });
+        state.apply_local_play_count(&id, Some(2));
         request_play_count(&mut state, &client);
 
         state.ui.browse.view.switch_to(View::Collections);
@@ -888,9 +860,7 @@ mod tests {
         let mut state = selected_bilibili_state()?;
         state.models.service_info.play_counts.enabled = false;
         let queries = Arc::new(Mutex::new(Vec::new()));
-        let submitted = Arc::new(Mutex::new(Vec::new()));
         let client = TestClient {
-            submitted: Arc::clone(&submitted),
             song_stats_requests: Arc::clone(&queries),
             ..TestClient::default()
         };
@@ -901,12 +871,6 @@ mod tests {
             queries
                 .lock()
                 .map_err(|e| color_eyre::eyre::eyre!("统计查询探针锁中毒: {e}"))?
-                .is_empty()
-        );
-        assert!(
-            submitted
-                .lock()
-                .map_err(|e| color_eyre::eyre::eyre!("任务探针锁中毒: {e}"))?
                 .is_empty()
         );
         assert!(
@@ -1058,7 +1022,6 @@ mod tests {
 
         use mineral_channel_core::ChannelCaps;
         use mineral_model::{AlbumId, SearchKind};
-        use mineral_task::{SearchPayload, TaskEvent};
         use rustc_hash::FxHashMap;
 
         let mut state = AppState::test_default()?;
@@ -1067,7 +1030,6 @@ mod tests {
             SourceKind::NETEASE,
             ChannelCaps::builder()
                 .searchable(vec![SearchKind::Album])
-                .playlist_edit(false)
                 .artist_sections(mineral_channel_core::ArtistSections::new(vec![
                     mineral_channel_core::ArtistSectionKind::TopSongs,
                     mineral_channel_core::ArtistSectionKind::Albums,
@@ -1084,7 +1046,7 @@ mod tests {
             .id(AlbumId::new(SourceKind::NETEASE, "al1"))
             .name("al".to_owned())
             .build();
-        state.apply(&TaskEvent::SearchResults {
+        state.apply(&LibraryEvent::SearchResults {
             source: SourceKind::NETEASE,
             kind: SearchKind::Album,
             query: "q".to_owned(),
@@ -1167,7 +1129,7 @@ mod tests {
                     EntityRef::Song(Box::new(song))
                 };
                 album.tracks = AlbumTrack::enumerate(songs);
-                state.apply(&TaskEvent::AlbumDetailFetched {
+                state.apply(&LibraryEvent::AlbumDetailFetched {
                     id: album.id.clone(),
                     album: Box::new(album),
                     fresh: true,
@@ -1327,38 +1289,28 @@ mod tests {
         Ok(())
     }
 
-    /// 录提交任务的 client，驱动一次 request_detail，返回提交的任务。
-    fn drive_detail(state: &mut AppState) -> color_eyre::Result<Vec<mineral_task::TaskKind>> {
-        use std::sync::{Arc, Mutex};
-
-        use crate::test_support::TestClient;
-
-        let submitted = Arc::new(Mutex::new(Vec::new()));
-        let client = TestClient {
-            submitted: Arc::clone(&submitted),
-            ..TestClient::default()
-        };
+    /// 驱动一次预览，返回请求的详情和读取意图。
+    fn drive_detail(
+        state: &mut AppState,
+    ) -> color_eyre::Result<Vec<(SubscriptionTopic, ReadIntent)>> {
+        let client = TestClient::default();
         state.prefetch_search(&client);
-        let tasks = submitted
-            .lock()
-            .map_err(|e| color_eyre::eyre::eyre!("探针锁中毒: {e}"))?
-            .clone();
-        Ok(tasks)
+        client
+            .detail_reads
+            .into_inner()
+            .map_err(|e| color_eyre::eyre::eyre!("探针锁中毒: {e}"))
     }
 
-    /// 驻留超窗 → 给选中专辑派 AlbumSongs。
+    /// 驻留超窗后优先读取选中专辑。
     #[test]
     fn request_detail_dispatches_album_songs() -> color_eyre::Result<()> {
-        use mineral_task::{ChannelFetchKind, TaskKind};
-
         let mut state = searching_album_state()?;
-        let tasks = drive_detail(&mut state)?;
-        assert!(
-            tasks.iter().any(|t| matches!(
-                t,
-                TaskKind::ChannelFetch(ChannelFetchKind::AlbumDetail { .. })
-            )),
-            "应给选中专辑派 AlbumDetail"
+        assert_eq!(
+            drive_detail(&mut state)?,
+            vec![(
+                SubscriptionTopic::Album(AlbumId::new(SourceKind::NETEASE, "al1")),
+                ReadIntent::Foreground,
+            )]
         );
         Ok(())
     }
@@ -1379,8 +1331,10 @@ mod tests {
     fn request_detail_skips_when_inactive() -> color_eyre::Result<()> {
         let mut state = searching_album_state()?;
         state.ui.channel_search.active.set(false);
-        let tasks = drive_detail(&mut state)?;
-        assert!(tasks.is_empty(), "未进 search 布局态不派 detail");
+        assert!(
+            drive_detail(&mut state)?.is_empty(),
+            "未进 search 布局态不派 detail"
+        );
         Ok(())
     }
 
@@ -1389,8 +1343,10 @@ mod tests {
     fn request_detail_holds_within_dwell_window() -> color_eyre::Result<()> {
         let mut state = searching_album_state()?;
         state.ui.channel_search.last_sel_change = std::time::Instant::now();
-        let tasks = drive_detail(&mut state)?;
-        assert!(tasks.is_empty(), "驻留窗内不应派 detail");
+        assert!(
+            drive_detail(&mut state)?.is_empty(),
+            "驻留窗内不应派 detail"
+        );
         Ok(())
     }
 }

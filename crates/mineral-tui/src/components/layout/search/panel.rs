@@ -9,7 +9,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Cell, Paragraph, Row, Table};
 use unicode_width::UnicodeWidthStr;
 
 use mineral_model::ArtistRef;
-use mineral_task::SearchPayload;
+use mineral_protocol::SearchPayload;
 
 use super::SearchView;
 use super::detail::highlight_style;

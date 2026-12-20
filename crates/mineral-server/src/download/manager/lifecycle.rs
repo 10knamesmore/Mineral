@@ -10,7 +10,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use super::scheduler::run_downloads;
 use super::state::{DownloadSnapshot, ManagerState};
-use crate::complete_playlist::CompletePlaylists;
+use crate::reads::SourceReads;
 
 /// Failure to accept a Stop request.
 #[derive(Debug, thiserror::Error)]
@@ -29,7 +29,7 @@ pub(crate) struct DownloadRuntime {
     /// Permanent export root; `None` makes Song attempts fail as unavailable.
     pub(crate) music_dir: Option<PathBuf>,
 
-    pub(crate) playlists: CompletePlaylists,
+    pub(crate) reads: SourceReads,
 
     /// Source-neutral media providers used by Song attempts.
     pub(crate) playback: PlaybackRegistry,

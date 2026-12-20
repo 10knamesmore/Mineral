@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use mineral_common::revision::Revision;
-use mineral_model::{Envelope, PlaybackMediaInfo, Song, SongId};
+use mineral_model::{Envelope, Lyrics, PlaybackMediaInfo, Song, SongId};
 use mineral_playback::DirectMedia;
 use mineral_protocol::{
     AdvanceKind, CurrentSync, PlayCursor, PlayMode, PlaybackOrigin, PlayerSync, PlayerVersions,
@@ -93,12 +93,6 @@ pub(crate) struct State {
     /// 当前曲的进入档位, 恒指向 `current_song`
     pub(crate) advance: Option<AdvanceKind>,
 
-    /// 当前歌的歌词(从 LyricsReady 写入)。
-    pub(crate) current_lyrics: Option<mineral_model::Lyrics>,
-
-    /// 当前 lyrics 配对的歌 id(对不上 current_song 时不返回)。
-    pub(crate) current_lyrics_song_id: Option<SongId>,
-
     /// Exclusive lifecycle of the next-song preparation attempt.
     pub(crate) prefetch: PrefetchState,
 
@@ -138,8 +132,6 @@ impl State {
             queue_undo: None,
             original_queue: None,
             play_mode: PlayMode::default(),
-            current_lyrics: None,
-            current_lyrics_song_id: None,
             prefetch: PrefetchState::default(),
             prefetch_vetoed: Vec::new(),
             queue_version: Revision::default(),
@@ -189,6 +181,14 @@ impl State {
         true
     }
 
+    /// 停播后仍可保留歌曲信息，但歌词和包络只随当前播放实例提供。
+    pub(crate) fn current_playback(&self) -> Option<&PlaybackSlot> {
+        let song = self.current_song.as_ref()?;
+        self.current_slot
+            .as_ref()
+            .filter(|slot| slot.song_id == song.id)
+    }
+
     /// 版本门控同步:轻段恒出,重段仅在 `known` 落后于本端版本时 clone 附带。
     ///
     /// 与版本号读取在同一把锁内(caller 持锁调用),无「版本与数据错位」竞态。
@@ -200,22 +200,20 @@ impl State {
     ///   组装好的 [`PlayerSync`]。
     pub(crate) fn sync(&self, known: PlayerVersions) -> PlayerSync {
         let queue = (known.queue != Some(self.queue_version)).then(|| self.queue_songs());
-        let current = (known.current != Some(self.current_version)).then(|| CurrentSync {
-            current_song: self.current_song.clone(),
-            direct_media: self.direct_media.clone(),
-            media_info: self.media_info.clone(),
-            current_lyrics: self.current_lyrics.clone(),
-            current_lyrics_song_id: self.current_lyrics_song_id.clone(),
-            current_envelope: self
-                .current_slot
-                .as_ref()
-                .filter(|slot| {
-                    self.current_song
-                        .as_ref()
-                        .is_some_and(|song| song.id == slot.song_id)
-                })
-                .and_then(|slot| slot.envelope.clone()),
-            advance: self.advance,
+        let current = (known.current != Some(self.current_version)).then(|| {
+            let slot = self.current_playback();
+            let (current_lyrics, current_lyrics_song_id) = slot
+                .and_then(|slot| Some((slot.lyrics.as_deref()?.clone(), slot.song_id.clone())))
+                .unzip();
+            CurrentSync {
+                current_song: self.current_song.clone(),
+                direct_media: self.direct_media.clone(),
+                media_info: self.media_info.clone(),
+                current_lyrics,
+                current_lyrics_song_id,
+                current_envelope: slot.and_then(|slot| slot.envelope.clone()),
+                advance: self.advance,
+            }
         });
         PlayerSync {
             versions: PlayerVersions {
@@ -245,6 +243,22 @@ impl State {
     pub(crate) fn notify_subscribers(&self) {
         if let Some(publisher) = &self.publisher {
             publisher.publish();
+        }
+    }
+
+    /// 读取完成到取得状态锁之间可能已切歌，重播同一首歌也会换实例。
+    pub(crate) fn adopt_lyrics(
+        &mut self,
+        instance_id: PlaybackInstanceId,
+        song_id: &SongId,
+        lyrics: Lyrics,
+    ) {
+        if let Some(slot) = self.current_slot.as_mut()
+            && slot.matches(instance_id, song_id)
+            && !slot.cancellation.is_cancelled()
+        {
+            slot.lyrics = Some(Arc::new(lyrics));
+            self.bump_current();
         }
     }
 

@@ -76,7 +76,7 @@ impl PlaylistRequests {
         self.reading_to_end = false;
     }
 
-    /// Refresh or removal no longer needs this stream; keep its identity until release succeeds.
+    /// 歌单从目录移除后，保留订阅身份直到退订成功。
     pub(crate) fn release(&mut self) {
         self.release_requested = true;
         self.state = RequestState::Idle;
@@ -134,12 +134,11 @@ mod tests {
     use crate::runtime::state::AppState;
     use mineral_channel_core::PlaylistDetail;
     use mineral_model::{Playlist, PlaylistEntry, PlaylistId, SourceKind};
-    use mineral_protocol::SubscriptionDemand;
-    use mineral_task::TaskEvent;
+    use mineral_protocol::{LibraryEvent, SubscriptionDemand};
 
     /// 构造首批或完整结果，曲目数量故意小于标称总数，避免依赖计数推断完整性。
-    fn fetched(id: &PlaylistId, complete: bool, songs: &[&str]) -> TaskEvent {
-        TaskEvent::PlaylistDetailFetched {
+    fn fetched(id: &PlaylistId, complete: bool, songs: &[&str]) -> LibraryEvent {
+        LibraryEvent::PlaylistDetailFetched {
             fresh: true,
             id: id.clone(),
             detail: Box::new(PlaylistDetail {
@@ -204,7 +203,7 @@ mod tests {
             .library
             .request_playlist(id.clone(), SubscriptionDemand::Complete);
         let mut cached = fetched(&id, false, &["1"]);
-        if let TaskEvent::PlaylistDetailFetched { fresh, .. } = &mut cached {
+        if let LibraryEvent::PlaylistDetailFetched { fresh, .. } = &mut cached {
             *fresh = false;
         }
         state.apply(&cached);
@@ -245,7 +244,7 @@ mod tests {
             .models
             .library
             .request_playlist(id.clone(), SubscriptionDemand::Complete);
-        state.apply(&TaskEvent::PlaylistDetailFailed { id: id.clone() });
+        state.apply(&LibraryEvent::PlaylistDetailFailed { id: id.clone() });
         assert_eq!(
             state
                 .models

@@ -334,7 +334,7 @@ async fn session_baseline() -> color_eyre::Result<()> {
     let client = daemon.connect("baseline").await?;
     client.subscribe(SubscriptionTopic::Player)?;
     client.subscribe(SubscriptionTopic::Playback)?;
-    client.subscribe(SubscriptionTopic::Tasks)?;
+    client.subscribe(SubscriptionTopic::Reads)?;
     client.subscribe(SubscriptionTopic::DownloadsSummary)?;
 
     // 保持状态订阅开启,测量交替暂停 / 恢复的顺序请求延迟。

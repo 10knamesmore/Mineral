@@ -685,30 +685,4 @@ mod tests {
         assert_eq!(model.publish_time_ms, Some(715_000_000_000));
         Ok(())
     }
-
-    /// 建单响应(`playlist` 对象,复用 `PlaylistInfo` 形态)→ model:
-    /// NETEASE namespace、null 描述 → 空串、无曲目、play/subscriber 计数留 None。
-    #[test]
-    fn create_response_maps_to_playlist() -> color_eyre::Result<()> {
-        use mineral_model::PlaylistId;
-
-        use super::playlist_info_to_model;
-        use crate::wire::playlist::CreatePlaylistResult;
-
-        let raw = serde_json::json!({
-            "code": 200, "id": 987_654,
-            "playlist": { "id": 987_654, "name": "开车歌单", "trackCount": 0,
-                          "coverImgUrl": "https://p1.music.126.net/c.jpg", "description": null }
-        });
-        let dto: CreatePlaylistResult = from_value(raw)?;
-        let pl = playlist_info_to_model(&dto.playlist, Vec::new())?;
-        assert_eq!(pl.id, PlaylistId::new(SourceKind::NETEASE, "987654"));
-        assert_eq!(pl.name, "开车歌单");
-        assert_eq!(pl.description, "");
-        assert_eq!(pl.track_count, 0);
-        assert!(pl.cover_url.is_some());
-        assert!(pl.play_count.is_none());
-        assert!(pl.subscriber_count.is_none());
-        Ok(())
-    }
 }

@@ -26,7 +26,6 @@ impl MusicChannel for LocalLibrary {
     fn caps(&self) -> ChannelCaps {
         ChannelCaps::builder()
             .searchable(Vec::new())
-            .playlist_edit(false)
             .artist_sections(ArtistSections::new(Vec::new()))
             .build()
     }

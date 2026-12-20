@@ -1,13 +1,13 @@
-//! 点播、切歌结算与媒体信息富化。
+//! 点播、切歌结算、歌词读取与媒体信息富化。
 
 use mineral_model::{PlaybackMediaInfo, Song, SongId};
 use mineral_protocol::{
-    AdvanceKind, FinishReason, PlayCursor, PlayMode, PlayQueueError, PlaybackOrigin,
+    AdvanceKind, FinishReason, PlayCursor, PlayMode, PlayQueueError, PlaybackOrigin, ReadIntent,
+    ReadKind,
 };
 use mineral_stats::{
     Actor, FinishReason as StatsFinishReason, PlayAudioSnapshot, PlayOrigin, QueueContext,
 };
-use mineral_task::{ChannelFetchKind, Priority, TaskKind};
 
 use super::PlayerCore;
 use crate::playback;
@@ -111,32 +111,17 @@ impl PlayerCore {
         st.media_info = None;
         st.direct_media = None;
         st.play_origin = None;
-        st.current_lyrics = None;
-        st.current_lyrics_song_id = None;
         st.bump_current();
-        self.record_play_start(st, &song, origin, actor);
-
-        self.inner
-            .scheduler
-            .cancel_where(|k| matches!(k, TaskKind::ChannelFetch(ChannelFetchKind::Lyrics { .. })));
-        self.inner.scheduler.submit(
-            TaskKind::ChannelFetch(ChannelFetchKind::Lyrics {
-                song_id: song.id.clone(),
-            }),
-            Priority::User,
-        );
+        self.on_play_start(st, origin, actor);
         self.save_session(st);
         playback::start_current(self, song, slot);
     }
 
-    /// 普通起播和 gapless 轮转共用同一条目的来源。打开媒体后补齐实际音频来源。
-    pub(crate) fn record_play_start(
-        &self,
-        st: &State,
-        song: &Song,
-        origin: PlayOrigin,
-        actor: Actor,
-    ) {
+    /// 普通起播和无缝轮转都在实例成为当前曲时记账并读取歌词。
+    pub(crate) fn on_play_start(&self, st: &State, origin: PlayOrigin, actor: Actor) {
+        let (Some(song), Some(slot)) = (&st.current_song, &st.current_slot) else {
+            return;
+        };
         if let Some(pending) = pending_from_start(
             song.clone(),
             stats_play_mode(st.play_mode),
@@ -148,6 +133,46 @@ impl PlayerCore {
         ) {
             self.inner.stats.play_started(pending);
         }
+        if let (Some(info), Some(origin)) = (&st.media_info, st.play_origin) {
+            self.enrich_from_media_info(info, origin);
+        }
+        self.load_lyrics(slot);
+    }
+
+    fn load_lyrics(&self, slot: &PlaybackSlot) {
+        let instance_id = slot.instance_id;
+        let song_id = slot.song_id.clone();
+        let cancellation = slot.cancellation.clone();
+        let player = self.clone();
+        tokio::spawn(async move {
+            let source = song_id.namespace();
+            let reads = player.library().reads();
+            let Some(channel) = reads.channel_for(source) else {
+                return;
+            };
+            let read = reads.run(
+                source,
+                ReadKind::Lyrics,
+                Some(song_id.qualified()),
+                ReadIntent::Foreground,
+                channel.lyrics(&song_id),
+            );
+            match cancellation.run_until_cancelled(read).await {
+                Some(Ok(lyrics)) => {
+                    player.with_state(|st| st.adopt_lyrics(instance_id, &song_id, lyrics));
+                }
+                Some(Err(error)) => {
+                    mineral_log::debug!(
+                        target: "player",
+                        song_id = %song_id.qualified(),
+                        instance_id = %instance_id,
+                        error = mineral_log::chain(&error),
+                        "读取歌词失败"
+                    );
+                }
+                None => {}
+            }
+        });
     }
 
     pub(crate) fn enrich_from_media_info(&self, info: &PlaybackMediaInfo, origin: PlaybackOrigin) {

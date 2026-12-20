@@ -3,9 +3,8 @@
 use mineral_client::operation::SubmitError;
 use mineral_model::{Album, ArtistId};
 use mineral_protocol::{
-    AdvanceSubscription, SubscriptionDemand, SubscriptionId, SubscriptionTopic,
+    AdvanceSubscription, ReadIntent, SubscriptionDemand, SubscriptionId, SubscriptionTopic,
 };
-use mineral_task::Priority;
 
 use crate::runtime::backend::Backend;
 use crate::runtime::state::AppState;
@@ -36,7 +35,7 @@ impl AppState {
         client: &dyn Backend,
         id: &ArtistId,
         batch: u64,
-        priority: Priority,
+        intent: ReadIntent,
     ) -> Result<(), SubmitError> {
         let listing = self
             .models
@@ -57,7 +56,7 @@ impl AppState {
             client.advance(AdvanceSubscription {
                 subscription,
                 demand: SubscriptionDemand::Next,
-                priority,
+                intent,
             })?;
             listing.albums.batch_requested(batch);
         }

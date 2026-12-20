@@ -3,7 +3,7 @@
 
 use mineral_channel_core::ArtistSections;
 use mineral_model::AlbumId;
-use mineral_task::SearchPayload;
+use mineral_protocol::SearchPayload;
 
 use crate::runtime::action::SelectionMove;
 use crate::runtime::marquee::Marquee;
@@ -210,7 +210,7 @@ mod tests {
     use futures_util::StreamExt;
     use mineral_channel_core::{PageResult, page_batches};
     use mineral_model::{SearchKind, SourceKind};
-    use mineral_task::SearchPayload;
+    use mineral_protocol::SearchPayload;
 
     use crate::test_support::endserenading;
 

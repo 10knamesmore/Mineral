@@ -1,5 +1,7 @@
 //! 分流 server 主动推送，并把数据与生命周期事件收敛进应用状态。
 
+use mineral_protocol::Event;
+
 use super::App;
 use crate::runtime::state::LibraryUpdate;
 
@@ -12,15 +14,15 @@ impl App {
         let mut library_update = LibraryUpdate::default();
         for event in self.client.drain_events() {
             match event {
-                mineral_protocol::Event::Task(task) => {
-                    self.state.apply_task(&task, &mut library_update);
+                Event::Library(event) => {
+                    self.state.apply_library(&event, &mut library_update);
                     // apply 落数据后，容器播放意图在此兑现；入队需要 client，state 碰不到。
-                    self.fulfill_pending_container(&task);
+                    self.fulfill_pending_container(&event);
                 }
-                mineral_protocol::Event::ServiceInfoChanged { info } => {
+                Event::ServiceInfoChanged { info } => {
                     self.apply_service_info(info);
                 }
-                mineral_protocol::Event::TrackFinished { song_id, reason } => {
+                Event::TrackFinished { song_id, reason } => {
                     self.state.apply_track_finished(&song_id, reason);
                 }
                 other => {

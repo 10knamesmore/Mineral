@@ -8,6 +8,10 @@ pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 /// channel 操作可能返回的错误。
 #[derive(Debug, Error)]
 pub enum Error {
+    /// 读取在完成前被取消，例如用户刷新了所属目录。
+    #[error("read cancelled")]
+    Cancelled,
+
     /// 网络层错误(连接失败、超时等)。
     #[error("network")]
     Network {

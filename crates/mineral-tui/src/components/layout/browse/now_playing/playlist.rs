@@ -130,7 +130,7 @@ mod tests {
     /// 该曲的终端图片，使 drill 进 tracks 后能直接命中。
     #[tokio::test]
     async fn playlist_detail_prewarms_entry_track_cover() -> color_eyre::Result<()> {
-        let (mut app, _tasks) = app_with_playlists_probed()?;
+        let (mut app, _client) = app_with_playlists_probed()?;
         app.state.resources.images.start_test_encoder();
         let pid = PlaylistId::new(SourceKind::NETEASE, "p1");
         let url = MediaUrl::remote("https://x.y/entry.jpg")?;

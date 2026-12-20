@@ -1,136 +1,76 @@
-//! playlist 写收敛 · library 快照 curate · toggle_favorite 聚合。
+//! 自建歌单写入、曲库快照变换和聚合收藏。
 
+use std::slice;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crate::persistence::ServerStore;
-use async_trait::async_trait;
-use mineral_channel_core::{ChannelCaps, CollectionStream, Error, MusicChannel, fresh_collection};
-use mineral_model::{CachePolicy, Lyrics, Playlist, PlaylistId, Song, SongId, SourceKind};
-use mineral_test::song;
+use color_eyre::eyre::{bail, eyre};
+use mineral_channel_core::MusicChannel;
+use mineral_channel_mineral::{MineralChannel, favorites_playlist_id};
+use mineral_model::{Playlist, PlaylistId, SongId, SourceKind};
+use mineral_protocol::{Event, LibraryEvent, PlaylistOp};
+use mineral_script::mlua::{Function, Lua};
+use mineral_script::{
+    ScriptHost, ScriptRuntime, ScriptSender, WatchdogConfig, install_daemon_api, registry,
+};
+use mineral_stats::{Actor, StatsStore};
+use mineral_test::mock::DetailChannel;
+use mineral_test::{song, with_name};
 use pretty_assertions::assert_eq;
+use rustc_hash::FxHashSet;
+use tokio::sync::{broadcast, mpsc};
+use tokio::time::{sleep, timeout};
+use tokio_util::sync::CancellationToken;
 
 use super::backends::RecordingChannel;
 use super::fixtures::{
     config_and_downloads, core_with_channels, core_with_events, core_with_events_stats,
     core_with_persist, test_core,
 };
-use crate::complete_playlist::CompletePlaylists;
+use crate::config::DaemonConfig;
 use crate::media_cache::MediaCache;
+use crate::persistence::ServerStore;
 use crate::player::PlayerCore;
+use crate::{ScriptParts, StatsRecorder, params_from_config};
 
-/// 从 hub 订阅端取走已推送的任务事件([`mineral_protocol::Event::Task`] 拆箱,
-/// 其余类别忽略)。订阅必须先于触发动作,broadcast 不补发历史。
-fn drain_hub_task_events(
-    rx: &mut tokio::sync::broadcast::Receiver<mineral_protocol::Event>,
-) -> Vec<mineral_task::TaskEvent> {
+fn drain_library_events(rx: &mut broadcast::Receiver<Event>) -> Vec<LibraryEvent> {
     let mut out = Vec::new();
     while let Ok(ev) = rx.try_recv() {
-        if let mineral_protocol::Event::Task(te) = ev {
-            out.push(*te);
+        if let Event::Library(event) = ev {
+            out.push(*event);
         }
     }
     out
 }
 
-/// 只支持建单/列单的写桩 channel(写收敛链路测试用)。
-struct WritableChannel;
-
-#[async_trait]
-impl MusicChannel for WritableChannel {
-    fn source(&self) -> SourceKind {
-        SourceKind::NETEASE
-    }
-
-    fn caps(&self) -> ChannelCaps {
-        ChannelCaps::builder()
-            .searchable(Vec::new())
-            .playlist_edit(true)
-            .artist_sections(mineral_channel_core::ArtistSections::new(vec![
-                mineral_channel_core::ArtistSectionKind::TopSongs,
-                mineral_channel_core::ArtistSectionKind::Albums,
-            ]))
-            .build()
-    }
-
-    async fn songs_detail(
-        &self,
-        _ids: &[SongId],
-        _cache: CachePolicy,
-    ) -> mineral_channel_core::Result<Vec<Song>> {
-        Err(Error::NotSupported)
-    }
-    async fn lyrics(&self, _id: &SongId) -> mineral_channel_core::Result<Lyrics> {
-        Err(Error::NotSupported)
-    }
-
-    async fn create_playlist(&self, name: &str) -> mineral_channel_core::Result<Playlist> {
-        Ok(Playlist::builder()
-            .id(PlaylistId::new(SourceKind::NETEASE, "created-1"))
-            .name(name.to_owned())
-            .build())
-    }
-
-    fn my_playlists(&self, _cache: CachePolicy) -> CollectionStream<'_, Playlist> {
-        fresh_collection(async {
-            Ok(vec![
-                Playlist::builder()
-                    .id(PlaylistId::new(SourceKind::NETEASE, "created-1"))
-                    .name(String::from("新歌单"))
-                    .build(),
-            ])
-        })
-    }
-}
-
-/// 写成功 → PlaylistWriteDone 转发给 client,且自动触发 MyPlaylists 重拉
-/// (缓存收敛走读管线,不直接改数据)。
+/// 保存队列后，操作回执和合并快照应指向同一张新歌单。
 #[tokio::test]
-async fn playlist_write_done_forwards_and_triggers_refetch() -> color_eyre::Result<()> {
-    let ch: Arc<dyn MusicChannel> = Arc::new(WritableChannel);
+async fn playlist_write_returns_id_and_triggers_refetch() -> color_eyre::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let persist = ServerStore::open(&dir.path().join("t.db")).await?;
+    let channel = MineralChannel::new(Arc::new(persist.clone()));
     let core = core_with_channels(
-        vec![ch],
-        ServerStore::disabled(),
+        vec![Arc::new(channel)],
+        persist,
         /*music_dir*/ None,
         MediaCache::disabled(),
     )?;
     let mut rx = core.notify().subscribe();
-    let h = core.inner.scheduler.submit(
-        mineral_task::TaskKind::PlaylistWrite(mineral_task::PlaylistWriteOp::Create {
-            source: SourceKind::NETEASE,
-            name: String::from("新歌单"),
-        }),
-        mineral_task::Priority::User,
-    );
-    assert_eq!(h.done().await, mineral_task::TaskOutcome::Ok);
-    core.consume_events_once();
-    let evs = drain_hub_task_events(&mut rx);
+    let op = PlaylistOp::SaveQueue {
+        name: String::from("新歌单"),
+    };
+    let id = core
+        .library()
+        .playlist_operation(op, || vec![song("42")])
+        .await?
+        .ok_or_else(|| eyre!("保存队列应返回新歌单 id"))?;
+    let snapshot = wait_snapshot(&mut rx).await?;
     assert!(
-        evs.iter().any(|e| matches!(
-            e,
-            mineral_task::TaskEvent::PlaylistWriteDone { error: None, .. }
-        )),
-        "写完结事件应转发给 client,got {evs:?}"
+        snapshot
+            .iter()
+            .any(|list| list.id == id && list.name == "新歌单"),
+        "写成功后应重拉并推合并快照"
     );
-
-    // 收敛重拉(MyPlaylists)由 consume 时提交,异步执行;逐源列表进聚合态,
-    // client 收到的是出口变换后的合并快照。轮询等它落地。
-    let mut found = false;
-    for _ in 0..100 {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-        core.consume_events_once();
-        if drain_hub_task_events(&mut rx).iter().any(|e| {
-            matches!(
-                e,
-                mineral_task::TaskEvent::LibrarySnapshot { playlists }
-                    if playlists.iter().any(|p| p.id.value() == "created-1")
-            )
-        }) {
-            found = true;
-            break;
-        }
-    }
-    assert!(found, "写成功后应触发 MyPlaylists 重拉并推合并快照");
     Ok(())
 }
 
@@ -142,23 +82,17 @@ fn named_playlist(id: &str, name: &str) -> Playlist {
         .build()
 }
 
-/// 轮询 consume + drain 直到收到一条 `LibrarySnapshot`,返回其载荷。
-/// `rx` 须在触发动作前订阅(broadcast 不补发历史)。
-async fn wait_snapshot(
-    core: &PlayerCore,
-    rx: &mut tokio::sync::broadcast::Receiver<mineral_protocol::Event>,
-) -> color_eyre::Result<Vec<Playlist>> {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while std::time::Instant::now() < deadline {
-        core.consume_events_once();
-        for ev in drain_hub_task_events(rx) {
-            if let mineral_task::TaskEvent::LibrarySnapshot { playlists } = ev {
+async fn wait_snapshot(rx: &mut broadcast::Receiver<Event>) -> color_eyre::Result<Vec<Playlist>> {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if let Event::Library(event) = rx.recv().await?
+                && let LibraryEvent::LibrarySnapshot { playlists } = *event
+            {
                 return Ok(playlists);
             }
         }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    color_eyre::eyre::bail!("超时未收到 LibrarySnapshot");
+    })
+    .await?
 }
 
 /// 组装带 curate registry 函数的 core(模拟 config 管线摘取结果):
@@ -167,29 +101,25 @@ fn core_with_curate(
     per_source: &[(&str, &str)],
     merged: Option<&str>,
     playlists: Vec<Playlist>,
-) -> color_eyre::Result<(PlayerCore, mineral_script::ScriptRuntime)> {
-    use mineral_script::{ScriptHost, ScriptRuntime, ScriptSender, install_daemon_api};
-    let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (push_tx, _push_rx) = tokio::sync::mpsc::unbounded_channel();
+) -> color_eyre::Result<(PlayerCore, ScriptRuntime)> {
+    let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+    let (push_tx, _push_rx) = mpsc::unbounded_channel();
     let host = ScriptHost::new(cmd_tx, push_tx);
-    let lua = mineral_script::mlua::Lua::new();
+    let lua = Lua::new();
     install_daemon_api(&lua, &host)?;
     let fns = lua.create_table()?;
     for (source, src) in per_source {
-        fns.set(
-            *source,
-            lua.load(*src).eval::<mineral_script::mlua::Function>()?,
-        )?;
+        fns.set(*source, lua.load(*src).eval::<Function>()?)?;
     }
-    lua.set_named_registry_value(mineral_script::registry::CURATE_PLAYLISTS_SOURCE_FNS, fns)?;
+    lua.set_named_registry_value(registry::CURATE_PLAYLISTS_SOURCE_FNS, fns)?;
     if let Some(src) = merged {
         lua.set_named_registry_value(
-            mineral_script::registry::CURATE_PLAYLISTS_MERGED_FN,
-            lua.load(src).eval::<mineral_script::mlua::Function>()?,
+            registry::CURATE_PLAYLISTS_MERGED_FN,
+            lua.load(src).eval::<Function>()?,
         )?;
     }
     let sender = ScriptSender::detached();
-    let watchdog = mineral_script::WatchdogConfig::builder()
+    let watchdog = WatchdogConfig::builder()
         .instruction_interval(10_000)
         .soft_wall(Duration::from_millis(200))
         .hard_wall(Duration::from_secs(1))
@@ -203,7 +133,7 @@ fn core_with_curate(
         ServerStore::disabled(),
         /*music_dir*/ None,
         MediaCache::disabled(),
-        tokio::sync::broadcast::channel(/*capacity*/ 8).0,
+        broadcast::channel(/*capacity*/ 8).0,
         Some(sender),
     )?;
     Ok((core, runtime))
@@ -225,8 +155,8 @@ async fn library_snapshot_identity_without_script() -> color_eyre::Result<()> {
         MediaCache::disabled(),
     )?;
     let mut rx = core.notify().subscribe();
-    core.submit_my_playlists(SourceKind::NETEASE);
-    let snapshot = wait_snapshot(&core, &mut rx).await?;
+    core.library().load_library();
+    let snapshot = wait_snapshot(&mut rx).await?;
     let names = snapshot
         .iter()
         .map(|p| p.name.as_str())
@@ -261,8 +191,8 @@ async fn library_snapshot_applies_curate_functions() -> color_eyre::Result<()> {
         ],
     )?;
     let mut rx = core.notify().subscribe();
-    core.submit_my_playlists(SourceKind::NETEASE);
-    let snapshot = wait_snapshot(&core, &mut rx).await?;
+    core.library().load_library();
+    let snapshot = wait_snapshot(&mut rx).await?;
     let names = snapshot
         .iter()
         .map(|p| p.name.as_str())
@@ -278,11 +208,11 @@ async fn library_snapshot_applies_curate_functions() -> color_eyre::Result<()> {
 /// 拉取失败(NotSupported)也给结论:空贡献快照照常推,初始完备不卡死。
 #[tokio::test(flavor = "multi_thread")]
 async fn library_failure_concludes_with_empty_snapshot() -> color_eyre::Result<()> {
-    // RecordingChannel playlists: None → my_playlists NotSupported → 任务 Failed。
+    // RecordingChannel 未配置歌单，my_playlists 返回 NotSupported。
     let core = test_core()?;
     let mut rx = core.notify().subscribe();
-    core.submit_my_playlists(SourceKind::NETEASE);
-    let snapshot = wait_snapshot(&core, &mut rx).await?;
+    core.library().load_library();
+    let snapshot = wait_snapshot(&mut rx).await?;
     assert!(snapshot.is_empty(), "失败源空贡献,快照为空但必须到达");
     Ok(())
 }
@@ -291,11 +221,10 @@ async fn library_failure_concludes_with_empty_snapshot() -> color_eyre::Result<(
 /// (daemon.lua 顶层查询;快照与 client 同为出口变换结果)。
 #[tokio::test(flavor = "multi_thread")]
 async fn library_playlists_query_parks_until_complete() -> color_eyre::Result<()> {
-    use mineral_script::{ScriptHost, install_daemon_api};
-    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (push_tx, push_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (push_tx, push_rx) = mpsc::unbounded_channel();
     let host = ScriptHost::new(cmd_tx.clone(), push_tx.clone());
-    let lua = mineral_script::mlua::Lua::new();
+    let lua = Lua::new();
     install_daemon_api(&lua, &host)?;
     // 顶层调用:此刻聚合态必然未完备 → daemon 侧停靠。
     lua.load(
@@ -308,10 +237,9 @@ async fn library_playlists_query_parks_until_complete() -> color_eyre::Result<()
             "#,
     )
     .exec()?;
-    let parts =
-        crate::script_bridge::ScriptParts::new(Some(lua), host, cmd_tx, cmd_rx, push_tx, push_rx);
+    let parts = ScriptParts::new(Some(lua), host, cmd_tx, cmd_rx, push_tx, push_rx);
     let sender = parts.sender().clone();
-    let watchdog = mineral_script::WatchdogConfig::builder()
+    let watchdog = WatchdogConfig::builder()
         .instruction_interval(10_000)
         .soft_wall(Duration::from_millis(200))
         .hard_wall(Duration::from_secs(1))
@@ -321,8 +249,8 @@ async fn library_playlists_query_parks_until_complete() -> color_eyre::Result<()
         playlists: Some(vec![named_playlist("p1", "日常")]),
     })];
     let (runtime, pumps) = parts.spawn_runtime(watchdog);
-    let _runtime = runtime.ok_or_else(|| color_eyre::eyre::eyre!("应有脚本线程"))?;
-    let (hub_tx, _hub_rx) = tokio::sync::broadcast::channel(/*capacity*/ 8);
+    let _runtime = runtime.ok_or_else(|| eyre!("应有脚本线程"))?;
+    let (hub_tx, _hub_rx) = broadcast::channel(/*capacity*/ 8);
     let core = core_with_events(
         channels,
         ServerStore::disabled(),
@@ -332,25 +260,17 @@ async fn library_playlists_query_parks_until_complete() -> color_eyre::Result<()
         Some(sender),
     )?;
     let (config, downloads) = config_and_downloads(&core)?;
-    let _reload = pumps.start(
-        core.clone(),
-        downloads,
-        CompletePlaylists::new(core.channels()),
-        config,
-        hub_tx,
-    );
-    core.submit_my_playlists(SourceKind::NETEASE);
-    // 测试 core 不跑 background loop,手动 tick 驱动事件消化。
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let _reload = pumps.start(core.clone(), downloads, config, hub_tx);
+    core.library().load_library();
+    let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        core.consume_events_once();
         if core.audio_snapshot().volume_pct == 37 {
             return Ok(());
         }
-        if std::time::Instant::now() > deadline {
-            color_eyre::eyre::bail!("超时:停靠 query 未将完整快照交给脚本回调");
+        if Instant::now() > deadline {
+            bail!("超时:停靠 query 未将完整快照交给脚本回调");
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        sleep(Duration::from_millis(10)).await;
     }
 }
 
@@ -369,9 +289,7 @@ async fn toggle_favorite_persists_locally_even_when_remote_unsupported() -> colo
     assert!(!scope.is_loved(&id).await?, "初始未收藏");
 
     let mut rx = core.notify().subscribe();
-    let new = core
-        .toggle_favorite(&track, mineral_stats::Actor::User)
-        .await?;
+    let new = core.library().toggle_favorite(&track, Actor::User).await?;
     assert!(new, "toggle 返回新态 true");
     assert!(
         scope.is_loved(&id).await?,
@@ -383,32 +301,26 @@ async fn toggle_favorite_persists_locally_even_when_remote_unsupported() -> colo
         "toggle 应顺手 upsert_meta"
     );
     // toggle 后推 canonical(供装饰自愈,不只靠 client 乐观翻转)。
-    let events = drain_hub_task_events(&mut rx);
+    let events = drain_library_events(&mut rx);
     let pushed = events
         .iter()
         .rev()
         .find_map(|e| match e {
-            mineral_task::TaskEvent::LikedSongIdsFetched { source, ids }
-                if *source == SourceKind::NETEASE =>
-            {
+            LibraryEvent::LikedSongIdsFetched { source, ids } if *source == SourceKind::NETEASE => {
                 Some(ids)
             }
             _ => None,
         })
-        .ok_or_else(|| color_eyre::eyre::eyre!("toggle 后应推 canonical favorited 集"))?;
+        .ok_or_else(|| eyre!("toggle 后应推 canonical favorited 集"))?;
     assert!(pushed.contains(&id), "推的 canonical 应含刚收藏的歌");
 
-    let new2 = core
-        .toggle_favorite(&track, mineral_stats::Actor::User)
-        .await?;
+    let new2 = core.library().toggle_favorite(&track, Actor::User).await?;
     assert!(!new2, "再 toggle 回 false");
     assert!(!scope.is_loved(&id).await?, "本地 persist 已取消");
     Ok(())
 }
 
-/// toggle 后聚合收藏歌单(mineral 源)被重合成并重推:曲目集合走 `PlaylistDetailFetched`
-/// (正在看聚合歌单的 client 实时增删),sidebar 计数走 client **认得**的 `LibrarySnapshot`
-/// (经 library_concluded 出口管线,而非被 client no-op 丢弃的 `PlaylistsFetched`)。
+/// 收藏变化后，详情和目录快照分别更新聚合歌单的曲目和计数。
 /// 自建歌单保留在列表中，但不重推其曲目详情。
 #[tokio::test(flavor = "multi_thread")]
 async fn toggle_favorite_repushes_aggregate_playlist() -> color_eyre::Result<()> {
@@ -416,13 +328,11 @@ async fn toggle_favorite_repushes_aggregate_playlist() -> color_eyre::Result<()>
     let persist = ServerStore::open(&dir.path().join("t.db")).await?;
     let track = song("agg1");
     let saved_id = persist
-        .create_user_playlist("Saved", std::slice::from_ref(&track))
+        .create_user_playlist("Saved", slice::from_ref(&track))
         .await?;
     let channels: Vec<Arc<dyn MusicChannel>> = vec![
         Arc::new(RecordingChannel::default()),
-        Arc::new(mineral_channel_mineral::MineralChannel::new(Arc::new(
-            persist.clone(),
-        ))),
+        Arc::new(MineralChannel::new(Arc::new(persist.clone()))),
     ];
     let core = core_with_channels(
         channels,
@@ -431,37 +341,18 @@ async fn toggle_favorite_repushes_aggregate_playlist() -> color_eyre::Result<()>
         MediaCache::disabled(),
     )?;
     let mut rx = core.notify().subscribe();
-    core.toggle_favorite(&track, mineral_stats::Actor::User)
-        .await?;
-
-    // detail 同步推;LibrarySnapshot 经 library_concluded 出口管线异步落地——轮询累积到它为止
-    // (不能只 drain 一次:snapshot 可能尚未产出,或与首次 drain 竞争被吞)。
-    let mut events = drain_hub_task_events(&mut rx);
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !events
-        .iter()
-        .any(|e| matches!(e, mineral_task::TaskEvent::LibrarySnapshot { .. }))
-    {
-        if std::time::Instant::now() >= deadline {
-            color_eyre::eyre::bail!("超时未收到聚合 LibrarySnapshot");
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-        core.consume_events_once();
-        events.extend(drain_hub_task_events(&mut rx));
-    }
-
-    let favorites_id = mineral_channel_mineral::favorites_playlist_id();
+    core.library().toggle_favorite(&track, Actor::User).await?;
+    let events = drain_library_events(&mut rx);
+    let favorites_id = favorites_playlist_id();
     let details = events
         .iter()
         .filter_map(|e| match e {
-            mineral_task::TaskEvent::PlaylistDetailFetched { id, detail, .. } => {
-                Some((id, &detail.playlist))
-            }
+            LibraryEvent::PlaylistDetailFetched { id, detail, .. } => Some((id, &detail.playlist)),
             _ => None,
         })
         .collect::<Vec<_>>();
     let [(id, detail)] = details.as_slice() else {
-        color_eyre::eyre::bail!("应只推送聚合收藏歌单的详情，实际收到 {} 条", details.len());
+        bail!("应只推送聚合收藏歌单的详情，实际收到 {} 条", details.len());
     };
     assert_eq!(*id, &favorites_id);
     assert_eq!(detail.entries.len(), 1);
@@ -471,20 +362,18 @@ async fn toggle_favorite_repushes_aggregate_playlist() -> color_eyre::Result<()>
         "聚合曲目保留原源 id"
     );
 
-    // sidebar 只消费 LibrarySnapshot,因此聚合歌单的 track_count 必须在该快照中跟随收藏数;
-    // 原始 PlaylistsFetched 不会更新 sidebar。
     let snapshot = events
         .iter()
         .rev()
         .find_map(|e| match e {
-            mineral_task::TaskEvent::LibrarySnapshot { playlists } => Some(playlists),
+            LibraryEvent::LibrarySnapshot { playlists } => Some(playlists),
             _ => None,
         })
-        .ok_or_else(|| color_eyre::eyre::eyre!("toggle 后应产出 LibrarySnapshot"))?;
+        .ok_or_else(|| eyre!("toggle 后应产出 LibrarySnapshot"))?;
     let fav = snapshot
         .iter()
         .find(|p| p.id == favorites_id)
-        .ok_or_else(|| color_eyre::eyre::eyre!("快照应含 mineral 聚合歌单"))?;
+        .ok_or_else(|| eyre!("快照应含 mineral 聚合歌单"))?;
     assert_eq!(fav.track_count, 1, "sidebar 计数跟随收藏数");
     assert!(snapshot.iter().any(|p| p.id == saved_id));
     Ok(())
@@ -496,33 +385,31 @@ async fn toggle_favorite_repushes_aggregate_playlist() -> color_eyre::Result<()>
 async fn set_favorite_same_state_is_event_idempotent() -> color_eyre::Result<()> {
     let dir = tempfile::tempdir()?;
     let persist = ServerStore::open(&dir.path().join("t.db")).await?;
-    let stats = mineral_stats::StatsStore::open(&dir.path().join("stats.db")).await?;
-    let params = crate::params_from_config(crate::config::DaemonConfig::defaults()?.stats());
-    let (recorder, _actor) = crate::StatsRecorder::spawn(stats.clone(), params);
+    let stats = StatsStore::open(&dir.path().join("stats.db")).await?;
+    let params = params_from_config(DaemonConfig::defaults()?.stats());
+    let (recorder, _actor) = StatsRecorder::spawn(stats.clone(), params);
     let channel: Arc<dyn MusicChannel> = Arc::new(RecordingChannel::default());
     let core = core_with_events_stats(
         vec![channel],
         persist,
         /*music_dir*/ None,
         MediaCache::disabled(),
-        tokio::sync::broadcast::channel(/*capacity*/ 8).0,
+        broadcast::channel(/*capacity*/ 8).0,
         /*script*/ None,
         recorder.clone(),
     )?;
     let id = SongId::new(SourceKind::NETEASE, "same-state");
     let mut rx = core.notify().subscribe();
 
-    core.set_favorite(&id, /*loved*/ true, mineral_stats::Actor::User)
-        .await?;
-    core.set_favorite(&id, /*loved*/ true, mineral_stats::Actor::User)
-        .await?;
+    core.library().set_favorite(&id, true, Actor::User).await?;
+    core.library().set_favorite(&id, true, Actor::User).await?;
 
-    let pushes = drain_hub_task_events(&mut rx)
+    let pushes = drain_library_events(&mut rx)
         .into_iter()
         .filter(|event| {
             matches!(
                 event,
-                mineral_task::TaskEvent::LikedSongIdsFetched { source, .. }
+                LibraryEvent::LikedSongIdsFetched { source, .. }
                     if *source == SourceKind::NETEASE
             )
         })
@@ -546,18 +433,13 @@ async fn set_favorite_same_state_is_event_idempotent() -> color_eyre::Result<()>
 /// 任务向其源 channel 拉 detail 回填,聚合视图才能离线重建它(sync / script 共用这条后台任务)。
 #[tokio::test(flavor = "multi_thread")]
 async fn set_favorite_backfills_missing_meta() -> color_eyre::Result<()> {
-    use mineral_test::mock::DetailChannel;
-    use mineral_test::with_name;
-
     let dir = tempfile::tempdir()?;
     let persist = ServerStore::open(&dir.path().join("t.db")).await?;
     let id = SongId::new(SourceKind::NETEASE, "lua1");
     let full = with_name(song("lua1"), "From Detail");
     let channels: Vec<Arc<dyn MusicChannel>> = vec![
         Arc::new(DetailChannel::new(SourceKind::NETEASE, vec![full])),
-        Arc::new(mineral_channel_mineral::MineralChannel::new(Arc::new(
-            persist.clone(),
-        ))),
+        Arc::new(MineralChannel::new(Arc::new(persist.clone()))),
     ];
     let core = core_with_channels(
         channels,
@@ -569,19 +451,18 @@ async fn set_favorite_backfills_missing_meta() -> color_eyre::Result<()> {
     let scope = persist.scope(SourceKind::NETEASE);
     assert!(scope.get_meta(&id).await?.is_none(), "初始无 meta");
 
-    core.set_favorite(&id, /*loved*/ true, mineral_stats::Actor::User)
-        .await?;
+    core.library().set_favorite(&id, true, Actor::User).await?;
 
     // 补 meta 是后台单飞任务(异步 spawn),轮询到它把 meta 写进 persist。
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(5);
     let meta = loop {
         if let Some(meta) = scope.get_meta(&id).await? {
             break meta;
         }
-        if std::time::Instant::now() >= deadline {
-            color_eyre::eyre::bail!("后台补 meta 超时未写入");
+        if Instant::now() >= deadline {
+            bail!("后台补 meta 超时未写入");
         }
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        sleep(Duration::from_millis(5)).await;
     };
     assert_eq!(meta.name, "From Detail", "补的是 channel detail 返回的歌名");
     Ok(())
@@ -591,9 +472,6 @@ async fn set_favorite_backfills_missing_meta() -> color_eyre::Result<()> {
 /// 歌都经**各自** channel 的 songs_detail 补上(单飞一个 worker 覆盖多源,无源特判)。
 #[tokio::test(flavor = "multi_thread")]
 async fn meta_backfill_covers_all_sources() -> color_eyre::Result<()> {
-    use mineral_test::mock::DetailChannel;
-    use mineral_test::with_name;
-
     let dir = tempfile::tempdir()?;
     let persist = ServerStore::open(&dir.path().join("t.db")).await?;
     let n_id = SongId::new(SourceKind::NETEASE, "n1");
@@ -604,9 +482,7 @@ async fn meta_backfill_covers_all_sources() -> color_eyre::Result<()> {
     let channels: Vec<Arc<dyn MusicChannel>> = vec![
         Arc::new(DetailChannel::new(SourceKind::NETEASE, vec![n_full])),
         Arc::new(DetailChannel::new(SourceKind::BILIBILI, vec![b_full])),
-        Arc::new(mineral_channel_mineral::MineralChannel::new(Arc::new(
-            persist.clone(),
-        ))),
+        Arc::new(MineralChannel::new(Arc::new(persist.clone()))),
     ];
     let core = core_with_channels(
         channels,
@@ -625,20 +501,20 @@ async fn meta_backfill_covers_all_sources() -> color_eyre::Result<()> {
         .set_loved(&b_id, true)
         .await?;
 
-    core.spawn_meta_backfill();
+    core.library().spawn_meta_backfill();
 
     // 轮询到两源的 meta 都被后台任务补上。
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let n = persist.scope(SourceKind::NETEASE).get_meta(&n_id).await?;
         let b = persist.scope(SourceKind::BILIBILI).get_meta(&b_id).await?;
         if n.is_some() && b.is_some() {
             break;
         }
-        if std::time::Instant::now() >= deadline {
-            color_eyre::eyre::bail!("后台补 meta 超时:两源未都补上");
+        if Instant::now() >= deadline {
+            bail!("后台补 meta 超时:两源未都补上");
         }
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        sleep(Duration::from_millis(5)).await;
     }
     Ok(())
 }
@@ -650,16 +526,16 @@ async fn meta_backfill_covers_all_sources() -> color_eyre::Result<()> {
 async fn sync_favorites_imports_remote_add_only_and_emits() -> color_eyre::Result<()> {
     let dir = tempfile::tempdir()?;
     let persist = ServerStore::open(&dir.path().join("t.db")).await?;
-    let stats = mineral_stats::StatsStore::open(&dir.path().join("stats.db")).await?;
-    let params = crate::params_from_config(crate::config::DaemonConfig::defaults()?.stats());
-    let (recorder, _actor) = crate::StatsRecorder::spawn(stats.clone(), params);
+    let stats = StatsStore::open(&dir.path().join("stats.db")).await?;
+    let params = params_from_config(DaemonConfig::defaults()?.stats());
+    let (recorder, _actor) = StatsRecorder::spawn(stats.clone(), params);
     let local_only = SongId::new(SourceKind::NETEASE, "B");
     persist
         .scope(SourceKind::NETEASE)
         .set_loved(&local_only, /*loved*/ true)
         .await?;
     let remote_only = SongId::new(SourceKind::NETEASE, "A");
-    let remote: rustc_hash::FxHashSet<SongId> = [remote_only.clone()].into_iter().collect();
+    let remote = FxHashSet::from_iter([remote_only.clone()]);
     let channel: Arc<dyn MusicChannel> = Arc::new(RecordingChannel {
         liked_ids: Some(remote),
         playlists: None,
@@ -669,32 +545,35 @@ async fn sync_favorites_imports_remote_add_only_and_emits() -> color_eyre::Resul
         persist.clone(),
         /*music_dir*/ None,
         MediaCache::disabled(),
-        tokio::sync::broadcast::channel(/*capacity*/ 8).0,
+        broadcast::channel(/*capacity*/ 8).0,
         /*script*/ None,
         recorder.clone(),
     )?;
     let mut rx = core.notify().subscribe();
-    core.sync_favorites(channel.as_ref()).await;
-    core.sync_favorites(channel.as_ref()).await;
+    let generation = CancellationToken::new();
+    core.library()
+        .sync_favorites(channel.as_ref(), &generation)
+        .await;
+    core.library()
+        .sync_favorites(channel.as_ref(), &generation)
+        .await;
 
     let ids = persist.scope(SourceKind::NETEASE).loved_ids().await?;
     assert!(ids.contains(&remote_only), "远端 A 应导入本地");
     assert!(ids.contains(&local_only), "本地独有 B 不被删(本地为准)");
     assert_eq!(ids.len(), 2, "persist 应为 A ∪ B");
 
-    let events = drain_hub_task_events(&mut rx);
+    let events = drain_library_events(&mut rx);
     let last = events
         .iter()
         .rev()
         .find_map(|e| match e {
-            mineral_task::TaskEvent::LikedSongIdsFetched { source, ids }
-                if *source == SourceKind::NETEASE =>
-            {
+            LibraryEvent::LikedSongIdsFetched { source, ids } if *source == SourceKind::NETEASE => {
                 Some(ids)
             }
             _ => None,
         })
-        .ok_or_else(|| color_eyre::eyre::eyre!("应向 client 推 canonical favorited 集"))?;
+        .ok_or_else(|| eyre!("应向 client 推 canonical favorited 集"))?;
     assert!(
         last.contains(&remote_only) && last.contains(&local_only),
         "推给 client 的应是 persist canonical 集(A ∪ B)"

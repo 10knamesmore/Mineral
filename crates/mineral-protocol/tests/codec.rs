@@ -2,14 +2,17 @@
 
 use color_eyre::eyre::eyre;
 use mineral_common::revision::Revision;
-use mineral_model::{AudioBackend, AudioSnapshot, BitRate, Bps, PlaylistId, SongId, SourceKind};
+use mineral_model::{
+    AlbumId, ArtistId, AudioBackend, AudioSnapshot, BitRate, Bps, CollectionCategory, LyricLine,
+    Lyrics, PlaylistId, RefreshScope, SearchKind, SongId, SourceKind,
+};
 use mineral_protocol::{
     AdvanceKind, CurrentSync, DownloadId, DownloadOrigin, DownloadStatus, DownloadSummary,
     DownloadTarget, DownloadWave, FailureKind, OperationFailure, PlayMode, PlayerSync,
-    PlayerVersions, Request, Response, SongDownloadView, SongStatsWire, StoreValue, framed, recv,
+    PlayerVersions, PlaylistOp, Request, Response, SessionMessage, SongDownloadView, SongStatsWire,
+    StoreValue, SubscribeRequest, Subscription, SubscriptionId, SubscriptionTopic, framed, recv,
     send,
 };
-use mineral_task::{ChannelFetchKind, Priority, TaskKind};
 use mineral_test::song;
 use pretty_assertions::assert_eq;
 use tokio::io::duplex;
@@ -79,25 +82,14 @@ async fn resp_round_trips(resp: Response) -> color_eyre::Result<()> {
 }
 
 #[tokio::test]
-async fn round_trip_request_submit_task() -> color_eyre::Result<()> {
-    let (a, b) = duplex(64 * 1024);
-    let mut sender = framed(a);
-    let mut receiver = framed(b);
-
-    let kind = TaskKind::ChannelFetch(ChannelFetchKind::Lyrics {
-        song_id: SongId::new(SourceKind::NETEASE, "12345"),
-    });
-    let req = Request::SubmitTask(kind.clone(), Priority::User);
-    json_round_trips(&req)?;
-    send(&mut sender, &req).await?;
-    let got: Request = recv(&mut receiver)
-        .await?
-        .ok_or_else(|| eyre!("frame missing"))?;
-    if let Request::SubmitTask(k, p) = got {
-        assert_eq!(k, kind);
-        assert_eq!(p, Priority::User);
-    } else {
-        return Err(eyre!("unexpected variant: {got:?}"));
+async fn round_trip_request_refresh_collections() -> color_eyre::Result<()> {
+    for scope in [
+        RefreshScope::Collections(CollectionCategory::Playlists),
+        RefreshScope::Collections(CollectionCategory::Albums),
+        RefreshScope::Playlist(PlaylistId::new(SourceKind::NETEASE, "123")),
+        RefreshScope::Album(AlbumId::new(SourceKind::NETEASE, "456")),
+    ] {
+        req_round_trips(Request::RefreshCollections(scope)).await?;
     }
     Ok(())
 }
@@ -265,8 +257,10 @@ async fn round_trip_player_sync_rich() -> color_eyre::Result<()> {
             current_song: Some(song("b")),
             direct_media: None,
             media_info: None,
-            current_lyrics: None,
-            current_lyrics_song_id: None,
+            current_lyrics: Some(Lyrics {
+                lines: vec![LyricLine::timed(1_250, "歌词")],
+            }),
+            current_lyrics_song_id: Some(SongId::new(SourceKind::NETEASE, "b")),
             // 包络随 current 段上线:points 字节与算法版本不变形。
             current_envelope: Some(mineral_model::Envelope {
                 points: vec![0, 128, 255],
@@ -365,26 +359,32 @@ mod proptests {
     }
 }
 
-/// 搜索任务 / 歌单写操作 / 队列插播 / caps 请求的 round-trip
-/// (新消息覆盖:bincode 位置式编码,字段增减会在这里炸出来)。
+/// 搜索与详情订阅、歌单写操作、队列插播和来源能力的双 codec 往返。
 #[tokio::test]
 async fn round_trip_search_write_queue_caps() -> color_eyre::Result<()> {
-    req_round_trips(Request::SubmitTask(
-        TaskKind::ChannelFetch(ChannelFetchKind::Search {
+    for topic in [
+        SubscriptionTopic::Search {
             source: SourceKind::NETEASE,
-            kind: mineral_model::SearchKind::Artist,
+            kind: SearchKind::Artist,
             query: String::from("海阔天空"),
-        }),
-        Priority::User,
-    ))
-    .await?;
-    req_round_trips(Request::SubmitTask(
-        TaskKind::PlaylistWrite(mineral_task::PlaylistWriteOp::AddSongs {
-            id: PlaylistId::new(SourceKind::NETEASE, "123"),
-            songs: vec![SongId::new(SourceKind::NETEASE, "186016")],
-        }),
-        Priority::User,
-    ))
+        },
+        SubscriptionTopic::Events(Subscription::Library),
+        SubscriptionTopic::Album(AlbumId::new(SourceKind::NETEASE, "456")),
+        SubscriptionTopic::Artist(ArtistId::new(SourceKind::NETEASE, "789")),
+    ] {
+        value_round_trips(SessionMessage::Subscribe(SubscribeRequest {
+            id: SubscriptionId::new(7),
+            topic,
+            known_player: None,
+        }))
+        .await?;
+    }
+    req_round_trips(Request::Playlist {
+        op: PlaylistOp::Rename {
+            id: PlaylistId::new(SourceKind::MINERAL, "123"),
+            name: "通勤".to_owned(),
+        },
+    })
     .await?;
     req_round_trips(Request::QueueInsertNext {
         songs: vec![song("ins1"), song("ins2"), song("ins1")],
@@ -402,11 +402,7 @@ async fn round_trip_search_write_queue_caps() -> color_eyre::Result<()> {
     resp_round_trips(Response::ChannelCaps(vec![(
         SourceKind::NETEASE,
         mineral_channel_core::ChannelCaps::builder()
-            .searchable(vec![
-                mineral_model::SearchKind::Song,
-                mineral_model::SearchKind::Artist,
-            ])
-            .playlist_edit(true)
+            .searchable(vec![SearchKind::Song, SearchKind::Artist])
             .artist_sections(mineral_channel_core::ArtistSections::new(vec![
                 mineral_channel_core::ArtistSectionKind::TopSongs,
                 mineral_channel_core::ArtistSectionKind::Albums,

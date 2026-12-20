@@ -3,7 +3,7 @@
 use mineral_model::{
     Album, AlbumId, Artist, ArtistId, PlaylistEntry, PlaylistId, SearchKind, SourceKind,
 };
-use mineral_task::SearchPayload;
+use mineral_protocol::SearchPayload;
 use rustc_hash::FxHashSet;
 
 use super::{DetailFetch, DetailFrame, KindResults, SearchPage};
@@ -124,6 +124,10 @@ impl SearchPage {
         });
     }
 
+    pub(crate) fn fail_detail(&mut self, fetch: &DetailFetch) {
+        self.update_frames(fetch, DetailFrame::mark_failed);
+    }
+
     pub(crate) fn apply_playlist_entries(
         &mut self,
         id: &PlaylistId,
@@ -151,6 +155,7 @@ impl SearchPage {
 #[cfg(test)]
 mod tests {
     use mineral_model::{SearchKind, SourceKind};
+    use mineral_protocol::{LibraryEvent, SearchPayload};
 
     use super::super::detail::DetailData;
     use super::AppState;
@@ -168,7 +173,6 @@ mod tests {
             SourceKind::NETEASE,
             ChannelCaps::builder()
                 .searchable(vec![SearchKind::Song, SearchKind::Album])
-                .playlist_edit(false)
                 .artist_sections(mineral_channel_core::ArtistSections::new(vec![
                     mineral_channel_core::ArtistSectionKind::TopSongs,
                     mineral_channel_core::ArtistSectionKind::Albums,
@@ -199,7 +203,6 @@ mod tests {
                     SearchKind::Artist,
                     SearchKind::Playlist,
                 ])
-                .playlist_edit(false)
                 .artist_sections(mineral_channel_core::ArtistSections::new(vec![
                     mineral_channel_core::ArtistSectionKind::TopSongs,
                     mineral_channel_core::ArtistSectionKind::Albums,
@@ -254,13 +257,12 @@ mod tests {
     #[test]
     fn artist_search_page_preserves_detail_navigation() -> color_eyre::Result<()> {
         use crate::test_support::artist_albums;
-        use mineral_task::{SearchPayload, TaskEvent};
 
         use crate::runtime::state::{ArtistSection, EntityRef};
 
         for switch_kind in [false, true] {
             let mut state = state_searching("q", SearchKind::Artist)?;
-            state.apply(&TaskEvent::SearchResults {
+            state.apply(&LibraryEvent::SearchResults {
                 source: SourceKind::NETEASE,
                 kind: SearchKind::Artist,
                 query: "q".to_owned(),
@@ -299,7 +301,7 @@ mod tests {
             if switch_kind {
                 state.ui.channel_search.select_kind(SearchKind::Album);
             }
-            state.apply(&TaskEvent::SearchResults {
+            state.apply(&LibraryEvent::SearchResults {
                 source: SourceKind::NETEASE,
                 kind: SearchKind::Artist,
                 query: "q".to_owned(),
@@ -351,7 +353,6 @@ mod tests {
     fn album_only_source_initializes_first_and_later_artist_frames() -> color_eyre::Result<()> {
         use mineral_channel_core::{ArtistSectionKind, ArtistSections, ChannelCaps};
         use mineral_model::{Artist, ArtistId};
-        use mineral_task::{SearchPayload, TaskEvent};
 
         use crate::runtime::state::{ArtistSection, EntityRef};
 
@@ -360,7 +361,6 @@ mod tests {
             SourceKind::BILIBILI,
             ChannelCaps::builder()
                 .searchable(vec![SearchKind::Artist])
-                .playlist_edit(false)
                 .artist_sections(ArtistSections::new(vec![ArtistSectionKind::Albums]))
                 .build(),
         );
@@ -393,7 +393,7 @@ mod tests {
                     .batch_requested(SearchKind::Artist, 1);
             }
             let id = ArtistId::new(SourceKind::BILIBILI, format!("uploader-{offset}"));
-            state.apply(&TaskEvent::SearchResults {
+            state.apply(&LibraryEvent::SearchResults {
                 source: SourceKind::BILIBILI,
                 kind: SearchKind::Artist,
                 query: "q".to_owned(),
@@ -427,12 +427,10 @@ mod tests {
     /// 成功回包更新切走的来源或类型；其他来源的同名原始 ID 不接收。
     #[test]
     fn album_response_reaches_retained_source_and_kind() -> color_eyre::Result<()> {
-        use mineral_task::{SearchPayload, TaskEvent};
-
         for switch_source in [false, true] {
             let mut s = state_searching("q", SearchKind::Album)?;
             let album = album_fixture("al1");
-            s.apply(&TaskEvent::SearchResults {
+            s.apply(&LibraryEvent::SearchResults {
                 source: SourceKind::NETEASE,
                 kind: SearchKind::Album,
                 query: "q".to_owned(),
@@ -472,7 +470,7 @@ mod tests {
             let mut detailed = album;
             detailed.tracks =
                 mineral_model::AlbumTrack::enumerate(crate::test_support::endserenading(3));
-            s.apply(&TaskEvent::AlbumDetailFetched {
+            s.apply(&LibraryEvent::AlbumDetailFetched {
                 fresh: true,
                 id: detailed.id.clone(),
                 album: Box::new(detailed.clone()),
@@ -503,13 +501,12 @@ mod tests {
     #[test]
     fn artist_responses_merge_while_frame_is_inactive() -> color_eyre::Result<()> {
         use crate::runtime::state::EntityRef;
-        use mineral_task::{SearchPayload, TaskEvent};
 
         for albums_first in [false, true] {
             let mut s = state_searching("q", SearchKind::Artist)?;
             let mut artist = artist_fixture("ar1");
             let album = album_fixture("al1");
-            s.apply(&TaskEvent::SearchResults {
+            s.apply(&LibraryEvent::SearchResults {
                 source: SourceKind::NETEASE,
                 kind: SearchKind::Artist,
                 query: "q".to_owned(),
@@ -519,11 +516,11 @@ mod tests {
             });
             mark_detail_requested(&mut s)?;
             artist.songs = crate::test_support::endserenading(2);
-            let detail_event = TaskEvent::ArtistDetailFetched {
+            let detail_event = LibraryEvent::ArtistDetailFetched {
                 id: artist.id.clone(),
                 artist: Box::new(artist.clone()),
             };
-            let albums_event = TaskEvent::ArtistAlbumsFetched {
+            let albums_event = LibraryEvent::ArtistAlbumsFetched {
                 id: artist.id.clone(),
                 batch: 0,
                 albums: vec![album.clone()],
@@ -589,7 +586,6 @@ mod tests {
     #[test]
     fn repeated_album_response_preserves_retained_song_navigation() -> color_eyre::Result<()> {
         use mineral_model::{AlbumRef, AlbumTrack};
-        use mineral_task::{SearchPayload, TaskEvent};
 
         let mut s = state_searching("q", SearchKind::Song)?;
         let mut album = album_fixture("al1");
@@ -608,7 +604,7 @@ mod tests {
             .apply_page(SearchKind::Song, SearchPayload::Songs(vec![song]), 0, false);
         mark_detail_requested(&mut s)?;
         album.tracks = AlbumTrack::enumerate(songs);
-        s.apply(&TaskEvent::AlbumDetailFetched {
+        s.apply(&LibraryEvent::AlbumDetailFetched {
             fresh: true,
             id: album.id.clone(),
             album: Box::new(album.clone()),
@@ -636,7 +632,7 @@ mod tests {
             );
         mark_detail_requested(&mut s)?;
         album.description = "updated description".to_owned();
-        s.apply(&TaskEvent::AlbumDetailFetched {
+        s.apply(&LibraryEvent::AlbumDetailFetched {
             fresh: true,
             id: album.id.clone(),
             album: Box::new(album.clone()),
@@ -655,8 +651,6 @@ mod tests {
     /// 艺人帧重建后收到旧请求的单路数据，返回时仍能补拉缺失的那一路。
     #[test]
     fn rebuilt_artist_frame_with_partial_response_still_prefetches() -> color_eyre::Result<()> {
-        use mineral_task::{SearchPayload, TaskEvent};
-
         let mut s = state_searching("q", SearchKind::Artist)?;
         let artist = artist_fixture("ar1");
         s.ui.channel_search
@@ -669,7 +663,7 @@ mod tests {
                 false,
             );
         mark_detail_requested(&mut s)?;
-        let detail_event = TaskEvent::ArtistDetailFetched {
+        let detail_event = LibraryEvent::ArtistDetailFetched {
             id: artist.id.clone(),
             artist: Box::new(artist.clone()),
         };
@@ -681,7 +675,7 @@ mod tests {
         results.set_sel(1);
         results.set_sel(0);
         s.ui.channel_search.select_kind(SearchKind::Album);
-        s.apply(&TaskEvent::ArtistAlbumsFetched {
+        s.apply(&LibraryEvent::ArtistAlbumsFetched {
             id: artist.id.clone(),
             batch: 0,
             albums: vec![album_fixture("al1")],
@@ -725,14 +719,13 @@ mod tests {
     #[test]
     fn playlist_response_reaches_inactive_kind_and_library() -> color_eyre::Result<()> {
         use mineral_model::{Playlist, PlaylistEntry, PlaylistId};
-        use mineral_task::{SearchPayload, TaskEvent};
 
         let mut s = state_searching("q", SearchKind::Playlist)?;
         let mut playlist = Playlist::builder()
             .id(PlaylistId::new(SourceKind::NETEASE, "pl1"))
             .name("playlist".to_owned())
             .build();
-        s.apply(&TaskEvent::SearchResults {
+        s.apply(&LibraryEvent::SearchResults {
             source: SourceKind::NETEASE,
             kind: SearchKind::Playlist,
             query: "q".to_owned(),
@@ -743,7 +736,7 @@ mod tests {
         mark_detail_requested(&mut s)?;
         s.ui.channel_search.select_kind(SearchKind::Song);
         playlist.entries = PlaylistEntry::enumerate(crate::test_support::endserenading(2));
-        s.apply(&TaskEvent::PlaylistDetailFetched {
+        s.apply(&LibraryEvent::PlaylistDetailFetched {
             fresh: true,
             id: playlist.id.clone(),
             detail: Box::new(mineral_channel_core::PlaylistDetail::complete(
@@ -771,8 +764,6 @@ mod tests {
     /// 编辑中的新词不继承旧请求 loading，过期回包也不能恢复旧结果。
     #[test]
     fn editing_pending_query_stays_idle_after_stale_response() -> color_eyre::Result<()> {
-        use mineral_task::{SearchPayload, TaskEvent};
-
         for insert in [false, true] {
             let mut s = state_in_search("hello")?;
             s.ui.channel_search.mark_loading(SearchKind::Song);
@@ -791,7 +782,7 @@ mod tests {
                 !s.ui.channel_search.current_loading(),
                 "编辑未提交的词不显示 searching"
             );
-            s.apply(&TaskEvent::SearchResults {
+            s.apply(&LibraryEvent::SearchResults {
                 source: SourceKind::NETEASE,
                 kind: SearchKind::Song,
                 query: "hello".to_owned(),
@@ -824,10 +815,9 @@ mod tests {
     #[test]
     fn mismatched_album_songs_dropped() -> color_eyre::Result<()> {
         use mineral_model::AlbumId;
-        use mineral_task::{SearchPayload, TaskEvent};
 
         let mut s = state_searching("q", SearchKind::Album)?;
-        s.apply(&TaskEvent::SearchResults {
+        s.apply(&LibraryEvent::SearchResults {
             source: SourceKind::NETEASE,
             kind: SearchKind::Album,
             query: "q".to_owned(),
@@ -835,7 +825,7 @@ mod tests {
             payload: SearchPayload::Albums(vec![album_fixture("al1")]),
             complete: false,
         });
-        s.apply(&TaskEvent::AlbumDetailFetched {
+        s.apply(&LibraryEvent::AlbumDetailFetched {
             fresh: true,
             id: AlbumId::new(SourceKind::NETEASE, "OTHER"),
             album: Box::new(

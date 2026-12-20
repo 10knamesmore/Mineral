@@ -3,12 +3,14 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+use mineral_model::RefreshScope;
 use mineral_protocol::{
-    AdvanceSubscription, ClientInfo, CloseReason, MessageBatch, PlayerVersions, Request, RequestId,
-    SessionMessage, SubscribeRequest, SubscriptionId, SubscriptionTopic, Wire,
+    AdvanceSubscription, ClientInfo, CloseReason, MessageBatch, PlayerVersions, ReadIntent,
+    Request, RequestId, SessionMessage, SubscribeRequest, SubscriptionDemand, SubscriptionId,
+    SubscriptionTopic, Wire,
 };
 use parking_lot::Mutex;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -110,6 +112,9 @@ pub(super) enum Command {
     /// 建立订阅。
     Subscribe(SubscribeRequest),
 
+    /// 首次详情读取只占一个队列位置，避免订阅已建立却无法提交读取。
+    ReadDetail(SubscribeRequest, AdvanceSubscription),
+
     /// 取消订阅。
     Unsubscribe(SubscriptionId),
 
@@ -127,6 +132,9 @@ pub(super) enum Command {
 pub(crate) struct SessionHandle {
     /// 命令队列发送端。
     tx: mpsc::Sender<Command>,
+
+    /// 释放与重同步不争用业务请求容量。
+    control: mpsc::UnboundedSender<Command>,
 
     /// 共享态。
     shared: Arc<SessionShared>,
@@ -220,6 +228,52 @@ impl SessionHandle {
         Ok(())
     }
 
+    pub(crate) fn request_detail(
+        &self,
+        topic: SubscriptionTopic,
+        intent: ReadIntent,
+    ) -> Result<(), SubmitError> {
+        if !self.shared.connected() {
+            return Err(SubmitError::Disconnected);
+        }
+        let mirror = &self.shared.mirror;
+        mirror.request_detail(topic.clone(), intent, |active| {
+            let permit = self.reserve_command()?;
+            let id = active.unwrap_or_else(|| {
+                SubscriptionId::new(self.next_subscription.fetch_add(1, Ordering::Relaxed))
+            });
+            let advance = AdvanceSubscription {
+                subscription: id,
+                demand: SubscriptionDemand::Complete,
+                intent,
+            };
+            permit.send(if active.is_some() {
+                Command::Advance(advance)
+            } else {
+                Command::ReadDetail(
+                    SubscribeRequest {
+                        id,
+                        topic,
+                        known_player: None,
+                    },
+                    advance,
+                )
+            });
+            Ok(id)
+        })
+    }
+
+    pub(crate) fn invalidate_collection_reads(
+        &self,
+        scope: &RefreshScope,
+    ) -> FxHashSet<SubscriptionId> {
+        let released = self.shared.mirror.invalidate_collection_reads(scope);
+        for &id in &released {
+            let _ = self.control.send(Command::Unsubscribe(id));
+        }
+        released
+    }
+
     /// Reserve queue capacity before changing subscription state.
     fn reserve_command(&self) -> Result<mpsc::Permit<'_, Command>, SubmitError> {
         if !self.shared.connected() {
@@ -284,21 +338,22 @@ pub(crate) async fn open_session(
     let mirror = Arc::new(Mirror::new(config.event_capacity, config.pcm_window));
     let shared = Arc::new(SessionShared::new(Arc::clone(&mirror)));
     let (tx, rx) = mpsc::channel(config.outbound_capacity.max(1));
-    let (resync_tx, resync_rx) = mpsc::unbounded_channel();
+    let (control, control_rx) = mpsc::unbounded_channel();
     let (sink, source) = wire.split();
     let writer = tokio::spawn(writer_loop(
         sink,
         rx,
-        resync_rx,
+        control_rx,
         Arc::clone(&shared),
         config,
     ));
-    let reader = tokio::spawn(reader_loop(source, Arc::clone(&shared), resync_tx));
+    let reader = tokio::spawn(reader_loop(source, Arc::clone(&shared), control.clone()));
     // 丢弃 JoinHandle 让读写任务独立运行;任一侧断连都会通知另一侧收尾。
     drop(writer);
     drop(reader);
     Ok(SessionHandle {
         tx,
+        control,
         shared,
         next_request: AtomicU64::new(0),
         next_subscription: AtomicU64::new(0),

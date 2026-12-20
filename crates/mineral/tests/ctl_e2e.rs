@@ -13,9 +13,13 @@ use std::time::{Duration, Instant};
 use color_eyre::eyre::{WrapErr, bail};
 use mineral_client::Client;
 use mineral_client::connection::ClientConfig;
+use mineral_client::operation::Outcome;
 use mineral_client::state::PlayerMirror;
-use mineral_model::Song;
-use mineral_protocol::{PlayMode, QueueContextWire, SocketWire, SubscriptionTopic};
+use mineral_model::{Playlist, PlaylistId, Song, SongId, SourceKind};
+use mineral_protocol::{
+    AdvanceSubscription, Event, FailureKind, LibraryEvent, PlayMode, QueueContextWire, ReadIntent,
+    SocketWire, Subscription, SubscriptionDemand, SubscriptionTopic,
+};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use serde_json::Value;
@@ -511,13 +515,13 @@ fn spawn_daemon(root: &std::path::Path, sock_dir: &std::path::Path) -> color_eyr
 /// 从实际订阅中读取歌单列表，等待指定的提交结果可见。
 async fn wait_playlists(
     client: &Client,
-    ready: impl Fn(&[mineral_model::Playlist]) -> bool,
-) -> color_eyre::Result<Vec<mineral_model::Playlist>> {
+    ready: impl Fn(&[Playlist]) -> bool,
+) -> color_eyre::Result<Vec<Playlist>> {
     timeout(WAIT, async {
         loop {
             for event in client.mirror().drain_events() {
-                if let mineral_protocol::Event::Task(task) = event
-                    && let mineral_task::TaskEvent::LibrarySnapshot { playlists } = *task
+                if let Event::Library(event) = event
+                    && let LibraryEvent::LibrarySnapshot { playlists } = *event
                     && ready(&playlists)
                 {
                     return playlists;
@@ -530,32 +534,27 @@ async fn wait_playlists(
     .wrap_err("wait for saved playlist library")
 }
 
-/// 从实际 channel 详情请求读回持久曲目。
-async fn fetch_playlist(
-    client: &Client,
-    id: &mineral_model::PlaylistId,
-) -> color_eyre::Result<mineral_model::Playlist> {
-    let pending = client.submit(
-        mineral_protocol::Request::SubmitTask(
-            mineral_task::TaskKind::ChannelFetch(mineral_task::ChannelFetchKind::PlaylistDetail {
-                id: id.clone(),
-            }),
-            mineral_task::Priority::User,
-        ),
-        |_, _| mineral_client::operation::Outcome::Applied(()),
-    )?;
-    assert!(pending.outcome().await.is_success());
-    timeout(WAIT, async {
+/// 读到完整歌单后退订，让下次读取同一歌单时能看到最新的曲目资料。
+async fn fetch_playlist(client: &Client, id: &PlaylistId) -> color_eyre::Result<Playlist> {
+    let topic = SubscriptionTopic::Playlist(id.clone());
+    let subscription = client.subscribe(topic.clone())?;
+    client.advance(AdvanceSubscription {
+        subscription,
+        demand: SubscriptionDemand::Complete,
+        intent: ReadIntent::Foreground,
+    })?;
+    let playlist = timeout(WAIT, async {
         loop {
             for event in client.mirror().drain_events() {
-                if let mineral_protocol::Event::Task(task) = event
-                    && let mineral_task::TaskEvent::PlaylistDetailFetched {
+                if let Event::Library(event) = event
+                    && let LibraryEvent::PlaylistDetailFetched {
                         id: fetched,
                         detail,
                         fresh: true,
-                        ..
-                    } = *task
+                    } = *event
                     && &fetched == id
+                    && detail.complete
+                    && client.mirror().subscription_seen(subscription)
                 {
                     return detail.playlist;
                 }
@@ -564,20 +563,19 @@ async fn fetch_playlist(
         }
     })
     .await
-    .wrap_err("wait for saved playlist details")
+    .wrap_err("wait for saved playlist details")?;
+    client.unsubscribe(&topic)?;
+    Ok(playlist)
 }
 
 /// CLI 与 Client 共用真实 daemon，保存跨源重复队列并跨重启管理。
 #[tokio::test(flavor = "multi_thread")]
 async fn saved_playlists_survive_restart_and_preserve_queue() -> color_eyre::Result<()> {
-    use mineral_client::operation::Outcome;
-    use mineral_model::{PlaylistId, SongId, SourceKind};
-    use mineral_protocol::{FailureKind, Subscription};
     let mut h = Harness::spawn("saved-playlists", None)?;
     h.wait_ready()?;
     let client = h.connect("playlist-observer").await?;
     client.subscribe(SubscriptionTopic::Player)?;
-    client.subscribe(SubscriptionTopic::Events(Subscription::Task))?;
+    client.subscribe(SubscriptionTopic::Events(Subscription::Library))?;
     client.wait_subscriptions_ready(WAIT).await;
     let empty = h.ctl(&["--json", "queue", "save", "Empty"])?;
     assert_eq!(empty.status.code(), Some(1));
@@ -723,7 +721,7 @@ async fn saved_playlists_survive_restart_and_preserve_queue() -> color_eyre::Res
     h.child = spawn_daemon(&h.root, &h.sock_dir)?;
     h.wait_ready()?;
     let client = h.connect("playlist-after-restart").await?;
-    client.subscribe(SubscriptionTopic::Events(Subscription::Task))?;
+    client.subscribe(SubscriptionTopic::Events(Subscription::Library))?;
     client.subscribe(SubscriptionTopic::Player)?;
     client.wait_subscriptions_ready(WAIT).await;
     wait_playlists(&client, |all| {

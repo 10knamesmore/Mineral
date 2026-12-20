@@ -1,4 +1,4 @@
-//! 歌曲详情、播放 URL、红心、回忆坐标端点(纯协议:参数 → 类型化 wire DTO)。
+//! 歌曲详情、播放 URL、红心端点(纯协议:参数 → 类型化 wire DTO)。
 //!
 //! 播放 URL 有两个网易端点:v1(`/weapi/song/enhance/player/url/v1`,字符串等级)与
 //! legacy(`/weapi/song/enhance/player/url`,数字 br)。两者各是纯端点、返回 [`SongUrl`] 列表;
@@ -12,7 +12,7 @@ use crate::{Error, Result};
 use crate::transport::client::{RequestSpec, Transport};
 use crate::transport::headers::UaKind;
 use crate::transport::url::Crypto;
-use crate::wire::song::{AlbumSong, FirstListenInfo, Privilege, SongUrl, merge_privileges};
+use crate::wire::song::{AlbumSong, Privilege, SongUrl, merge_privileges};
 
 /// 详情:`/weapi/v3/song/detail`。返回 `ar`/`al`/`dt` 形态的 wire DTO(映射归 `convert`）。
 ///
@@ -142,36 +142,6 @@ pub async fn like_song(transport: &Transport, id: &SongId, like: bool) -> Result
         })
         .await?;
     Ok(())
-}
-
-/// 拉取当前用户对一首歌的真实累计播放次数(回忆坐标 eapi 端点)。
-///
-/// 走 `/api/content/activity/music/first/listen/info`,eapi 加密,需登录态(MUSIC_U)。
-/// 响应取 `data.musicTotalPlayDto.playCount`;无记录 / 字段缺失计 0。
-///
-/// # Params:
-///   - `transport`: 网易云请求通道(须带登录 cookie)
-///   - `id`: 目标歌曲,取裸值作 `songId`
-///
-/// # Return:
-///   累计播放次数;接口 code≠200 或网络错误返回 `Err`。
-pub async fn remote_play_count(transport: &Transport, id: &SongId) -> Result<u32> {
-    let mut p = serde_json::Map::new();
-    p.insert("songId".into(), json!(id.as_str()));
-    let v = transport
-        .request(RequestSpec {
-            path: "/api/content/activity/music/first/listen/info",
-            crypto: Crypto::Eapi,
-            params: p,
-            ua: UaKind::Pc,
-        })
-        .await?;
-    let info: FirstListenInfo = crate::wire::de::from_value(v)?;
-    Ok(info
-        .data
-        .and_then(|d| d.music_total_play)
-        .map(|m| m.play_count)
-        .unwrap_or_default())
 }
 
 /// 取 v1 / legacy 两套响应里共有的 `data: [...]` 反序列化成 [`SongUrl`] 列表(两端点同构)。

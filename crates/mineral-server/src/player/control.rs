@@ -73,8 +73,7 @@ impl PlayerCore {
 
     /// 全部已注册 channel 的能力声明(按注册顺序)。
     pub fn channel_caps(&self) -> Vec<(SourceKind, ChannelCaps)> {
-        self.inner
-            .channels
+        self.channels()
             .iter()
             .map(|ch| (ch.source(), ch.caps()))
             .collect()

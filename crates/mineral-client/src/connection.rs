@@ -14,13 +14,13 @@ pub struct ClientConfig {
     /// 待发命令队列上限(满时 TUI 侧 `try_send` 立即报未提交)。
     pub outbound_capacity: usize,
 
-    /// 单批最多合并的消息数。
+    /// 单批最多合并的本地命令数。首次详情读取会连续发出订阅和推进两条消息。
     pub max_batch: usize,
 
     /// 同时未完成请求上限(含已入队未发送)。
     pub max_in_flight: usize,
 
-    /// 事件缓冲上限(超出丢最旧并计数)。
+    /// 临时通知缓冲上限，超出时丢弃最旧通知并计数。曲库结果独立交付。
     pub event_capacity: usize,
 
     /// PCM 近期窗口样本上限。

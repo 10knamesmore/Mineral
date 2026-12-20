@@ -131,10 +131,6 @@ pub(crate) fn execute_sync(client: &ClientHandle, request: Request) -> Operation
             client.next_song();
             OperationResult::Applied
         }
-        Request::SubmitTask(kind, priority) => {
-            client.submit_task(kind, priority);
-            OperationResult::Accepted
-        }
         Request::RefreshCollections(scope) => {
             client.refresh_collections(&scope);
             OperationResult::Applied

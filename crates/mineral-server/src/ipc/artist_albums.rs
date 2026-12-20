@@ -1,85 +1,47 @@
-//! 艺人专辑订阅按需求推进来源流，失败后保留进度等待重试。
+//! 艺人专辑按来源返回的批次追加，专辑曲目留给详情订阅。
 
-use futures_util::StreamExt;
+use futures_util::TryStreamExt;
+use futures_util::stream;
 use mineral_channel_core::Error;
-use mineral_common::revision::Revision;
 use mineral_model::ArtistId;
-use mineral_protocol::{
-    AdvanceSubscription, Event, SessionMessage, SubscriptionDemand, SubscriptionId, UpdateEnvelope,
-    UpdatePayload,
-};
-use mineral_task::{ChannelFetchKind, TaskEvent};
-use tokio::sync::mpsc;
+use mineral_protocol::{LibraryEvent, ReadKind};
 
-use crate::client::ClientHandle;
+use super::subscriptions::LibrarySubscription;
+use crate::reads::SourceReads;
 
 pub(super) async fn pump_artist_albums(
-    client: ClientHandle,
-    subscription: SubscriptionId,
+    reads: SourceReads,
+    subscription: LibrarySubscription,
     id: ArtistId,
-    mut demands: mpsc::UnboundedReceiver<AdvanceSubscription>,
-    out: mpsc::Sender<SessionMessage>,
 ) {
-    let scheduler = client.scheduler();
-    let mut stream = scheduler.artist_albums_stream(id.clone());
-    let mut version = Revision::default();
-    let mut batch = 0;
-    while let Some(request) = demands.recv().await {
-        loop {
-            let result = scheduler
-                .run_channel(
-                    ChannelFetchKind::ArtistAlbums { id: id.clone() },
-                    request.priority,
-                    async {
-                        stream.next().await.ok_or(Error::InvalidData {
-                            field: "artist albums stream ended before complete",
-                        })?
-                    },
-                )
-                .await;
-            let (event, complete, failed) = match result {
-                Ok(result) => {
-                    let complete = result.complete;
-                    let event = TaskEvent::ArtistAlbumsFetched {
-                        id: id.clone(),
-                        batch,
-                        albums: result.items,
-                        complete,
-                    };
-                    batch += 1;
-                    (event, complete, false)
-                }
+    let source = id.namespace();
+    let pages = match reads.channel_for(source) {
+        Some(channel) => channel.artist_albums(&id),
+        None => Box::pin(stream::repeat_with(|| Err(Error::NotSupported))),
+    };
+    subscription
+        .pump_pages(
+            &reads,
+            source,
+            ReadKind::ArtistAlbums,
+            Some(id.qualified()),
+            pages.map_ok(|page| (page.items, page.complete)),
+            |batch, result| match result {
+                Ok((albums, complete)) => LibraryEvent::ArtistAlbumsFetched {
+                    id: id.clone(),
+                    batch,
+                    albums,
+                    complete,
+                },
                 Err(error) => {
                     mineral_log::warn!(target: "ipc", artist = %id, batch,
                         error = mineral_log::chain(&error), "artist albums batch failed");
-                    (
-                        TaskEvent::ArtistAlbumsPageFailed {
-                            id: id.clone(),
-                            batch,
-                        },
-                        false,
-                        true,
-                    )
+                    LibraryEvent::ArtistAlbumsPageFailed {
+                        id: id.clone(),
+                        batch,
+                    }
                 }
-            };
-            version = version.next();
-            if out
-                .send(SessionMessage::Update(UpdateEnvelope {
-                    subscription,
-                    version,
-                    parts: 1,
-                    index: 0,
-                    payload: UpdatePayload::Event(Box::new(Event::Task(Box::new(event)))),
-                }))
-                .await
-                .is_err()
-                || complete
-            {
-                return;
-            }
-            if failed || request.demand == SubscriptionDemand::Next {
-                break;
-            }
-        }
-    }
+            },
+        )
+        .await;
 }

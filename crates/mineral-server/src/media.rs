@@ -91,40 +91,6 @@ fn dur_ms(d: Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
-/// 歌词四路(逐字 / 行级原文 / 翻译 / 罗马音)的「是否非空」指纹。
-///
-/// 各路异步陆续到达,任一路从无到有都要重发 metadata,否则晚到的那路显示端收不到
-/// (切歌后 quickshell 只有 ~10s 轮询窗口)。用它和换歌一起判定是否重报。
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-struct LyricsPresence {
-    /// 逐字原文(`mineral:words`)是否非空。
-    words: bool,
-
-    /// 行级原文(`xesam:asText`)是否非空。
-    lrc: bool,
-
-    /// 行级翻译(`mineral:translation`)是否非空。
-    translation: bool,
-
-    /// 行级罗马音(`mineral:romanization`)是否非空。
-    romanization: bool,
-}
-
-impl LyricsPresence {
-    /// 从当前歌词快照算出四路存在性。`None`(还没拉到歌词)= 全空。
-    fn of(lyrics: Option<&Lyrics>) -> Self {
-        match lyrics {
-            None => Self::default(),
-            Some(l) => Self {
-                words: mineral_model::has_words(&l.lines),
-                lrc: mineral_model::has_timed(&l.lines),
-                translation: l.has_translation(),
-                romanization: l.has_romanization(),
-            },
-        }
-    }
-}
-
 /// 实际位置偏离「线性外推预期」超过 `threshold_ms` → 判定为 seek 跳变。
 ///
 /// 正常播放时预期 = 上次位置 + 流逝时间(速率恒 1),实际≈预期;暂停时预期不前进。
@@ -146,13 +112,13 @@ fn looks_like_seek(
 
 /// 周期把 metadata + playback 上报给系统媒体控件。
 ///
-/// metadata 在换歌、或任一路歌词从无到有时重报;playback(状态 + 进度)每 tick 上报;
+/// metadata 在换歌、歌词就绪或移除时重报;playback(状态 + 进度)每 tick 上报;
 /// 检测到非线性位置跳变(seek)时补发 `Seeked` 信号(外推型客户端靠它重置基准)。
 async fn report_loop(player: PlayerCore, service: MediaService) {
     let mut tick = tokio::time::interval(Duration::from_millis(player.media_report_interval_ms()));
     let seek_threshold_ms = player.media_seek_threshold_ms();
     let mut last_song_id = Option::<SongId>::None;
-    let mut last_presence = LyricsPresence::default();
+    let mut last_lyrics_instance = None;
     let mut last_pos = Option::<u64>::None;
     let mut last_tick = Instant::now();
     let mut last_playing = false;
@@ -160,24 +126,21 @@ async fn report_loop(player: PlayerCore, service: MediaService) {
     loop {
         tick.tick().await;
         let now = Instant::now();
-        // in-process 只克隆上报所需的歌、歌词与模式,避免为媒体服务复制整条 queue。
-        let (current_song, current_lyrics, play_mode) = player.with_state(|st| {
-            (
-                st.current_song.clone(),
-                st.current_lyrics.clone(),
-                st.play_mode,
-            )
+        let (current_song, lyrics, play_mode) = player.with_state(|st| {
+            let lyrics = st
+                .current_playback()
+                .and_then(|slot| Some((slot.instance_id, slot.lyrics.clone()?)));
+            (st.current_song.clone(), lyrics, st.play_mode)
         });
         let audio = player.audio().snapshot();
 
-        // 歌词在 channel 层已结构化清洗,这里只在确实要重发 metadata 时才序列化:
-        // 行级走标准 LRC,逐字走 quickshell 约定的 JSON(见 build_now_playing)。
+        // 每个实例一次返回完整歌词。两次轮询之间重播同一首歌且新歌词已就绪时也要重报。
+        let (lyrics_instance, current_lyrics) = lyrics.unzip();
         let cur_id = current_song.as_ref().map(|s| s.id.clone());
-        let presence = LyricsPresence::of(current_lyrics.as_ref());
         let song_changed = cur_id != last_song_id;
-        if song_changed || presence != last_presence {
+        if song_changed || lyrics_instance != last_lyrics_instance {
             if let Some(song) = &current_song {
-                let now_playing = build_now_playing(song, current_lyrics.as_ref());
+                let now_playing = build_now_playing(song, current_lyrics.as_deref());
                 if let Err(e) = service.set_now_playing(&now_playing) {
                     mineral_log::warn!(target: "media", error = mineral_log::chain(&e), "set_now_playing failed");
                 }
@@ -188,7 +151,7 @@ async fn report_loop(player: PlayerCore, service: MediaService) {
                 }
             }
             last_song_id = cur_id;
-            last_presence = presence;
+            last_lyrics_instance = lyrics_instance;
         }
 
         // 检测 seek:report_loop 是 snapshot 轮询拿不到事件,靠线性外推对比判定跳变,

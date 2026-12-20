@@ -5,8 +5,7 @@ use std::time::Duration;
 use crossterm::event::KeyEvent;
 use mineral_channel_core::ChannelCaps;
 use mineral_model::{ArtistId, Song, SourceKind};
-use mineral_protocol::{DownloadTarget, QueueContextWire};
-use mineral_task::Priority;
+use mineral_protocol::{DownloadTarget, QueueContextWire, ReadIntent};
 use rustc_hash::FxHashMap;
 
 use crate::app::App;
@@ -16,7 +15,7 @@ use crate::render::anim::ticks16_from_ms;
 use crate::runtime::action::Action;
 use crate::runtime::backend::Backend;
 use crate::runtime::keymap::Keymap;
-use crate::runtime::prefetch::submit_detail_tasks;
+use crate::runtime::prefetch::read_detail;
 use crate::runtime::state::{AppState, LibraryData};
 
 use super::DetailFetch;
@@ -24,26 +23,38 @@ use super::DetailFetch;
 #[derive(Clone, Copy)]
 pub(crate) struct SearchCtx<'a> {
     pub(super) caps: &'a FxHashMap<SourceKind, ChannelCaps>,
+
     pub(super) library: &'a LibraryData,
+
     pub(super) keymap: &'a Keymap,
+
     pub(super) behavior: &'a BehaviorConfig,
+
     pub(super) sweep_ticks: u16,
 }
 
 pub(crate) enum SearchEffect {
     PlayQueue {
         queue: Vec<Song>,
+
         target: usize,
+
         context: QueueContextWire,
     },
+
     Download(Box<Song>),
+
     /// 批次从 0 开始，首批建立订阅，其余沿用该订阅。
     Read(u64),
+
     FetchArtistAlbums {
         id: ArtistId,
+
         batch: u64,
     },
+
     Dispatch(Action),
+
     None,
 }
 
@@ -87,7 +98,7 @@ impl App {
                     self.client.as_ref(),
                     &id,
                     batch,
-                    Priority::User,
+                    ReadIntent::Foreground,
                 ) {
                     self.report_submit_error(error);
                 }
@@ -125,26 +136,26 @@ impl AppState {
         if let Some(url) = cover {
             self.resources.images.register_sources([(source, url)]);
         }
-        let priority = match &fetch {
+        let intent = match &fetch {
             DetailFetch::AlbumDetail(id) => {
                 if !self
                     .models
                     .library
-                    .needs_album(id, Priority::User, selected_at)
+                    .needs_album(id, ReadIntent::Foreground, selected_at)
                 {
                     frame.mark_requested();
                     return;
                 }
-                Priority::User
+                ReadIntent::Foreground
             }
-            DetailFetch::PlaylistDetail(_) | DetailFetch::Artist(_) => Priority::Background,
+            DetailFetch::PlaylistDetail(_) | DetailFetch::Artist(_) => ReadIntent::Prefetch,
         };
         if let DetailFetch::Artist(id) = &fetch
-            && self.request_artist_albums(client, id, 0, priority).is_err()
+            && self.request_artist_albums(client, id, 0, intent).is_err()
         {
             return;
         }
-        if submit_detail_tasks(client, &mut self.models.library, fetch, priority).is_err() {
+        if read_detail(client, &mut self.models.library, fetch, intent).is_err() {
             return;
         }
         if let Some(frame) = self

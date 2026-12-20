@@ -5,11 +5,13 @@ use std::time::Duration;
 
 use crate::persistence::ServerStore;
 use mineral_channel_core::MusicChannel;
-use mineral_model::{AlbumId, AlbumRef, BitRate, PlaybackMediaInfo, Song, SongId, SourceKind};
+use mineral_model::{
+    AlbumId, AlbumRef, BitRate, LyricLine, Lyrics, PlaybackMediaInfo, Song, SongId, SourceKind,
+};
 use mineral_playback::{PlaybackProvider, PlaybackRegistry};
 use mineral_protocol::{Event, FinishReason, PlayCursor, PlaybackOrigin, PlayerVersions};
 use mineral_stats::FinishReason as StatsFinishReason;
-use mineral_test::mock::{UrlChannel, serve_once};
+use mineral_test::mock::{CannedChannel, UrlChannel, serve_once};
 use mineral_test::song;
 use pretty_assertions::assert_eq;
 
@@ -362,43 +364,53 @@ async fn prefetch_resolve_failure_records_failed() -> color_eyre::Result<()> {
     Ok(())
 }
 
-/// 一次真 Lyrics 取数经 scheduler 收束 → 发 FetchDone → 记一条 fetches;真 recorder 落库,
-/// 证 mineral-task lane 埋点信号 + events.rs 接线全链产数据。Lyrics 不触发其他 stats 事件,
-/// 故 events 恰为 1(隔离 fetch)。
+/// 点播取得的歌词随当前曲同步，且在 stats.db 中记为一次歌词读取。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lyrics_fetch_records_to_stats_db() -> color_eyre::Result<()> {
-    use mineral_task::{ChannelFetchKind, Priority, TaskKind};
     let dir = tempfile::tempdir()?;
     let store = mineral_stats::StatsStore::open(&dir.path().join("stats.db")).await?;
     let params = crate::params_from_config(crate::config::DaemonConfig::defaults()?.stats());
     let (recorder, _actor) = crate::StatsRecorder::spawn(store.clone(), params);
-    let channels: Vec<Arc<dyn MusicChannel>> = vec![Arc::new(RecordingChannel::default())];
+    let lyrics = Lyrics {
+        lines: vec![LyricLine::timed(1_000, "第一句")],
+    };
+    let channel = CannedChannel {
+        lyrics: Some(lyrics.clone()),
+        ..CannedChannel::empty()
+    };
     let core = core_with_events_stats(
-        channels,
+        vec![Arc::new(channel)],
         ServerStore::disabled(),
         /*music_dir*/ None,
         MediaCache::disabled(),
         tokio::sync::broadcast::channel(/*capacity*/ 8).0,
         /*script*/ None,
-        recorder,
+        recorder.clone(),
     )?;
-    core.submit_task(
-        TaskKind::ChannelFetch(ChannelFetchKind::Lyrics {
-            song_id: song("a").id,
-        }),
-        Priority::User,
+    let target = song("a");
+    core.play_song(&target);
+    assert!(
+        wait_until(|| {
+            core.sync(PlayerVersions::default())
+                .current
+                .is_some_and(|current| {
+                    current.current_lyrics_song_id.as_ref() == Some(&target.id)
+                        && current.current_lyrics.as_ref() == Some(&lyrics)
+                })
+        })
+        .await,
+        "当前曲未收到歌词"
     );
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        core.consume_events_once();
-        if store.status().await?.events >= 1 {
-            break;
-        }
-        if std::time::Instant::now() > deadline {
-            color_eyre::eyre::bail!("超时:fetches 未落库");
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    recorder.flush().await;
+    let summary = store.event_summary(0..i64::MAX, 10).await?;
+    assert_eq!(
+        summary
+            .top_fetches
+            .iter()
+            .find(|bucket| bucket.label == "lyrics")
+            .map(|bucket| bucket.count),
+        Some(1)
+    );
     Ok(())
 }
 

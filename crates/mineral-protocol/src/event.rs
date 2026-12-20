@@ -82,9 +82,8 @@ pub enum Event {
         id: String,
     },
 
-    /// 任务 / 数据事件(歌单库快照、收藏集、搜索结果、下钻详情等,见
-    /// [`mineral_task::TaskEvent`])。`Box` 避免 enum 体积膨胀(载荷含整表歌单)。
-    Task(Box<mineral_task::TaskEvent>),
+    /// 共享目录快照，或当前订阅请求的读取结果。
+    Library(Box<crate::LibraryEvent>),
 }
 
 impl Event {
@@ -100,7 +99,7 @@ impl Event {
             | Self::DownloadCompleted { .. }
             | Self::StoreChanged { .. } => Subscription::Lifecycle,
             Self::ServiceInfoChanged { .. } => Subscription::ServiceInfo,
-            Self::Task(_) => Subscription::Task,
+            Self::Library(_) => Subscription::Library,
         }
     }
 }

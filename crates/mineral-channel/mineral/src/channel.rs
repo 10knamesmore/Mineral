@@ -90,7 +90,6 @@ impl MusicChannel for MineralChannel {
     fn caps(&self) -> ChannelCaps {
         ChannelCaps::builder()
             .searchable(Vec::new())
-            .playlist_edit(false)
             // 聚合源:artist 详情沿用音乐源形态(热门曲 + 专辑)。
             .artist_sections(ArtistSections::new(vec![
                 ArtistSectionKind::TopSongs,

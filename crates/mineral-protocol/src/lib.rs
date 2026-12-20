@@ -18,6 +18,7 @@ mod download;
 mod event;
 mod failure_notice;
 mod handshake;
+mod library;
 mod message;
 mod player;
 mod playlist;
@@ -38,9 +39,9 @@ pub use failure_notice::FailureNotice;
 pub use handshake::{
     ClientInfo, HandshakeRejected, PkgVersion, RejectReason, ServerHello, Subscription,
 };
+pub use library::{LibraryEvent, ReadActivity, ReadIntent, ReadKind, SearchPayload};
 pub use message::{PlayQueueError, QueueContextWire, Request, Response, SongStatsWire};
 pub use mineral_model::StoreValue;
-pub use mineral_task::ChannelFetchKindTag;
 pub use player::{
     AdvanceKind, CurrentSync, PlayCursor, PlayMode, PlaybackOrigin, PlayerSync, PlayerVersions,
     Repeat,

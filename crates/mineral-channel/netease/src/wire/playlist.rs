@@ -83,19 +83,9 @@ pub struct UserPlaylistsResult {
     pub playlist: Vec<PlaylistInfo>,
 }
 
-/// `/api/playlist/create`(建单)的响应:`playlist` 是新建歌单对象。
-///
-/// 该对象是 [`PlaylistInfo`] 的子集(id/name/description/coverImgUrl/trackCount;无
-/// trackIds/tracks 大头),故直接复用——免一次"建完再拉列表"的往返。
-#[derive(Debug, Deserialize)]
-pub struct CreatePlaylistResult {
-    /// 新建的歌单对象(元信息)。
-    pub playlist: PlaylistInfo,
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{CreatePlaylistResult, PlaylistDetailResult, UserPlaylistsResult};
+    use super::{PlaylistDetailResult, UserPlaylistsResult};
     use crate::wire::de::from_value;
 
     /// 用户歌单列表项把 `tracks`/`trackIds` 返回显式 `null`——必须容忍,不能炸整批。
@@ -138,20 +128,6 @@ mod tests {
         let r: PlaylistDetailResult = from_value(raw)?;
         assert_eq!(r.playlist.track_ids.len(), 2);
         assert_eq!(r.playlist.tracks.len(), 1);
-        Ok(())
-    }
-
-    /// 建单响应缺 `playlist` 对象 → 显式 serde missing-field 报错(而非 panic / 默认值)。
-    #[test]
-    fn create_result_rejects_missing_playlist() -> color_eyre::Result<()> {
-        let err = from_value::<CreatePlaylistResult>(serde_json::json!({ "code": 200 }))
-            .err()
-            .ok_or_else(|| color_eyre::eyre::eyre!("应解析失败"))?;
-        assert!(matches!(
-            err,
-            crate::Error::Parse { source, .. }
-                if source.downcast_ref::<serde_json::Error>().is_some_and(serde_json::Error::is_data)
-        ));
         Ok(())
     }
 }

@@ -4,13 +4,12 @@
 //! UI 自有状态不被推送覆盖。
 
 use mineral_client::operation::{Outcome, SubmitError};
-use mineral_model::{CollectionCategory, RefreshScope};
-use mineral_protocol::{QueueEditOutcome, SubscriptionTopic};
-use mineral_task::{ChannelFetchKind, Priority, TaskKind};
+use mineral_model::RefreshScope;
+use mineral_protocol::{QueueEditOutcome, ReadIntent, SubscriptionTopic};
 
 use crate::components::toast::notifications::{TextTint, tinted_text_item};
 use crate::runtime::backend::Completion;
-use crate::runtime::prefetch::submit_detail_tasks;
+use crate::runtime::prefetch::read_detail;
 use crate::runtime::state::{DetailFetch, LibraryUpdate};
 
 use super::App;
@@ -37,8 +36,8 @@ impl App {
 
         self.sync_player();
 
-        if let Some(tasks) = self.client.tasks() {
-            self.state.models.tasks_snapshot = tasks;
+        if let Some(reads) = self.client.read_activity() {
+            self.state.models.reads = reads;
         }
         let summary = self.client.downloads_summary();
         self.download_notifier
@@ -101,38 +100,33 @@ impl App {
                     update.record(&self.state);
                     self.state.invalidate_collections(&scope);
                     update.finish(&mut self.state);
-                    let submitted = match scope {
-                        RefreshScope::Collections(category) => {
-                            for source in self.state.models.caps.keys().copied() {
-                                let kind = match category {
-                                    CollectionCategory::Playlists => {
-                                        ChannelFetchKind::MyPlaylists { source }
-                                    }
-                                    CollectionCategory::Albums => {
-                                        ChannelFetchKind::MyAlbums { source }
-                                    }
-                                };
-                                self.client
-                                    .submit_task(TaskKind::ChannelFetch(kind), Priority::User);
-                            }
-                            Ok(())
-                        }
-                        RefreshScope::Playlist(id) => submit_detail_tasks(
-                            self.client.as_ref(),
-                            &mut self.state.models.library,
-                            DetailFetch::PlaylistDetail(id),
-                            Priority::User,
-                        ),
-                        RefreshScope::Album(id) => submit_detail_tasks(
-                            self.client.as_ref(),
-                            &mut self.state.models.library,
-                            DetailFetch::AlbumDetail(id),
-                            Priority::User,
-                        ),
+                    let fetch = match scope {
+                        RefreshScope::Collections(_) => return,
+                        RefreshScope::Playlist(id) => DetailFetch::PlaylistDetail(id),
+                        RefreshScope::Album(id) => DetailFetch::AlbumDetail(id),
                     };
-                    if let Err(error) = submitted {
+                    if let Err(error) = read_detail(
+                        self.client.as_ref(),
+                        &mut self.state.models.library,
+                        fetch,
+                        ReadIntent::Foreground,
+                    ) {
                         self.report_submit_error(error);
                     }
+                }
+            }
+            Completion::SongStats {
+                id,
+                generation,
+                outcome,
+            } => {
+                if generation == self.state.models.library.local_play_counts.generation() {
+                    log_completion_failure(&outcome, "query local song statistics");
+                    let count = outcome
+                        .into_success()
+                        .flatten()
+                        .map(|stats| stats.play_count);
+                    self.state.apply_local_play_count(&id, count);
                 }
             }
             Completion::Playlist { op, outcome } => {

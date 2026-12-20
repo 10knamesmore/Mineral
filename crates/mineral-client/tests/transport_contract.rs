@@ -13,14 +13,13 @@ use mineral_client::Client;
 use mineral_client::connection::{ClientConfig, ConnectError};
 use mineral_client::operation::{Outcome, SubmitError, UnknownReason};
 use mineral_common::revision::Revision;
-use mineral_model::AudioSnapshot;
+use mineral_model::{AudioSnapshot, PlaylistId, SourceKind};
 use mineral_protocol::{
     AdvanceSubscription, FailureKind, MessageBatch, OperationResult, PlayQueueError,
-    QueueContextWire, RejectReason, Request, Response, ServerHello, SessionMessage, SessionResult,
-    SubscribeRequest, SubscriptionDemand, SubscriptionId, SubscriptionTopic,
+    QueueContextWire, ReadIntent, RejectReason, Request, Response, ServerHello, SessionMessage,
+    SessionResult, SubscribeRequest, SubscriptionDemand, SubscriptionId, SubscriptionTopic,
 };
 use mineral_protocol::{Wire, WireError, WireSink, WireSource};
-use mineral_task::Priority;
 use tokio::time::timeout;
 
 mod common;
@@ -535,7 +534,7 @@ async fn outbound_queue_is_bounded() -> color_eyre::Result<()> {
         client.advance(AdvanceSubscription {
             subscription,
             demand: SubscriptionDemand::Next,
-            priority: Priority::User,
+            intent: ReadIntent::Foreground,
         }),
         Err(SubmitError::QueueFull)
     );
@@ -560,15 +559,15 @@ async fn default_capacity_accepts_library_indexing_burst() -> color_eyre::Result
     )
     .await?;
     for index in 0..377 {
-        client.try_fire(Request::SubmitTask(
-            mineral_task::TaskKind::ChannelFetch(mineral_task::ChannelFetchKind::PlaylistDetail {
-                id: mineral_model::PlaylistId::new(
-                    mineral_model::SourceKind::NETEASE,
-                    index.to_string(),
-                ),
-            }),
-            mineral_task::Priority::Background,
-        ))?;
+        let subscription = client.subscribe(SubscriptionTopic::Playlist(PlaylistId::new(
+            SourceKind::NETEASE,
+            index.to_string(),
+        )))?;
+        client.advance(AdvanceSubscription {
+            subscription,
+            demand: SubscriptionDemand::Complete,
+            intent: ReadIntent::Prefetch,
+        })?;
     }
     Ok(())
 }

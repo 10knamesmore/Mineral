@@ -63,7 +63,6 @@ impl MusicChannel for AppleMusicChannel {
                 SearchKind::Artist,
                 SearchKind::Playlist,
             ])
-            .playlist_edit(false)
             .artist_sections(ArtistSections::new(vec![
                 ArtistSectionKind::TopSongs,
                 ArtistSectionKind::Albums,

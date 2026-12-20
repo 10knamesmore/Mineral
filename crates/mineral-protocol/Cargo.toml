@@ -12,7 +12,6 @@ rust-version.workspace = true
 mineral-common = { workspace = true }
 mineral-channel-core = { workspace = true }
 mineral-model        = { workspace = true }
-mineral-task         = { workspace = true }
 
 bincode        = { workspace = true }
 bytes          = { workspace = true }

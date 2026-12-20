@@ -5,7 +5,7 @@
 
 use mineral_common::revision::Revision;
 use mineral_model::Song;
-use mineral_protocol::{Event, FinishReason, PropName, PropValue, TextSpan};
+use mineral_protocol::{Event, FinishReason, LibraryEvent, PropName, PropValue, TextSpan};
 use mineral_script::ScriptSender;
 use tokio::sync::broadcast;
 
@@ -81,13 +81,9 @@ impl Notifier {
         self.events.subscribe()
     }
 
-    /// 任务 / 数据事件(库快照、收藏集、搜索结果、下钻详情等)→ wire 订阅推送。
-    /// 脚本路不投递:任务结果无脚本 hook 面,脚本要数据走 query 停靠。
-    ///
-    /// # Params:
-    ///   - `ev`: 任务事件载荷
-    pub(crate) fn task_event(&self, ev: mineral_task::TaskEvent) {
-        let _ = self.events.send(Event::Task(Box::new(ev)));
+    /// 广播共享目录与收藏变更。页面读取直接回复所属订阅。
+    pub(crate) fn library_event(&self, event: LibraryEvent) {
+        let _ = self.events.send(Event::Library(Box::new(event)));
     }
 
     /// 发送后台失败类别，由 client 根据结构化状态生成提示。

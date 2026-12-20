@@ -8,8 +8,7 @@ use mineral_model::{
     Album, AlbumId, Artist, ArtistId, CollectionCategory, MediaUrl, Playlist, PlaylistEntry,
     PlaylistId, RefreshScope, SearchKind, Song, SourceKind,
 };
-use mineral_protocol::QueueContextWire;
-use mineral_task::SearchPayload;
+use mineral_protocol::{QueueContextWire, SearchPayload};
 
 use crate::render::anim::{Toggle, Transition};
 use crate::runtime::marquee::Marquee;
@@ -22,13 +21,13 @@ use super::ArtistAlbums;
 /// 一帧详情要补拉的内容（携带目标 id，供派发与回包配对）。
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum DetailFetch {
-    /// 专辑/歌曲帧 → 同专辑曲目（`AlbumDetail` 任务）。
+    /// 专辑/歌曲帧 → 同专辑曲目。
     AlbumDetail(AlbumId),
 
-    /// 歌单帧 → 曲目（`PlaylistDetail` 任务）。
+    /// 歌单帧 → 曲目。
     PlaylistDetail(PlaylistId),
 
-    /// artist 帧 → 热门曲详情任务与按需专辑订阅。
+    /// artist 帧 → 热门曲详情与按需专辑订阅。
     Artist(ArtistId),
 }
 
@@ -157,6 +156,7 @@ pub enum DetailData {
 #[derive(Clone, Copy)]
 pub(crate) enum DetailRows<'a> {
     Tracks(TrackList<'a>),
+
     Albums(&'a ArtistAlbums),
 }
 
@@ -203,7 +203,9 @@ impl<'a> DetailRows<'a> {
 #[derive(Clone, Copy)]
 pub(crate) enum TrackList<'a> {
     Songs(&'a [Song]),
+
     Album(&'a [CollectionTrackView]),
+
     Playlist(&'a [PlaylistEntry]),
 }
 
@@ -254,6 +256,16 @@ impl ArtistSection {
     }
 }
 
+/// 预览失败后停止当前帧的自动读取；重新选中实体时建立新帧。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DetailRequest {
+    Idle,
+
+    Requested,
+
+    Failed,
+}
+
 /// detail 栈的一帧：实体 + 补拉数据 + 面板内导航位置。
 #[derive(Clone)]
 pub struct DetailFrame {
@@ -286,8 +298,8 @@ pub struct DetailFrame {
     /// `&self`，故内部可变）；C-d/u/b/f 经 [`Self::nudge_description`] 平移。
     desc_scroll: u16,
 
-    /// 这一帧是否已派过 detail 拉取（防同帧重复派；新帧 / 移光标后复位为可再派）。
-    requested: bool,
+    /// 这一帧的详情请求；艺人专辑列表独立推进。
+    request: DetailRequest,
 
     /// 当前集合详情已确认有效且内容完整；展示旧快照或首批曲目仍需加载完整详情。
     collection_ready: bool,
@@ -303,6 +315,7 @@ impl DetailFrame {
     ) {
         inputs.observe(&self.entity);
         inputs.observe(&self.data.is_some());
+        inputs.observe(&self.read_failed());
         let album = self.album_detail(paint.library);
         inputs.observe(&album.map(|detail| detail.tracks.revision));
         inputs.observe(&(self.section, self.section_eased(), self.desc_scroll));
@@ -330,7 +343,7 @@ impl DetailFrame {
         let mut loading = false;
         for section in self.visible_sections() {
             let Some(rows) = self.rows(paint.library, section) else {
-                loading = true;
+                loading |= section == ArtistSection::Albums || !self.read_failed();
                 continue;
             };
             match rows {
@@ -360,7 +373,7 @@ impl DetailFrame {
             list: ScrollList::new(),
             title: Marquee::default(),
             desc_scroll: 0,
-            requested: false,
+            request: DetailRequest::Idle,
             collection_ready: false,
         }
     }
@@ -464,12 +477,22 @@ impl DetailFrame {
             Some(DetailData::Artist { detail, albums }) => detail.is_none() || albums.is_none(),
             Some(DetailData::PlaylistEntries(_)) => !self.collection_ready,
         };
-        !self.requested && incomplete
+        self.request == DetailRequest::Idle && incomplete
     }
 
     /// 标记已派 detail 拉取（同帧不重复发）。
     pub fn mark_requested(&mut self) {
-        self.requested = true;
+        self.request = DetailRequest::Requested;
+    }
+
+    pub(super) fn mark_failed(&mut self) {
+        if self.request == DetailRequest::Requested {
+            self.request = DetailRequest::Failed;
+        }
+    }
+
+    pub(crate) fn read_failed(&self) -> bool {
+        self.request == DetailRequest::Failed
     }
 
     pub(crate) fn album_detail<'a>(&self, library: &'a LibraryData) -> Option<&'a AlbumDetail> {
@@ -715,7 +738,7 @@ impl DetailStack {
                 .is_some_and(|fetch| fetch.affected_by(scope))
             {
                 frame.data = None;
-                frame.requested = false;
+                frame.request = DetailRequest::Idle;
                 frame.collection_ready = false;
                 if let EntityRef::Playlist(playlist) = &mut frame.entity {
                     playlist.entries.clear();
@@ -890,7 +913,7 @@ mod tests {
         Album, AlbumId, AlbumRef, Artist, ArtistId, MediaUrl, Playlist, PlaylistId, Song, SongId,
         SourceKind,
     };
-    use mineral_task::{SearchPayload, TaskEvent};
+    use mineral_protocol::{LibraryEvent, SearchPayload};
 
     use crate::runtime::state::{AppState, LibraryData};
     use crate::test_support::artist_albums;
@@ -1174,7 +1197,7 @@ mod tests {
         assert_eq!(before.track_count, Some(13));
 
         // fetch 到货:整份用详情(简介齐)。
-        state.apply(&TaskEvent::AlbumDetailFetched {
+        state.apply(&LibraryEvent::AlbumDetailFetched {
             id: AlbumId::new(SourceKind::NETEASE, "al"),
             album: Box::new(
                 Album::builder()
@@ -1241,7 +1264,7 @@ mod tests {
             frame.row_entity(&state.models.library).is_none(),
             "数据未到 → None"
         );
-        state.apply(&TaskEvent::AlbumDetailFetched {
+        state.apply(&LibraryEvent::AlbumDetailFetched {
             id: AlbumId::new(SourceKind::NETEASE, "al"),
             album: Box::new(album_with_tracks("al", 3)),
             fresh: true,
@@ -1315,7 +1338,7 @@ mod tests {
             album_frame.song_list(&state.models.library).is_empty(),
             "未到货 → 空"
         );
-        state.apply(&TaskEvent::AlbumDetailFetched {
+        state.apply(&LibraryEvent::AlbumDetailFetched {
             id: AlbumId::new(SourceKind::NETEASE, "al"),
             album: Box::new(album_with_tracks("al", 4)),
             fresh: true,

@@ -158,14 +158,14 @@ impl TrackFilterCache {
 #[cfg(test)]
 mod tests {
     use mineral_model::{CollectionIndex, Playlist, PlaylistEntry, PlaylistId, SourceKind};
-    use mineral_task::TaskEvent;
+    use mineral_protocol::LibraryEvent;
 
     use crate::runtime::state::{AppState, View};
     use crate::runtime::view_model::PlaylistView;
 
     /// 通过真实详情事件更新曲目，保持调用方已有的 relation 坐标。
     fn replace_tracks(state: &mut AppState, id: &PlaylistId, entries: Vec<PlaylistEntry>) {
-        state.apply(&TaskEvent::PlaylistDetailFetched {
+        state.apply(&LibraryEvent::PlaylistDetailFetched {
             fresh: true,
             id: id.clone(),
             detail: Box::new(mineral_channel_core::PlaylistDetail::complete(

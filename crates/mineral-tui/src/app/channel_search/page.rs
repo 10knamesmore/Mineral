@@ -505,7 +505,7 @@ impl SearchPage {
 mod tests {
     use mineral_channel_core::ChannelCaps;
     use mineral_model::{SearchKind, SourceKind};
-    use mineral_task::SearchPayload;
+    use mineral_protocol::SearchPayload;
     use rustc_hash::FxHashMap;
 
     use super::{SearchFocus, SearchPage, SearchWhitelist};
@@ -517,7 +517,6 @@ mod tests {
             SourceKind::NETEASE,
             ChannelCaps::builder()
                 .searchable(kinds)
-                .playlist_edit(false)
                 .artist_sections(music_sections())
                 .build(),
         );
@@ -602,7 +601,6 @@ mod tests {
                 source,
                 ChannelCaps::builder()
                     .searchable(kinds)
-                    .playlist_edit(false)
                     .artist_sections(music_sections())
                     .build(),
             );

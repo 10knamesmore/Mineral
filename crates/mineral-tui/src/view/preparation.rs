@@ -12,7 +12,7 @@ use crate::runtime::state::{AppState, CoverTransition};
 use ratatui::layout::{Position, Rect};
 use std::time::Instant;
 
-/// 绘制所需的只读状态；不包含后端连接、任务提交或终端输出能力。
+/// 绘制所需的只读状态；不包含后端连接或终端输出能力。
 pub(crate) struct FrameView<'a> {
     /// 本帧环境。
     pub(super) env: crate::components::frame::FrameEnv<'a>,

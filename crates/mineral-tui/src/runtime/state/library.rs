@@ -1,15 +1,14 @@
 //! server 数据的 client 端镜像/拉取缓存域:歌单、曲目、歌词,以及 ♥/本地完整播放次数装饰数据。
 //!
-//! 全部由 server 事件(TaskEvent)增量灌入;「key 不存在」一律表示还没拉到 /
-//! 拉失败,渲染端按 loading / 缺省处理。
+//! 曲库订阅和单曲统计回执分别更新内容和装饰数据。
 
 use std::collections::hash_map::Entry;
 use std::time::Instant;
 
+use mineral_client::operation::SubmitError;
 use mineral_common::revision::Revision;
 use mineral_model::{Album, AlbumId, AlbumTrack, ArtistId, Lyrics, PlaylistId, SongId, SourceKind};
-use mineral_protocol::SubscriptionDemand;
-use mineral_task::Priority;
+use mineral_protocol::{ReadIntent, SubscriptionDemand};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::ArtistAlbumListing;
@@ -41,8 +40,7 @@ pub struct LibraryData {
     /// 用户装饰不修改它。
     pub tracks_generation: Revision,
 
-    /// 已交给统一提交层的歌单；容量不足由提交层保留并重试，prefetch 不重复登记。
-    /// 远端任务失败或结果未知后不会自动重发。
+    /// 歌单订阅与已提交的读取需求。
     pub tracks_requested: FxHashMap<PlaylistId, PlaylistRequests>,
 
     /// 歌曲 id → 完整结构化歌词(原文 / 逐字 / 翻译 / 罗马音);不在 map 里表示还没拉到 /
@@ -60,6 +58,7 @@ pub struct LibraryData {
 /// 专辑元数据不含曲目。曲目只保留带原始位置和用户装饰的投影。
 pub(crate) struct AlbumDetail {
     pub header: Album,
+
     pub tracks: CollectionTracks,
 }
 
@@ -84,7 +83,7 @@ impl AlbumDetail {
 /// 专辑详情请求的生命周期，失败只在下一次导航后重试。
 pub(crate) enum AlbumRequest {
     /// 已提交的最高优先级；选中后台请求时只提交一次升级。
-    Loading(Priority),
+    Loading(ReadIntent),
 
     /// 当前光标停留期间已经失败。
     Failed(Instant),
@@ -95,7 +94,7 @@ impl LibraryData {
     pub(crate) fn needs_album(
         &self,
         id: &AlbumId,
-        priority: Priority,
+        intent: ReadIntent,
         changed_at: Instant,
     ) -> bool {
         !self
@@ -104,8 +103,12 @@ impl LibraryData {
             .is_some_and(|detail| detail.tracks.fresh)
             && match self.albums_requested.get(id) {
                 None => true,
-                Some(AlbumRequest::Loading(submitted)) => priority > *submitted,
-                Some(AlbumRequest::Failed(at)) => priority == Priority::User && *at != changed_at,
+                Some(AlbumRequest::Loading(submitted)) => {
+                    *submitted == ReadIntent::Prefetch && intent == ReadIntent::Foreground
+                }
+                Some(AlbumRequest::Failed(at)) => {
+                    intent == ReadIntent::Foreground && *at != changed_at
+                }
             }
     }
 
@@ -114,14 +117,14 @@ impl LibraryData {
         if self
             .albums_requested
             .values()
-            .any(|request| matches!(request, AlbumRequest::Loading(Priority::Background)))
+            .any(|request| matches!(request, AlbumRequest::Loading(ReadIntent::Prefetch)))
         {
             return None;
         }
         self.albums
             .iter()
             .map(|album| &album.data.id)
-            .find(|id| self.needs_album(id, Priority::Background, changed_at))
+            .find(|id| self.needs_album(id, ReadIntent::Prefetch, changed_at))
     }
 
     /// 专辑详情失败时给界面结构化状态，不暴露后端错误文本。
@@ -135,9 +138,9 @@ impl LibraryData {
     }
 
     /// 提交详情后登记在途状态。
-    pub(crate) fn request_album(&mut self, id: AlbumId, priority: Priority) {
+    pub(crate) fn request_album(&mut self, id: AlbumId, intent: ReadIntent) {
         self.albums_requested
-            .insert(id, AlbumRequest::Loading(priority));
+            .insert(id, AlbumRequest::Loading(intent));
     }
 
     /// 失败收束后，在当前导航位置停止重试。
@@ -244,6 +247,12 @@ pub(crate) struct LocalPlayCounts {
 
     /// 上一 tick 已检查的 selection；变化后才允许重试缺失值。
     selected: Option<SongId>,
+
+    /// 本地队列压力导致未提交时，允许下一帧再试一次。
+    retry_unsent: bool,
+
+    /// 统计采集范围变化后，旧回执不能覆盖新查询。
+    generation: Revision,
 }
 
 /// 一首歌在本地完播次数 cache 中的完整状态。
@@ -265,6 +274,8 @@ impl LocalPlayCounts {
         Self {
             entries: FxHashMap::default(),
             selected: None,
+            retry_unsent: false,
+            generation: Revision::default(),
         }
     }
 
@@ -293,26 +304,32 @@ impl LocalPlayCounts {
             .all(|entry| !matches!(entry, LocalPlayCountEntry::Ready(_)))
     }
 
-    /// 进入一个 selection，并判断是否应发起查询。
-    ///
-    /// 成功值直接命中 cache，不因移动 selection 重查；失败结果只在当前 selection 内
-    /// 抑制重试，离开后再进入可重新查询。若该歌曲已有请求在飞行，则不重复提交。
-    ///
-    /// # Params:
-    ///   - `song_id`: 新选中的歌曲
-    ///
-    /// # Return:
-    ///   本次需要提交查询时为 `true`
-    pub(crate) fn enter_selection(&mut self, song_id: &SongId) -> bool {
-        if self.selected.as_ref() == Some(song_id) {
-            return false;
+    pub(crate) fn generation(&self) -> Revision {
+        self.generation
+    }
+
+    /// 缓存命中或查询在途时复用；已提交的失败请求等待重新选中后再查。
+    pub(crate) fn request(
+        &mut self,
+        song_id: SongId,
+        submit: impl FnOnce(SongId, Revision) -> Result<(), SubmitError>,
+    ) {
+        let reselected = self.selected.as_ref() != Some(&song_id);
+        if !reselected && !self.retry_unsent {
+            return;
         }
         self.selected = Some(song_id.clone());
-        match self.entries.entry(song_id.clone()) {
-            Entry::Occupied(_) => false,
-            Entry::Vacant(entry) => {
+        self.retry_unsent = false;
+        let Entry::Vacant(entry) = self.entries.entry(song_id.clone()) else {
+            return;
+        };
+        match submit(song_id, self.generation) {
+            Ok(()) => {
                 entry.insert(LocalPlayCountEntry::Loading);
-                true
+            }
+            Err(error) => {
+                self.retry_unsent = reselected && error != SubmitError::Disconnected;
+                mineral_log::warn!(target: "prefetch", ?error, retry = self.retry_unsent, "播放统计查询未提交");
             }
         }
     }
@@ -379,5 +396,7 @@ impl LocalPlayCounts {
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
         self.selected = None;
+        self.retry_unsent = false;
+        self.generation = self.generation.next();
     }
 }

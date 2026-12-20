@@ -5,9 +5,9 @@ use mineral_client::operation::SubmitError;
 use mineral_common::revision::Revision;
 use mineral_model::{SearchKind, SourceKind};
 use mineral_protocol::{
-    AdvanceSubscription, SubscriptionDemand, SubscriptionId, SubscriptionTopic,
+    AdvanceSubscription, ReadIntent, SearchPayload, SubscriptionDemand, SubscriptionId,
+    SubscriptionTopic,
 };
-use mineral_task::{Priority, SearchPayload};
 use rustc_hash::FxHashMap;
 
 use crate::runtime::backend::Backend;
@@ -92,7 +92,7 @@ impl SearchSession {
         client.advance(AdvanceSubscription {
             subscription,
             demand: SubscriptionDemand::Next,
-            priority: Priority::User,
+            intent: ReadIntent::Foreground,
         })?;
         self.batch_requested(kind, batch);
         Ok(())
@@ -249,7 +249,7 @@ impl SearchSession {
 #[cfg(test)]
 mod tests {
     use mineral_model::SearchKind;
-    use mineral_task::SearchPayload;
+    use mineral_protocol::SearchPayload;
 
     use crate::test_support::endserenading;
 

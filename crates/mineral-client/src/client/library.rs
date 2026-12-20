@@ -1,20 +1,35 @@
-//! 喜欢状态操作与本地播放统计查询。
+//! 曲库读取、喜欢状态操作与本地播放统计查询。
 
-use std::sync::Arc;
-
-use mineral_model::{RefreshScope, Song, SongId};
-use mineral_protocol::{FailureKind, OperationResult, Request};
-use mineral_task::TaskEvent;
+use mineral_model::{AlbumId, ArtistId, RefreshScope, Song, SongId};
+use mineral_protocol::{
+    FailureKind, OperationResult, ReadIntent, Request, Response, SongStatsWire, SubscriptionTopic,
+};
 
 use super::Client;
-use crate::operation::{Outcome, Pending, SubmitError, decode_applied};
+use crate::operation::{Outcome, Pending, SubmitError, decode_applied, decode_query};
 
 impl Client {
-    /// Invalidate server reads and start favorites sync for a playlist list refresh.
-    /// After acknowledgement, discard stale reads and request fresh data.
+    /// 刷新成功后调用 [`Self::invalidate_collection_reads`] 清理旧详情。
+    /// 目录由 daemon 发布新快照；单项详情按需重新读取。
     pub fn refresh_collections(&self, scope: RefreshScope) -> Result<Pending<()>, SubmitError> {
         self.submit(Request::RefreshCollections(scope), decode_applied)
     }
+
+    /// 通过 [`crate::state::Mirror::drain_events`] 交付专辑详情，可能先收到缓存。
+    /// 相同读取可提升到前台；收到新鲜结果或失败后自动退订。
+    pub fn request_album(&self, id: AlbumId, intent: ReadIntent) -> Result<(), SubmitError> {
+        self.session
+            .handle
+            .request_detail(SubscriptionTopic::Album(id), intent)
+    }
+
+    /// 复用同一艺人的详情读取。成功或失败后自动退订，结果从事件流取走。
+    pub fn request_artist(&self, id: ArtistId, intent: ReadIntent) -> Result<(), SubmitError> {
+        self.session
+            .handle
+            .request_detail(SubscriptionTopic::Artist(id), intent)
+    }
+
     /// 切换喜欢状态。
     ///
     /// # Params:
@@ -45,48 +60,16 @@ impl Client {
         )
     }
 
-    /// 请求一首歌的本地播放统计;结果以 [`TaskEvent::LocalPlayCountFetched`] 进事件流。
-    ///
-    /// # Params:
-    ///   - `id`: 目标歌曲
-    pub fn request_song_stats(&self, id: SongId) {
-        let query_id = id.clone();
-        let event_id = id;
-        let pending = match self.submit(
-            mineral_protocol::Request::QuerySongStats(query_id),
-            move |result, _request_name| {
-                let count = match result {
-                    OperationResult::Query(response) => match *response {
-                        mineral_protocol::Response::SongStats(stats) => stats.map(|s| s.play_count),
-                        _ => None,
-                    },
-                    _ => None,
-                };
-                Outcome::Applied(count)
-            },
-        ) {
-            Ok(pending) => pending,
-            Err(error) => {
-                mineral_log::warn!(target: "ipc", error = mineral_log::chain(&error), "播放统计查询未提交");
-                self.mirror()
-                    .push_event(mineral_protocol::Event::Task(Box::new(
-                        TaskEvent::LocalPlayCountFetched {
-                            song_id: event_id,
-                            count: None,
-                        },
-                    )));
-                return;
-            }
-        };
-        let mirror = Arc::clone(self.mirror());
-        tokio::spawn(async move {
-            let count = pending.outcome().await.into_success().flatten();
-            mirror.push_event(mineral_protocol::Event::Task(Box::new(
-                TaskEvent::LocalPlayCountFetched {
-                    song_id: event_id,
-                    count,
-                },
-            )));
-        });
+    /// 查询本地播放统计。成功结果中的 `None` 表示没有可用统计，零次播放保留为 `Some`。
+    pub fn request_song_stats(
+        &self,
+        id: SongId,
+    ) -> Result<Pending<Option<SongStatsWire>>, SubmitError> {
+        self.submit(Request::QuerySongStats(id), |result, name| {
+            decode_query(result, name, |response| match response {
+                Response::SongStats(stats) => Some(stats),
+                _ => None,
+            })
+        })
     }
 }

@@ -1049,11 +1049,11 @@ mod tests {
             advance(&mut app);
         }
         {
-            let tasks = submitted
+            let advances = submitted
                 .advances
                 .lock()
                 .map_err(|e| color_eyre::eyre::eyre!("探针锁中毒: {e}"))?;
-            let track_fetches = tasks
+            let track_fetches = advances
                 .iter()
                 .filter(|request| request.demand == SubscriptionDemand::Complete)
                 .count();
@@ -1066,11 +1066,11 @@ mod tests {
         press(&mut app, KeyCode::Char('a'));
         advance(&mut app);
         {
-            let tasks = submitted
+            let advances = submitted
                 .advances
                 .lock()
                 .map_err(|e| color_eyre::eyre::eyre!("探针锁中毒: {e}"))?;
-            assert_eq!(tasks.len(), 3, "重复进搜索态不应重复提交");
+            assert_eq!(advances.len(), 3, "重复进搜索态不应重复提交");
         }
 
         // Library 视图按 `/` 不触发补拉(深度搜索只服务 Playlists 过滤)。
@@ -1086,12 +1086,12 @@ mod tests {
         press(&mut app, KeyCode::Char('/'));
         press(&mut app, KeyCode::Char('a'));
         advance(&mut app);
-        let tasks = submitted
+        let advances = submitted
             .advances
             .lock()
             .map_err(|e| color_eyre::eyre::eyre!("探针锁中毒: {e}"))?;
         assert_eq!(
-            tasks
+            advances
                 .iter()
                 .filter(|request| request.demand == SubscriptionDemand::Complete)
                 .count(),
@@ -1122,7 +1122,7 @@ mod tests {
         press(&mut app, KeyCode::Char('/'));
         press(&mut app, KeyCode::Char('a'));
         crate::runtime::prefetch::tick(&mut app.state, app.client.as_ref(), Vec::new());
-        let tasks = submitted
+        let advances = submitted
             .advances
             .lock()
             .map_err(|e| color_eyre::eyre::eyre!("{e}"))?;
@@ -1130,7 +1130,7 @@ mod tests {
             .subscriptions
             .lock()
             .map_err(|e| color_eyre::eyre::eyre!("{e}"))?;
-        assert!(tasks.iter().any(|request| {
+        assert!(advances.iter().any(|request| {
             request.demand == SubscriptionDemand::Complete
                 && subscriptions.iter().any(|(subscription, topic)| {
                     *subscription == request.subscription
@@ -1150,11 +1150,11 @@ mod tests {
         let (cfg, _warnings) = crate::config::load_tui(&path)?;
         app.apply_config(std::sync::Arc::new(cfg));
         press(&mut app, KeyCode::Char('/'));
-        let tasks = submitted
+        let advances = submitted
             .advances
             .lock()
             .map_err(|e| color_eyre::eyre::eyre!("探针锁中毒: {e}"))?;
-        assert!(tasks.is_empty(), "deep 关闭时不应提交补拉");
+        assert!(advances.is_empty(), "deep 关闭时不应提交补拉");
         Ok(())
     }
 

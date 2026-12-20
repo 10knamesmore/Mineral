@@ -12,12 +12,15 @@ use color_eyre::eyre::{WrapErr, bail, eyre};
 use mineral_client::Client;
 use mineral_client::connection::ClientConfig;
 use mineral_client::state::PlayerMirror;
-use mineral_model::{Song, SongId, SourceKind};
-use mineral_protocol::{
-    AdvanceSubscription, PlayMode, QueueContextWire, Request, SocketWire, Subscription,
-    SubscriptionDemand, SubscriptionTopic,
+use mineral_model::{
+    AlbumId, CollectionCategory, LyricLine, Lyrics, PlaylistId, RefreshScope, Song, SongId,
+    SourceKind,
 };
-use mineral_task::{ChannelFetchKind, Priority, TaskKind};
+use mineral_protocol::{
+    AdvanceSubscription, Event, LibraryEvent, PlayMode, QueueContextWire, ReadIntent, Request,
+    SocketWire, Subscription, SubscriptionDemand, SubscriptionTopic,
+};
+use tokio::fs;
 use tokio::time::timeout;
 
 /// 订阅推送 / 收敛的通用等待上限。
@@ -467,24 +470,40 @@ async fn set_play_mode_applies_directly() -> color_eyre::Result<()> {
     Ok(())
 }
 
-/// 任务摘要订阅:订阅即得当前快照(变更推送由 daemon 的 change-only watch 承担)。
+/// 订阅读取活动即得当前快照；批量预取失败时仍能逐项收到结果。
 #[tokio::test]
-async fn tasks_subscription_delivers_snapshot() -> color_eyre::Result<()> {
-    let daemon = Daemon::spawn("tasks", None)?;
+async fn reads_subscription_delivers_snapshot() -> color_eyre::Result<()> {
+    let daemon = Daemon::spawn("reads", None)?;
     daemon.wait_ready()?;
-    let client = daemon.connect("tasks").await?;
-    client.subscribe(SubscriptionTopic::Tasks)?;
-    wait_until("首个任务摘要", || client.tasks_snapshot().is_some()).await?;
-    // 提交一批任务:会话不被摘要订阅阻塞,任务事件照常回流。
+    let client = daemon.connect("reads").await?;
+    client.subscribe(SubscriptionTopic::Reads)?;
+    client.wait_subscriptions_ready(WAIT).await;
+    let activity = client
+        .read_activity()
+        .ok_or_else(|| eyre!("缺少读取活动快照"))?;
+    assert_eq!(
+        activity.running + activity.queued,
+        activity.by_kind.values().sum::<usize>()
+    );
+
+    let mut pending = Vec::new();
     for index in 0..20 {
-        client.fire(Request::SubmitTask(
-            TaskKind::ChannelFetch(ChannelFetchKind::Lyrics {
-                song_id: SongId::new(SourceKind::MINERAL, format!("missing{index}")),
-            }),
-            Priority::Background,
-        ));
+        let id = AlbumId::new(SourceKind::MINERAL, format!("missing{index}"));
+        client.request_album(id.clone(), ReadIntent::Prefetch)?;
+        pending.push(id);
     }
-    assert!(client.connected(), "提交任务不应影响会话");
+    wait_until("收到全部专辑预取失败事件", || {
+        for event in client.mirror().drain_events() {
+            if let Event::Library(event) = event
+                && let LibraryEvent::AlbumDetailFailed { id } = *event
+            {
+                pending.retain(|album| album != &id);
+            }
+        }
+        pending.is_empty()
+    })
+    .await?;
+    assert!(client.connected(), "批量预取不应影响会话");
     Ok(())
 }
 
@@ -514,7 +533,7 @@ async fn service_info_replays_and_changes_after_daemon_reload() -> color_eyre::R
     client.subscribe(SubscriptionTopic::Events(Subscription::ServiceInfo))?;
     wait_until("订阅重放当前能力", || {
         client.mirror().drain_events().into_iter().any(|event| {
-            matches!(event, mineral_protocol::Event::ServiceInfoChanged { info }
+            matches!(event, Event::ServiceInfoChanged { info }
                 if info.queue_transforms == initial.queue_transforms
                     && info.play_counts.enabled == initial.play_counts.enabled)
         })
@@ -534,7 +553,7 @@ async fn service_info_replays_and_changes_after_daemon_reload() -> color_eyre::R
     )?;
     wait_until("业务能力变更推送", || {
         client.mirror().drain_events().into_iter().any(|event| {
-            matches!(event, mineral_protocol::Event::ServiceInfoChanged { info }
+            matches!(event, Event::ServiceInfoChanged { info }
                 if info.queue_transforms == ["Reverse queue"]
                     && info.play_counts.enabled
                     && info.play_counts.excluded_sources == ["bilibili"])
@@ -552,26 +571,26 @@ async fn service_info_replays_and_changes_after_daemon_reload() -> color_eyre::R
     Ok(())
 }
 
-/// A real daemon reads playlist subscriptions and plays their media; reconnects reuse the catalog.
+/// 本地播放同步媒体信息和歌词；重连复用目录，显式刷新后才看到新增文件。
 #[tokio::test]
 async fn local_library_load_playback_and_reconnect() -> color_eyre::Result<()> {
-    /// Read the local playlist identity from the public library snapshot.
-    async fn local_playlist_id(client: &Client) -> color_eyre::Result<mineral_model::PlaylistId> {
-        client.fire(Request::SubmitTask(
-            TaskKind::ChannelFetch(ChannelFetchKind::MyPlaylists {
-                source: SourceKind::LOCAL,
-            }),
-            Priority::User,
-        ));
+    /// 只消费已订阅的目录快照，等待本地歌单包含预期数量的曲目。
+    async fn local_playlist_id(
+        client: &Client,
+        track_count: u64,
+    ) -> color_eyre::Result<PlaylistId> {
         let mut found = None;
-        wait_until("local library snapshot", || {
+        wait_until(&format!("本地歌单包含 {track_count} 首歌"), || {
             for event in client.mirror().drain_events() {
-                if let mineral_protocol::Event::Task(event) = event
-                    && let mineral_task::TaskEvent::LibrarySnapshot { playlists } = *event
+                if let Event::Library(event) = event
+                    && let LibraryEvent::LibrarySnapshot { playlists } = *event
                 {
                     found = playlists
                         .into_iter()
-                        .find(|playlist| playlist.source() == SourceKind::LOCAL)
+                        .find(|playlist| {
+                            playlist.source() == SourceKind::LOCAL
+                                && playlist.track_count == track_count
+                        })
                         .map(|playlist| playlist.id);
                 }
             }
@@ -588,6 +607,7 @@ async fn local_library_load_playback_and_reconnect() -> color_eyre::Result<()> {
         48_000,
     )?;
     let root = music.path().canonicalize()?;
+    fs::write(root.join("first.lrc"), "[00:01.25]local lyric").await?;
     let root_lua = serde_json::to_string(&root)?;
     let config =
         format!("return {{ sources = {{ [\"local\"] = {{ roots = {{ {root_lua} }} }} }} }}");
@@ -595,25 +615,24 @@ async fn local_library_load_playback_and_reconnect() -> color_eyre::Result<()> {
     daemon.wait_ready()?;
     let client = daemon.connect("local-library").await?;
     client.subscribe(SubscriptionTopic::Player)?;
-    client.subscribe(SubscriptionTopic::Events(Subscription::Task))?;
+    client.subscribe(SubscriptionTopic::Events(Subscription::Library))?;
     client.subscribe(SubscriptionTopic::Events(Subscription::Lifecycle))?;
-    let playlist_id = local_playlist_id(&client).await?;
+    let playlist_id = local_playlist_id(&client, 1).await?;
     let playlist_topic = SubscriptionTopic::Playlist(playlist_id.clone());
     let subscription = client.subscribe(playlist_topic.clone())?;
     client.advance(AdvanceSubscription {
         subscription,
         demand: SubscriptionDemand::Next,
-        priority: Priority::User,
+        intent: ReadIntent::Foreground,
     })?;
     let mut selected = None;
     wait_until("local playlist detail", || {
         for event in client.mirror().drain_events() {
-            if let mineral_protocol::Event::Task(event) = event
-                && let mineral_task::TaskEvent::PlaylistDetailFetched {
+            if let Event::Library(event) = event
+                && let LibraryEvent::PlaylistDetailFetched {
                     id,
                     detail,
                     fresh: true,
-                    ..
                 } = *event
                 && id == playlist_id
             {
@@ -628,6 +647,7 @@ async fn local_library_load_playback_and_reconnect() -> color_eyre::Result<()> {
     })
     .await?;
     let song = selected.ok_or_else(|| eyre!("missing local song"))?;
+    assert!(client.mirror().subscription_seen(subscription));
     client.unsubscribe(&playlist_topic)?;
     assert!(
         client
@@ -656,6 +676,18 @@ async fn local_library_load_playback_and_reconnect() -> color_eyre::Result<()> {
         })
     })
     .await?;
+    let lyrics = Lyrics {
+        lines: vec![LyricLine::timed(1_250, "local lyric")],
+    };
+    wait_until("本地歌词及对应的歌曲 ID", || {
+        client.mirror().read_player(|player| {
+            player.current().is_some_and(|current| {
+                current.current_lyrics_song_id.as_ref() == Some(&song.id)
+                    && current.current_lyrics.as_ref() == Some(&lyrics)
+            })
+        })
+    })
+    .await?;
     // Files added after the first load do not appear merely because a client reconnects.
     mineral_test::write_wav(&root.join("later.wav"), &[100; 4_800], 1, 48_000)?;
     let other = daemon.connect("local-library-reconnect").await?;
@@ -669,11 +701,8 @@ async fn local_library_load_playback_and_reconnect() -> color_eyre::Result<()> {
         })
     })
     .await?;
-    other.subscribe(SubscriptionTopic::Events(
-        mineral_protocol::Subscription::Task,
-    ))?;
-    // 重连后公开库列表仍解析到同一本地歌单 identity。
-    let reconnected_id = local_playlist_id(&other).await?;
+    other.subscribe(SubscriptionTopic::Events(Subscription::Library))?;
+    let reconnected_id = local_playlist_id(&other, 1).await?;
     assert_eq!(
         reconnected_id, playlist_id,
         "重连后库列表应给出同一本地歌单 id"
@@ -682,19 +711,19 @@ async fn local_library_load_playback_and_reconnect() -> color_eyre::Result<()> {
     other.advance(AdvanceSubscription {
         subscription,
         demand: SubscriptionDemand::Complete,
-        priority: Priority::User,
+        intent: ReadIntent::Foreground,
     })?;
     let mut reconnected_songs = None;
     wait_until("reconnect reads the same local catalog", || {
         for event in other.mirror().drain_events() {
-            if let mineral_protocol::Event::Task(event) = event
-                && let mineral_task::TaskEvent::PlaylistDetailFetched {
+            if let Event::Library(event) = event
+                && let LibraryEvent::PlaylistDetailFetched {
                     id,
                     detail,
                     fresh: true,
-                    ..
                 } = *event
                 && id == playlist_id
+                && detail.complete
             {
                 reconnected_songs = Some(detail.playlist.entries);
             }
@@ -703,12 +732,17 @@ async fn local_library_load_playback_and_reconnect() -> color_eyre::Result<()> {
     })
     .await?;
     let reconnected_songs = reconnected_songs.ok_or_else(|| eyre!("missing local playlist"))?;
+    assert!(other.mirror().subscription_seen(subscription));
     assert_eq!(reconnected_songs.len(), 1);
     assert_eq!(
         reconnected_songs.first().map(|entry| &entry.song.id),
         Some(&song.id)
     );
     other.unsubscribe(&playlist_topic)?;
+    let scope = RefreshScope::Collections(CollectionCategory::Playlists);
+    let outcome = other.refresh_collections(scope)?.outcome().await;
+    assert!(outcome.is_success(), "刷新歌单目录应成功: {outcome:?}");
+    assert_eq!(local_playlist_id(&other, 2).await?, playlist_id);
     assert!(client.stop().await.is_success());
     Ok(())
 }
