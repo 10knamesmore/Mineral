@@ -7,9 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crossterm::Command;
 use crossterm::event::{
-    DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
-    EnableFocusChange, EnableMouseCapture, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
-    PushKeyboardEnhancementFlags,
+    DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -76,7 +75,6 @@ impl Tui {
         execute!(
             io::stdout(),
             EnterAlternateScreen,
-            EnableMouseCapture,
             EnableFocusChange,
             EnableBracketedPaste
         )?;
@@ -216,9 +214,7 @@ impl Drop for Tui {
 /// 未初始化的情况下报错。若标题栈已 push,先 pop 再还原其它状态。
 fn restore_terminal(title_pushed: &Arc<AtomicBool>) -> io::Result<()> {
     if is_raw_mode_enabled().unwrap_or(false) {
-        // 先 pop kitty keyboard protocol(没 push 成功的终端 ignore 即可),
-        // 再 pop 标题栈,最后 LeaveAlternateScreen / 关 mouse capture / disable raw,
-        // 顺序对称于 enter。
+        // 离开备用屏幕前恢复键盘协议和窗口标题。
         let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
         if title_pushed.load(Ordering::SeqCst) {
             let _ = execute!(io::stdout(), PopWindowTitle);
@@ -228,7 +224,6 @@ fn restore_terminal(title_pushed: &Arc<AtomicBool>) -> io::Result<()> {
         execute!(
             io::stdout(),
             LeaveAlternateScreen,
-            DisableMouseCapture,
             DisableFocusChange,
             DisableBracketedPaste
         )?;
