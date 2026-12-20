@@ -5,9 +5,9 @@ use std::future::Future;
 use async_stream::try_stream;
 use mineral_model::{Album, CachePolicy, Playlist};
 
+use crate::Result;
 use crate::fetch::{FetchSnapshot, FetchStream, fresh_snapshot};
-use crate::store::{NamespaceStore, StoreError};
-use crate::{Error, Result};
+use crate::store::{NamespaceStore, StoreResult};
 
 /// An optional cached list followed by a fresh list, or a terminal error.
 /// Poll until exhaustion to finish refreshing; dropping the stream cancels further work.
@@ -29,7 +29,7 @@ pub fn playlists_with_cache<'a>(
     Box::pin(try_stream! {
         let cached = match (policy, store) {
             (CachePolicy::UseCache, Some(store)) => {
-                store.get_my_playlists_cache().await.map_err(storage_error)?
+                cached_list(store, "playlists", store.get_my_playlists_cache().await)
             }
             _ => None,
         };
@@ -38,7 +38,7 @@ pub fn playlists_with_cache<'a>(
         }
         let playlists = fetch.await?;
         if let Some(store) = store {
-            store.put_my_playlists_cache(&playlists).await.map_err(storage_error)?;
+            save_list(store, "playlists", policy, store.put_my_playlists_cache(&playlists).await)?;
         }
         yield FetchSnapshot::Fresh(playlists);
     })
@@ -53,7 +53,7 @@ pub fn albums_with_cache<'a>(
     Box::pin(try_stream! {
         let cached = match (policy, store) {
             (CachePolicy::UseCache, Some(store)) => {
-                store.get_my_albums_cache().await.map_err(storage_error)?
+                cached_list(store, "albums", store.get_my_albums_cache().await)
             }
             _ => None,
         };
@@ -62,14 +62,36 @@ pub fn albums_with_cache<'a>(
         }
         let albums = fetch.await?;
         if let Some(store) = store {
-            store.put_my_albums_cache(&albums).await.map_err(storage_error)?;
+            save_list(store, "albums", policy, store.put_my_albums_cache(&albums).await)?;
         }
         yield FetchSnapshot::Fresh(albums);
     })
 }
 
-fn storage_error(source: StoreError) -> Error {
-    Error::Storage {
-        source: Box::new(source),
+fn cached_list<T>(
+    store: &dyn NamespaceStore,
+    collection: &str,
+    result: StoreResult<Option<Vec<T>>>,
+) -> Option<Vec<T>> {
+    result.unwrap_or_else(|error| {
+        mineral_log::warn!(target: "channel", source = store.source().name(), collection,
+            error = mineral_log::chain(&error), "collection cache read failed");
+        None
+    })
+}
+
+fn save_list(
+    store: &dyn NamespaceStore,
+    collection: &str,
+    policy: CachePolicy,
+    result: StoreResult<()>,
+) -> Result<()> {
+    if let Err(error) = result {
+        if policy == CachePolicy::Reload {
+            return Err(error.into());
+        }
+        mineral_log::warn!(target: "channel", source = store.source().name(), collection,
+            error = mineral_log::chain(&error), "collection cache write failed");
     }
+    Ok(())
 }

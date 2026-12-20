@@ -6,12 +6,14 @@
 
 use std::sync::Arc;
 
+use async_stream::try_stream;
 use async_trait::async_trait;
+use futures_util::{Stream, StreamExt, TryStreamExt, stream};
 use mineral_channel_core::store::NamespaceStore;
 use mineral_channel_core::{
     ArtistSectionKind, ArtistSections, BatchStream, ChannelCaps, CollectionStream, Error,
-    FetchStream, MusicChannel, Page, PlaylistDetail, Result, fresh_collection, fresh_snapshot,
-    page_batches, playlists_with_cache,
+    FetchSnapshot, FetchStream, MusicChannel, Page, PlaylistDetail, Result, fresh_collection,
+    fresh_snapshot, page_batches, playlists_with_cache,
 };
 use mineral_model::CachePolicy;
 use mineral_model::{
@@ -22,16 +24,20 @@ use mineral_playback::{
     DirectPreparedPlayback, Error as PlaybackError, PlaybackProvider, PlaybackRequest,
     PreparedPlayback,
 };
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use tokio_util::sync::CancellationToken;
 
 use crate::api;
 use crate::config::BilibiliConfig;
-use crate::convert;
+use crate::convert::{self, FavEntryPlan};
 use crate::credential::StoredBilibiliAuth;
 use crate::error::{ApiCodeError, Error as BilibiliError};
 use crate::transport::Transport;
+use crate::wire::fav::FavMedia;
 use crate::wire::view::VideoInfo;
+
+/// 一次详情读取最多同时展开四个 BV，每个 BV 的分 P 共用一次 view。
+const VIEW_CONCURRENCY: usize = 4;
 
 /// 哔哩哔哩 channel 实例。guest 模式(无登录)可搜索 / 详情 / 取流;带登录态(见
 /// [`Self::with_credential`])额外解锁「我的收藏夹」+ 高码率。
@@ -85,6 +91,59 @@ impl BilibiliChannel {
     /// 暴露内部 transport,给不在 `MusicChannel` 范围内的端点用(二维码登录 generate/poll)。
     pub fn transport(&self) -> &Transport {
         &self.transport
+    }
+
+    fn videos(&self, bvids: FxHashSet<String>) -> impl Stream<Item = (String, Result<Album>)> + '_ {
+        stream::iter(bvids)
+            .map(move |bvid| async move {
+                let album = api::view::video_info(&self.transport, &bvid)
+                    .await
+                    .and_then(convert::view_to_album)
+                    .map_err(map_err);
+                (bvid, album)
+            })
+            .buffer_unordered(VIEW_CONCURRENCY)
+    }
+
+    /// 只展开本页的多 P 视频；按收藏顺序拼回每个 BV 的分 P。
+    async fn favorite_page(&self, medias: Vec<FavMedia>) -> Result<Vec<Song>> {
+        let plans = medias
+            .into_iter()
+            .filter_map(|media| convert::plan_fav_entry(media).transpose())
+            .collect::<crate::Result<Vec<_>>>()
+            .map_err(map_err)?;
+        let bvids = plans
+            .iter()
+            .filter_map(|plan| match plan {
+                FavEntryPlan::Expand { bvid, .. } => Some(bvid.clone()),
+                FavEntryPlan::Single(_) => None,
+            })
+            .collect();
+        let mut videos = self.videos(bvids);
+        let mut expanded = FxHashMap::default();
+        while let Some((bvid, result)) = videos.next().await {
+            match result {
+                Ok(album) => {
+                    expanded.insert(bvid, album.tracks);
+                }
+                Err(error) if expansion_should_abort(&error) => return Err(error),
+                Err(error) => {
+                    mineral_log::warn!(target: "bilibili", bvid,
+                        error = mineral_log::chain(&error), "多 P 收藏条目返回内容业务错误，降级为单行");
+                }
+            }
+        }
+        let mut songs = Vec::new();
+        for plan in plans {
+            match plan {
+                FavEntryPlan::Single(song) => songs.push(song),
+                FavEntryPlan::Expand { bvid, fallback } => match expanded.get(&bvid) {
+                    Some(tracks) => songs.extend(tracks.iter().map(|track| track.song.clone())),
+                    None => songs.push(fallback),
+                },
+            }
+        }
+        Ok(songs)
     }
 }
 
@@ -189,29 +248,22 @@ impl MusicChannel for BilibiliChannel {
     }
 
     async fn songs_detail(&self, ids: &[SongId], _cache: CachePolicy) -> Result<Vec<Song>> {
-        // 按 bvid 去重取 view,产出各 P 的 Song,再过滤回请求的 id(同视频不重复取 view)。
-        let wanted: FxHashSet<String> = ids.iter().map(|i| i.as_str().to_owned()).collect();
-        let mut bvids = Vec::<String>::new();
-        for id in ids {
-            if let Some((bvid, _)) = parse_song_ref(id)
-                && !bvids.contains(&bvid)
-            {
-                bvids.push(bvid);
-            }
-        }
-        let mut out = Vec::<Song>::new();
-        for bvid in bvids {
-            let info = api::view::video_info(&self.transport, &bvid)
-                .await
-                .map_err(map_err)?;
-            for track in convert::view_to_album(info).map_err(map_err)?.tracks {
-                let song = track.song;
-                if wanted.contains(song.id.as_str()) {
-                    out.push(song);
+        let bvids = ids
+            .iter()
+            .filter_map(parse_song_ref)
+            .map(|(bvid, _)| bvid)
+            .collect();
+        let wanted = ids.iter().collect::<FxHashSet<_>>();
+        let mut videos = self.videos(bvids);
+        let mut songs = FxHashMap::default();
+        while let Some((_, album)) = videos.next().await {
+            for track in album?.tracks {
+                if wanted.contains(&track.song.id) {
+                    songs.insert(track.song.id.clone(), track.song);
                 }
             }
         }
-        Ok(out)
+        Ok(ids.iter().filter_map(|id| songs.get(id).cloned()).collect())
     }
 
     fn album_detail<'a>(&'a self, id: &'a AlbumId, _cache: CachePolicy) -> FetchStream<'a, Album> {
@@ -253,55 +305,24 @@ impl MusicChannel for BilibiliChannel {
         id: &'a PlaylistId,
         _cache: CachePolicy,
     ) -> FetchStream<'a, PlaylistDetail> {
-        fresh_snapshot(async move {
-            // 自身内容业务码可降级为 unavailable 单行；解析、无效响应及全局故障
-            // 必须中止整夹，避免将系统性故障伪装成一批失效视频。
+        Box::pin(try_stream! {
             let fid = id.as_str();
-            let list = api::fav::all_resources(&self.transport, fid)
-                .await
-                .map_err(map_err)?;
-            let mut songs = Vec::<Song>::new();
-            for media in list.medias.unwrap_or_default() {
-                let Some(plan) = convert::plan_fav_entry(media).map_err(map_err)? else {
-                    continue;
-                };
-                match plan {
-                    convert::FavEntryPlan::Single(song) => songs.push(song),
-                    convert::FavEntryPlan::Expand { bvid, fallback } => {
-                        match api::view::video_info(&self.transport, &bvid).await {
-                            Ok(info) => songs.extend(
-                                convert::view_to_album(info)
-                                    .map_err(map_err)?
-                                    .tracks
-                                    .into_iter()
-                                    .map(|track| track.song),
-                            ),
-                            Err(e) => {
-                                let err = map_err(e);
-                                if expansion_should_abort(&err) {
-                                    return Err(err);
-                                }
-                                mineral_log::warn!(
-                                    target: "bilibili",
-                                    bvid,
-                                    error = mineral_log::chain(&err),
-                                    "多 P 收藏条目返回内容业务错误,降级为单行"
-                                );
-                                songs.push(fallback);
-                            }
-                        }
-                    }
+            let mut pages = api::fav::resource_pages(&self.transport, fid);
+            let mut info = None;
+            let mut songs = Vec::new();
+            while let Some(page) = pages.try_next().await.map_err(map_err)? {
+                info = info.or(page.info);
+                songs.extend(self.favorite_page(page.medias.unwrap_or_default()).await?);
+                if !page.has_more {
+                    let playlist = convert::fav_list_to_playlist(fid, info.as_ref(), songs);
+                    yield FetchSnapshot::Fresh(PlaylistDetail::complete(playlist));
+                    break;
                 }
+                yield FetchSnapshot::Fresh(PlaylistDetail {
+                    playlist: convert::fav_list_to_playlist(fid, info.as_ref(), songs.clone()),
+                    complete: false,
+                });
             }
-            let playlist = match list.info {
-                Some(info) => convert::fav_list_to_playlist(fid, info, songs),
-                None => Playlist::builder()
-                    .id(id.clone())
-                    .name(fid.to_owned())
-                    .entries(mineral_model::PlaylistEntry::enumerate(songs))
-                    .build(),
-            };
-            Ok(PlaylistDetail::complete(playlist))
         })
     }
 

@@ -1,6 +1,7 @@
 //! 网易原生 DTO → `mineral_model` 类型的转换 helper。
 
 use mineral_channel_core::PageResult;
+use mineral_channel_core::store::CachedPlaylistEntry;
 use mineral_model::{
     Album, AlbumId, AlbumRef, AlbumTrack, Artist, ArtistId, ArtistRef, AudioFormat,
     CollectionIndex, MediaUrl, PlaybackMediaInfo, Playlist, PlaylistEntry, PlaylistId, Song,
@@ -137,33 +138,28 @@ pub(crate) fn playlist_info_to_model(
         .build())
 }
 
-/// 以 authoritative `trackIds[]` array coordinate join Song metadata，保留缺 metadata 的 gap。
-///
-/// Metadata Vec 的自身顺序不参与 Playlist order；duplicate SongId 可在不同 index 生成多个
-/// relation occurrence。
-///
-/// # Params:
-///   - `track_ids`: 远端 canonical playlist order
-///   - `songs`: 远端或缓存重建得到的 Song metadata
-///
-/// # Return:
-///   成功 join 的 PlaylistEntry；missing metadata 只跳过该 entry，不重编号后续 index。
-pub(crate) fn playlist_entries_from_order(
-    track_ids: &[TrackId],
-    songs: Vec<Song>,
-) -> Vec<PlaylistEntry> {
-    let by_id = songs
-        .into_iter()
-        .map(|song| (song.id.clone(), song))
-        .collect::<FxHashMap<SongId, Song>>();
+pub(crate) fn playlist_order(track_ids: &[TrackId]) -> Vec<CachedPlaylistEntry> {
     track_ids
         .iter()
         .zip(0_u64..)
-        .filter_map(|(track_id, index)| {
-            let id = SongId::new(SourceKind::NETEASE, track_id.id.to_string());
-            by_id.get(&id).cloned().map(|song| {
+        .map(|(track, index)| CachedPlaylistEntry {
+            index: CollectionIndex::new(index),
+            song_id: SongId::new(SourceKind::NETEASE, track.id.to_string()),
+        })
+        .collect()
+}
+
+/// 同一首歌可出现多次。缺少详情时保留后续条目的原始位置。
+pub(crate) fn playlist_entries_from_order(
+    order: &[CachedPlaylistEntry],
+    songs: &FxHashMap<SongId, Song>,
+) -> Vec<PlaylistEntry> {
+    order
+        .iter()
+        .filter_map(|entry| {
+            songs.get(&entry.song_id).cloned().map(|song| {
                 PlaylistEntry::builder()
-                    .index(CollectionIndex::new(index))
+                    .index(entry.index)
                     .song(song)
                     .build()
             })
@@ -577,7 +573,10 @@ mod tests {
     fn playlist_detail_maps_meta_and_songs() -> color_eyre::Result<()> {
         use mineral_model::PlaylistId;
 
-        use super::{album_song_to_model, playlist_entries_from_order, playlist_info_to_model};
+        use super::{
+            album_song_to_model, playlist_entries_from_order, playlist_info_to_model,
+            playlist_order,
+        };
         use crate::wire::playlist::PlaylistDetailResult;
 
         let raw = serde_json::json!({
@@ -598,9 +597,9 @@ mod tests {
         let mut info = dto.playlist;
         let songs = std::mem::take(&mut info.tracks)
             .into_iter()
-            .map(album_song_to_model)
-            .collect::<crate::Result<Vec<_>>>()?;
-        let entries = playlist_entries_from_order(&info.track_ids, songs);
+            .map(|track| album_song_to_model(track).map(|song| (song.id.clone(), song)))
+            .collect::<crate::Result<_>>()?;
+        let entries = playlist_entries_from_order(&playlist_order(&info.track_ids), &songs);
         let pl = playlist_info_to_model(&info, entries)?;
         assert_eq!(pl.name, "City Pop");
         assert_eq!(pl.description, "昭和旋律");

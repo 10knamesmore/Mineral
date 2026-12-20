@@ -5,13 +5,13 @@ use futures_util::stream::BoxStream;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use mineral_channel_core::store::{CachedPlaylistEntry, NamespaceStore};
 use mineral_channel_core::{FetchSnapshot, PlaylistDetail};
-use mineral_model::{CachePolicy, CollectionIndex, PlaylistId, Song, SongId, SourceKind};
+use mineral_model::{CachePolicy, PlaylistId, Song, SongId};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::cache;
+use super::cache::{self, CachedPlaylist};
 use crate::Result;
 use crate::config::PlaylistFetchConfig;
-use crate::convert::{self, WebPage};
+use crate::convert;
 use crate::{api, transport::Transport};
 
 /// 请求窗口参数；每份流独占自己的进度，不在暂停期间持有共享锁。
@@ -39,17 +39,17 @@ impl PlaylistLoader {
         Box::pin(try_stream! {
             let cached = match (cache, persist) {
                 (CachePolicy::UseCache, Some(store)) => {
-                    cache::try_load_stale(store, id).await
+                    CachedPlaylist::load(store, id).await
                 }
                 _ => None,
             };
-            if let Some(playlist) = cached {
+            if let Some(playlist) = cached.as_ref().and_then(|cache| cache.preview(id)) {
                 yield FetchSnapshot::Cached(PlaylistDetail {
                     playlist,
                     complete: false,
                 });
             }
-            let mut pages = fetch(transport, persist, &self.config, id, cache);
+            let mut pages = fetch(transport, persist, &self.config, id, cache, cached);
             while let Some(detail) = pages.try_next().await? {
                 yield FetchSnapshot::Fresh(detail);
             }
@@ -64,37 +64,23 @@ fn fetch<'a>(
     config: &'a PlaylistFetchConfig,
     id: &'a PlaylistId,
     policy: CachePolicy,
+    cached: Option<CachedPlaylist>,
 ) -> BoxStream<'a, Result<PlaylistDetail>> {
     Box::pin(try_stream! {
         let meta = api::playlist::detail(transport, id, 0).await?.playlist;
-        let order = meta.track_ids.iter()
-            .map(|track| track.id.to_string())
-            .collect::<Vec<_>>();
-        let cached = match persist {
-            Some(store) if policy == CachePolicy::UseCache => {
-                cache::try_rebuild_if_current(store, id, meta.track_update_time, &order)
-                    .await.unwrap_or_default()
-            }
-            _ => Vec::new(),
-        };
-        let mut songs = cached
-            .into_iter()
-            .map(|entry| (entry.song.id.clone(), entry.song))
-            .collect::<FxHashMap<_, _>>();
-        let ids = order.iter()
-            .map(|value| SongId::new(SourceKind::NETEASE, value.clone()))
-            .collect::<Vec<_>>();
-        // 始终存完整身份顺序，首批晚到不能把完整缓存的成员关系截短。
-        let relations = ids.iter().enumerate()
-            .map(|(index, song_id)| CachedPlaylistEntry {
-                index: CollectionIndex::new(index as u64),
-                song_id: song_id.clone(),
-            })
-            .collect::<Vec<_>>();
-        let web_url = WebPage::Playlist(meta.id).into_url()?;
-        if let Some(scope) = persist
+        let mut playlist = convert::playlist_info_to_model(&meta, Vec::new())?;
+        let order = convert::playlist_order(&meta.track_ids);
+        let version = meta.track_update_time.filter(|time| *time > 0);
+        let cached = cache::current(cached, version);
+        let unchanged = cached.as_ref().is_some_and(|cached| {
+            cached.entry.name.as_ref() == Some(&playlist.name)
+                && cached.entry.web_url == playlist.web_url
+                && cached.entry.entries == order
+        });
+        // 只写完整顺序，避免首批结果截短歌单。
+        if !unchanged && let Some(scope) = persist
             && let Err(error) = scope.put_playlist_cache(
-                id, Some(&meta.name), Some(&web_url), Some(meta.track_update_time), &relations,
+                id, Some(&playlist.name), playlist.web_url.as_ref(), version, &order,
             ).await
         {
             if policy == CachePolicy::Reload {
@@ -103,15 +89,18 @@ fn fetch<'a>(
                 mineral_log::warn!(target: "netease", playlist = %id, error = mineral_log::chain(&error), "写入歌单身份顺序失败");
             }
         }
+        let mut songs = cached.map(|cache| cache.songs).unwrap_or_default();
         let mut checked: usize = 0;
         let mut requested_details = FxHashSet::default();
+        let window = config.batch_size().get().saturating_mul(config.max_concurrent().get());
+        let last_missing = order.iter().rposition(|entry| !songs.contains_key(&entry.song_id));
         loop {
-            let end = checked
-                .saturating_add(config.batch_size().get().saturating_mul(config.max_concurrent().get()))
-                .min(ids.len());
-            let missing = missing_songs(&ids[checked..end], &songs).into_iter()
-                .filter(|song| requested_details.insert(song.clone()))
-                .collect::<Vec<_>>();
+            let mut end = checked.saturating_add(window).min(order.len());
+            // 窗口之后已全命中时，本次就可以交付完整歌单。
+            if last_missing.is_none_or(|index| index < end) {
+                end = order.len();
+            }
+            let missing = missing_songs(&order[checked..end], &songs, &mut requested_details);
             let batches = missing.chunks(config.batch_size().get())
                 .map(<[SongId]>::to_vec)
                 .collect::<Vec<_>>();
@@ -150,43 +139,51 @@ fn fetch<'a>(
                 }
                 songs.extend(fetched.into_iter().map(|song| (song.id.clone(), song)));
             }
+            playlist.entries.extend(convert::playlist_entries_from_order(&order[checked..end], &songs));
             checked = end;
-            let entries = convert::playlist_entries_from_order(
-                &meta.track_ids[..checked], songs.values().cloned().collect(),
-            );
-            let complete = checked == ids.len();
-            mineral_log::info!(target: "netease", playlist = %id, total = ids.len(), loaded = entries.len(), complete,
+            let complete = checked == order.len();
+            mineral_log::info!(target: "netease", playlist = %id, total = order.len(), loaded = playlist.entries.len(), complete,
                 "歌单曲目批次完成");
-            yield PlaylistDetail {
-                playlist: convert::playlist_info_to_model(&meta, entries)?,
-                complete,
-            };
             if complete {
+                yield PlaylistDetail::complete(playlist);
                 break;
             }
+            yield PlaylistDetail { playlist: playlist.clone(), complete };
         }
     })
 }
 
 /// 相同歌曲在歌单中可重复出现，但缺失详情只请求一次；请求顺序保留首次出现位置。
-fn missing_songs(ids: &[SongId], cached: &FxHashMap<SongId, Song>) -> Vec<SongId> {
-    let mut seen = FxHashSet::default();
-    ids.iter()
-        .filter(|id| !cached.contains_key(*id) && seen.insert((*id).clone()))
+fn missing_songs(
+    order: &[CachedPlaylistEntry],
+    cached: &FxHashMap<SongId, Song>,
+    requested: &mut FxHashSet<SongId>,
+) -> Vec<SongId> {
+    order
+        .iter()
+        .map(|entry| &entry.song_id)
+        .filter(|id| !cached.contains_key(*id) && requested.insert((*id).clone()))
         .cloned()
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use rustc_hash::{FxHashMap, FxHashSet};
+
+    use super::missing_songs;
+    use crate::convert::playlist_order;
+    use crate::wire::playlist::TrackId;
 
     #[test]
     fn missing_details_reuse_cache_without_losing_duplicate_positions() {
         let cached_song = mineral_test::song("1");
         let other = mineral_test::song("2");
-        let order = vec![cached_song.id.clone(), other.id.clone(), other.id.clone()];
+        let order = playlist_order(&[1, 2, 2].map(|id| TrackId { id }));
         let cached = FxHashMap::from_iter([(cached_song.id.clone(), cached_song)]);
-        assert_eq!(missing_songs(&order, &cached), vec![other.id]);
+        assert_eq!(
+            missing_songs(&order, &cached, &mut FxHashSet::default()),
+            vec![other.id]
+        );
     }
 }

@@ -96,16 +96,15 @@ pub struct FavMedia {
     pub page: Option<i64>,
 
     /// 视频 UP 主(收藏夹条目里叫 `upper`)。
-    pub upper: FavUpper,
+    pub upper: Option<FavUpper>,
 }
 
 /// 收藏条目的 UP 主。
 #[derive(Debug, Clone, Deserialize)]
 pub struct FavUpper {
     /// UP 主数字 ID。
-    pub mid: i64,
+    pub mid: Option<i64>,
 
     /// UP 主名。
-    #[serde(default)]
-    pub name: String,
+    pub name: Option<String>,
 }

@@ -224,14 +224,14 @@ impl MusicChannel for NeteaseChannel {
     /// artist 详情:并发取「详情(简介/计数/热门曲)」与「粉丝数」两端点,聚合成完整 [`Artist`]。
     ///
     /// `/weapi/v1/artist/{id}` 顶层不带粉丝数,粉丝数只有 `/api/artist/follow/count/get` 给;两端点
-    /// 并发打、就地聚合。详情端点失败则整体失败(主数据);粉丝数端点失败降级 0(非致命,warn 留痕)。
+    /// 并发请求。详情端点失败则整体失败，粉丝数端点失败时计数保持未知。
     async fn artist_detail(&self, id: &ArtistId) -> Result<Artist> {
         let (detail, fans) = tokio::join!(
             api::artist::detail(&self.transport, id),
             api::artist::follow_count(&self.transport, id),
         );
         let detail = detail.map_err(map_err)?;
-        let fans = fans.map(Some).unwrap_or_else(|e| {
+        let fans = fans.unwrap_or_else(|e| {
             mineral_log::warn!(
                 target: "netease",
                 artist = id.value(),

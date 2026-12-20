@@ -143,7 +143,7 @@ impl PlayerCore {
             last_seen_finished_seq: AtomicU64::new(0),
             envelope_inflight: Mutex::new(rustc_hash::FxHashSet::default()),
             library,
-            favorites_lock: tokio::sync::Mutex::new(()),
+            favorites_lock: Default::default(),
             aggregate_rebuild: AsyncMutex::new(()),
             last_session_save: Mutex::new(Instant::now()),
             playback_quality: *config.playback_quality(),

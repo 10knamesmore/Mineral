@@ -17,6 +17,7 @@ use mineral_channel_mineral::favorites_playlist_id;
 use mineral_model::{CachePolicy, Song, SongId, SourceKind};
 use mineral_task::{ChannelFetchKind, Priority, TaskEvent, TaskKind};
 use rustc_hash::{FxHashMap, FxHashSet};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::player::PlayerCore;
 
@@ -69,21 +70,35 @@ impl Backfill {
     }
 }
 
-/// 导入守卫:某远端红心 id 是否应写回 persist。
-///
-/// fetch 期间被本地显式取消(fetch 前 `before` 有、导入时 `now` 无)的 id **不**重加——否则陈旧
-/// 远端快照会复活用户刚取消的收藏、污染事实来源。其余(本地新增的远端红心、或仍在的)照常导入。
-///
-/// # Params:
-///   - `id`: 远端红心里的一个歌曲 id
-///   - `before`: fetch 发起前的本地 favorited 快照
-///   - `now`: 导入时刻的本地 favorited 快照
-///
-/// # Return:
-///   `true` = 应导入;`false` = fetch 期间被本地取消,跳过。
-fn should_import(id: &SongId, before: &FxHashSet<SongId>, now: &FxHashSet<SongId>) -> bool {
-    let removed_during_fetch = before.contains(id) && !now.contains(id);
-    !removed_during_fetch
+/// 拉取期间先收藏再取消的歌，在前后两份快照里都不存在。
+/// 每次拉取只接收自己开始之后的取消，结束时随接收端一起丢弃。
+#[derive(Default)]
+pub(crate) struct FavoriteImports {
+    pending: Vec<UnboundedSender<SongId>>,
+}
+
+impl FavoriteImports {
+    fn watch_removals(&mut self) -> UnboundedReceiver<SongId> {
+        let (tx, rx) = unbounded_channel();
+        self.pending.retain(|tx| !tx.is_closed());
+        self.pending.push(tx);
+        rx
+    }
+
+    fn removed(&mut self, id: &SongId) {
+        self.pending.retain(|tx| tx.send(id.clone()).is_ok());
+    }
+}
+
+fn filter_import(
+    remote: &mut FxHashSet<SongId>,
+    before: &FxHashSet<SongId>,
+    mut removals: UnboundedReceiver<SongId>,
+) {
+    remote.retain(|id| !before.contains(id));
+    while let Ok(id) = removals.try_recv() {
+        remote.remove(&id);
+    }
 }
 
 impl PlayerCore {
@@ -102,8 +117,11 @@ impl PlayerCore {
     ) -> Result<(), crate::persistence::Error> {
         let ns = id.namespace();
         let changed = {
-            let _guard = self.inner.favorites_lock.lock().await;
+            let mut imports = self.inner.favorites_lock.lock().await;
             let changed = self.persist().scope(ns).set_loved(id, loved).await?;
+            if !loved {
+                imports.removed(id);
+            }
             if changed {
                 self.push_current_favorited_ids(ns).await;
             }
@@ -162,7 +180,7 @@ impl PlayerCore {
     ) -> Result<bool, FavoriteError> {
         let ns = song.id.namespace();
         let new = {
-            let _guard = self.inner.favorites_lock.lock().await;
+            let mut imports = self.inner.favorites_lock.lock().await;
             let scope = self.persist().scope(ns);
             if let Err(e) = scope.upsert_meta(song).await {
                 mineral_log::warn!(
@@ -176,6 +194,9 @@ impl PlayerCore {
             let changed = scope.set_loved(&song.id, new).await?;
             if !changed {
                 return Err(FavoriteError::NoTransition);
+            }
+            if !new {
+                imports.removed(&song.id);
             }
             self.push_current_favorited_ids(ns).await;
             new
@@ -197,23 +218,18 @@ impl PlayerCore {
         }
     }
 
-    /// 同步某源的收藏:先按本地 persist 推一次 canonical(所有源立即出 ♥,含无
-    /// 远端能力的源);若该 channel 有远端红心,拉取(锁外)并 add-only 导入 persist(守卫见
-    /// [`should_import`]),再推合并 canonical。远端不支持 / 未登录 / 失败:本地那次已推,静默返回。
-    ///
-    /// # Params:
-    ///   - `channel`: 该源 channel(远端红心来源)。
+    /// 先发布本地收藏，再从远端补充新增项。拉取期间的本地取消优先。
     pub(crate) async fn sync_favorites(&self, channel: &dyn MusicChannel) {
         let source = channel.source();
-        // step1(锁内):记 before 快照 + 立即推本地 canonical。
-        let before = {
-            let _guard = self.inner.favorites_lock.lock().await;
-            let ids = self.load_favorited_ids(source).await;
+        let (before, removals) = {
+            let mut imports = self.inner.favorites_lock.lock().await;
+            let Some(ids) = self.load_favorited_ids(source).await else {
+                return;
+            };
             self.emit_favorited_ids(source, ids.clone());
-            ids
+            (ids, imports.watch_removals())
         };
-        // step2(锁外):拉远端红心(数百 ms 网络往返,不占锁)。
-        let remote = match channel.liked_song_ids().await {
+        let mut remote = match channel.liked_song_ids().await {
             Ok(remote) => remote,
             Err(e) => {
                 mineral_log::debug!(
@@ -225,16 +241,13 @@ impl PlayerCore {
                 return;
             }
         };
-        // step3(锁内):add-only 导入(守卫跳过 fetch 期间被本地取消的)+ 推合并 canonical。
         let imported = {
             let _guard = self.inner.favorites_lock.lock().await;
-            let now = self.load_favorited_ids(source).await;
-            let eligible = remote
-                .iter()
-                .filter(|id| should_import(id, &before, &now))
-                .cloned()
-                .collect::<FxHashSet<SongId>>();
-            let imported = match self.persist().import_favorites(&eligible).await {
+            filter_import(&mut remote, &before, removals);
+            if remote.is_empty() {
+                return;
+            }
+            let imported = match self.persist().import_favorites(&remote).await {
                 Ok(imported) => imported,
                 Err(e) => {
                     mineral_log::warn!(
@@ -243,9 +256,12 @@ impl PlayerCore {
                         error = mineral_log::chain(&e),
                         "远端红心 batch 导入 persist 失败"
                     );
-                    Vec::new()
+                    return;
                 }
             };
+            if imported.is_empty() {
+                return;
+            }
             self.push_current_favorited_ids(source).await;
             imported
         };
@@ -257,11 +273,8 @@ impl PlayerCore {
                 mineral_stats::LoveOrigin::Import,
             );
         }
-        if !imported.is_empty() {
-            self.refresh_aggregate_favorites().await;
-            // 只有新导入项会引入缺 meta 的可能；幂等 sync 不重复启动 worker。
-            self.spawn_meta_backfill();
-        }
+        self.refresh_aggregate_favorites().await;
+        self.spawn_meta_backfill();
     }
 
     /// 收藏集变化后重合成聚合歌单(mineral 源)并重推
@@ -401,10 +414,10 @@ impl PlayerCore {
         }
     }
 
-    /// 读 persist 的 canonical favorited 集;读失败静默 warn + 返回空(装饰非致命)。
-    async fn load_favorited_ids(&self, source: SourceKind) -> FxHashSet<SongId> {
+    /// 读取失败时跳过本次发布，保留客户端上一次确认的收藏。
+    async fn load_favorited_ids(&self, source: SourceKind) -> Option<FxHashSet<SongId>> {
         match self.persist().scope(source).loved_ids().await {
-            Ok(ids) => ids,
+            Ok(ids) => Some(ids),
             Err(e) => {
                 mineral_log::warn!(
                     target: "favorites",
@@ -412,7 +425,7 @@ impl PlayerCore {
                     error = mineral_log::chain(&e),
                     "读 persist favorited 集失败"
                 );
-                FxHashSet::default()
+                None
             }
         }
     }
@@ -433,7 +446,9 @@ impl PlayerCore {
             .collect::<Vec<SourceKind>>();
         let mut out = Vec::with_capacity(sources.len());
         for source in sources {
-            out.push((source, self.load_favorited_ids(source).await));
+            if let Some(ids) = self.load_favorited_ids(source).await {
+                out.push((source, ids));
+            }
         }
         out
     }
@@ -441,8 +456,9 @@ impl PlayerCore {
     /// 读 persist canonical + 推。**调用方须持 [`Inner::favorites_lock`](crate::player)**,
     /// 保证推出的集与刚写入的 persist 一致。
     async fn push_current_favorited_ids(&self, source: SourceKind) {
-        let ids = self.load_favorited_ids(source).await;
-        self.emit_favorited_ids(source, ids);
+        if let Some(ids) = self.load_favorited_ids(source).await {
+            self.emit_favorited_ids(source, ids);
+        }
     }
 }
 
@@ -451,36 +467,25 @@ mod tests {
     use mineral_model::{SongId, SourceKind};
     use rustc_hash::FxHashSet;
 
-    use super::should_import;
+    use super::{FavoriteImports, filter_import};
 
     /// 造一个 NETEASE namespace 的 SongId。
     fn nid(v: &str) -> SongId {
         SongId::new(SourceKind::NETEASE, v)
     }
 
-    /// should_import 守卫:本地新增的远端红心导入;fetch 期间被本地取消的(before 有、now 无)
-    /// 跳过,免陈旧快照复活;仍在的照常(幂等)。
+    /// 排除原有收藏和拉取期间显式取消的歌曲，只保留新增候选。
     #[test]
     fn should_import_skips_removed_during_fetch() {
         let a = nid("A");
         let b = nid("B");
-        let empty = FxHashSet::<SongId>::default();
-        let with_a: FxHashSet<SongId> = [a.clone()].into_iter().collect();
-
-        // 远端有、本地 fetch 前后都没有 → 新导入。
-        assert!(
-            should_import(&b, /*before*/ &empty, /*now*/ &empty),
-            "远端新红心应导入"
-        );
-        // fetch 前有、导入时仍有 → 幂等导入。
-        assert!(
-            should_import(&a, /*before*/ &with_a, /*now*/ &with_a),
-            "仍在的应照常(幂等)"
-        );
-        // fetch 前有、导入时已无(fetch 期间被本地取消)→ 跳过,不复活。
-        assert!(
-            !should_import(&a, /*before*/ &with_a, /*now*/ &empty),
-            "fetch 期间被本地取消的不重加"
-        );
+        let c = nid("C");
+        let mut imports = FavoriteImports::default();
+        let before = FxHashSet::from_iter([a.clone()]);
+        let removals = imports.watch_removals();
+        imports.removed(&c);
+        let mut remote = FxHashSet::from_iter([a, b.clone(), c]);
+        filter_import(&mut remote, &before, removals);
+        assert_eq!(remote, FxHashSet::from_iter([b]));
     }
 }

@@ -56,9 +56,7 @@ pub struct PlaylistCacheEntry {
     /// 抓取时刻 unix ms。
     pub fetched_at: i64,
 
-    /// 歌单版本戳(网易云 `trackUpdateTime`,unix ms;旧库或未知为 `None`)。
-    ///
-    /// 曲目增删改/重排会更新它,供调用方做条件刷新的版本比对。
+    /// 来源提供的曲目版本戳，未知时为 `None`。由来源决定能否复用缓存。
     pub track_update_time: Option<i64>,
 
     /// Playlist membership，按 collection index 升序。

@@ -1,147 +1,64 @@
-//! 按远端歌单顺序重建已缓存的曲目；返回部分数据不代表歌单已经完整。
-//!
-//! 版本一致时复用 song_meta，缺失详情由歌单加载模块按请求意图补齐。
-//! 远端版本检查前可先展示旧关系；旧快照不代表本次加载已完成。
+//! 同一次加载的旧预览和版本检查共用一份歌单关系与歌曲详情。
 
-use mineral_channel_core::store::{CachedPlaylistEntry, NamespaceStore};
-use mineral_model::{CollectionIndex, Playlist, PlaylistEntry, PlaylistId, SongId, SourceKind};
+use mineral_channel_core::store::{NamespaceStore, PlaylistCacheEntry};
+use mineral_model::{Playlist, PlaylistId, Song, SongId};
+use rustc_hash::{FxHashMap, FxHashSet};
 
-/// 版本比对决策:本地缓存能否直接复用(复用已有 metadata)。纯函数,便于单测。
-///
-/// "远端为准"体现在:仅当本地有明确版本戳(`Some`)且与远端**完全相等**才复用;
-/// 旧缓存无版本戳(`None`)一律不复用,按加载意图重新取数并补上版本戳。
-///
-/// # Params:
-///   - `cached`: 本地缓存的版本戳(旧库 / 未知为 `None`)
-///   - `remote`: 远端当前版本戳
-///
-/// # Return:
-///   可复用本地缓存返回 `true`,否则 `false`(需按加载意图取数)。
-fn cache_is_current(cached: Option<i64>, remote: i64) -> bool {
-    cached == Some(remote)
+use crate::convert::playlist_entries_from_order;
+
+pub(super) struct CachedPlaylist {
+    pub entry: PlaylistCacheEntry,
+    pub songs: FxHashMap<SongId, Song>,
 }
 
-/// 条件刷新命中分支:缓存版本与远端一致时,按【远端 trackIds 顺序】重建
-/// `Vec<PlaylistEntry>`。
-///
-/// 顺序以远端 `track_ids` 为准(它是最新的)。某首 meta 缺失就跳过该首(不致命);
-/// 整张一首都重建不出 → 返回 `None`(上层按加载意图取数)。版本不一致 / 无缓存也返回 `None`。
-///
-/// # Params:
-///   - `persist`: 持久化句柄
-///   - `id`: 歌单 id
-///   - `remote_tut`: 远端版本戳(`trackUpdateTime`)
-///   - `remote_track_ids`: 远端全量曲目裸值(保序,最新顺序)
-///
-/// # Return:
-///   命中且能重建出至少一条 relation 返回 `Some(Vec<PlaylistEntry>)`,否则 `None`。
-pub async fn try_rebuild_if_current(
-    persist: &dyn NamespaceStore,
-    id: &PlaylistId,
-    remote_tut: i64,
-    remote_track_ids: &[String],
-) -> Option<Vec<PlaylistEntry>> {
-    let entry = match persist.get_playlist_cache(id).await {
-        Ok(Some(e)) => e,
-        Ok(None) => return None,
-        Err(e) => {
-            mineral_log::warn!(target: "netease", playlist = %id.value(), error = mineral_log::chain(&e), "读歌单缓存失败,回退远端");
-            return None;
-        }
-    };
-    if !cache_is_current(entry.track_update_time, remote_tut) {
-        mineral_log::debug!(target: "netease", playlist = %id.value(), "歌单版本变更或缓存无版本戳,重新获取所需曲目");
-        return None;
+impl CachedPlaylist {
+    pub async fn load(store: &dyn NamespaceStore, id: &PlaylistId) -> Option<Self> {
+        let entry = store.get_playlist_cache(id).await.unwrap_or_else(|error| {
+            mineral_log::warn!(target: "netease", playlist = %id,
+                error = mineral_log::chain(&error), "读取歌单缓存失败");
+            None
+        })?;
+        let mut seen = FxHashSet::default();
+        let ids = entry
+            .entries
+            .iter()
+            .map(|entry| &entry.song_id)
+            .filter(|id| id.namespace() == store.source() && seen.insert(*id))
+            .cloned()
+            .collect::<Vec<_>>();
+        let songs = store.get_meta_batch(&ids).await.unwrap_or_else(|error| {
+            mineral_log::warn!(target: "netease", playlist = %id,
+                error = mineral_log::chain(&error), "读取歌单歌曲详情失败");
+            FxHashMap::default()
+        });
+        Some(Self { entry, songs })
     }
-    // 命中:按远端最新顺序重建(而非本地缓存顺序),顺序以远端为准。
-    // 远端 trackIds 是 API 来的裸字符串,在此边界铸成带 namespace 的 SongId。
-    let remote_entries = remote_track_ids
-        .iter()
-        .zip(0_u64..)
-        .map(|(value, index)| CachedPlaylistEntry {
-            index: CollectionIndex::new(index),
-            song_id: SongId::new(SourceKind::NETEASE, value.clone()),
-        })
-        .collect::<Vec<CachedPlaylistEntry>>();
-    let entries = rebuild(persist, &remote_entries).await;
-    if entries.is_empty() {
-        return None;
-    }
-    mineral_log::debug!(target: "netease", playlist = %id.value(), tracks = entries.len(), "歌单缓存命中(版本一致)");
-    Some(entries)
-}
 
-/// 忽略版本重建旧快照，供远端检查前展示。
-///
-/// 按本地缓存自身的曲目顺序重建(此时拿不到远端顺序)。
-///
-/// # Params:
-///   - `persist`: 持久化句柄
-///   - `id`: 歌单 id
-///
-/// # Return:
-///   有缓存且能重建出至少一条 relation 返回歌单头部及曲目，否则 `None`。
-pub async fn try_load_stale(persist: &dyn NamespaceStore, id: &PlaylistId) -> Option<Playlist> {
-    let entry = match persist.get_playlist_cache(id).await {
-        Ok(Some(e)) => e,
-        Ok(None) => return None,
-        Err(e) => {
-            mineral_log::warn!(target: "netease", playlist = %id.value(), error = mineral_log::chain(&e), "读旧歌单缓存失败");
-            return None;
-        }
-    };
-    let entries = rebuild(persist, &entry.entries).await;
-    if entries.is_empty() {
-        None
-    } else {
-        Some(
+    pub fn preview(&self, id: &PlaylistId) -> Option<Playlist> {
+        let entries = playlist_entries_from_order(&self.entry.entries, &self.songs);
+        let count = u64::try_from(self.entry.entries.len()).ok()?;
+        (!entries.is_empty()).then(|| {
             Playlist::builder()
                 .id(id.clone())
-                .name(entry.name.unwrap_or_default())
-                .web_url(entry.web_url)
-                .track_count(entry.entries.len() as u64)
+                .name(self.entry.name.clone().unwrap_or_default())
+                .web_url(self.entry.web_url.clone())
+                .track_count(count)
                 .entries(entries)
-                .build(),
-        )
+                .build()
+        })
     }
 }
 
-/// 读取本来源 metadata 后按 relation 重建；外来源引用和缺失资料保留为位置缺口。
-///
-/// # Params:
-///   - `persist`: 持久化句柄
-///   - `entries`: explicit index + SongId relation
-///
-/// # Return:
-///   重建出的 relation(保留 index 与顺序);全缺时为空 vec。
-async fn rebuild(
-    persist: &dyn NamespaceStore,
-    entries: &[CachedPlaylistEntry],
-) -> Vec<PlaylistEntry> {
-    let ids = entries
-        .iter()
-        .filter(|entry| entry.song_id.namespace() == persist.source())
-        .map(|entry| entry.song_id.clone())
-        .collect::<Vec<_>>();
-    let metadata = match persist.get_meta_batch(&ids).await {
-        Ok(songs) => songs,
-        Err(error) => {
-            mineral_log::warn!(target: "netease", source = persist.source().name(), songs = ids.len(),
-                error = mineral_log::chain(&error), "读取歌单 metadata 批次失败");
-            return Vec::new();
-        }
-    };
-    entries
-        .iter()
-        .filter_map(|entry| {
-            metadata.get(&entry.song_id).cloned().map(|song| {
-                PlaylistEntry::builder()
-                    .index(entry.index)
-                    .song(song)
-                    .build()
-            })
-        })
-        .collect()
+fn cache_is_current(cached: Option<i64>, remote: Option<i64>) -> bool {
+    // 旧缓存可能把缺失的 trackUpdateTime 保存为 0。
+    remote.is_some_and(|time| time > 0) && cached == remote
+}
+
+pub(super) fn current(
+    cached: Option<CachedPlaylist>,
+    remote: Option<i64>,
+) -> Option<CachedPlaylist> {
+    cached.filter(|cache| cache_is_current(cache.entry.track_update_time, remote))
 }
 
 #[cfg(test)]
@@ -150,7 +67,9 @@ mod tests {
     use mineral_model::{CollectionIndex, PlaylistEntry, PlaylistId, SongId, SourceKind};
     use mineral_server::ServerStore;
 
-    use super::{cache_is_current, try_load_stale, try_rebuild_if_current};
+    use super::{CachedPlaylist, cache_is_current, current};
+    use crate::convert::{playlist_entries_from_order, playlist_order};
+    use crate::wire::playlist::TrackId;
 
     /// 写入指定版本及曲目，供缓存重建测试使用。
     async fn seed_cache(
@@ -201,8 +120,9 @@ mod tests {
             })
             .collect::<Vec<_>>();
         seed_cache(&persist, &id, Some("混源歌单"), Some(700), &entries).await?;
-        let rebuilt = try_load_stale(&persist.scope(SourceKind::NETEASE), &id)
+        let rebuilt = CachedPlaylist::load(&persist.scope(SourceKind::NETEASE), &id)
             .await
+            .and_then(|cached| cached.preview(&id))
             .ok_or_else(|| color_eyre::eyre::eyre!("已写入歌单应能重建"))?;
         assert_eq!(
             rebuilt.entries,
@@ -218,16 +138,17 @@ mod tests {
     /// 版本戳完全相等才复用缓存。
     #[test]
     fn current_only_when_equal() {
-        assert!(cache_is_current(Some(100), 100));
-        assert!(!cache_is_current(Some(99), 100));
-        assert!(!cache_is_current(Some(101), 100));
+        assert!(cache_is_current(Some(100), Some(100)));
+        assert!(!cache_is_current(Some(99), Some(100)));
+        assert!(!cache_is_current(Some(101), Some(100)));
     }
 
     /// 旧库缓存无版本戳(None)一律不复用,由上层补版本戳。
     #[test]
     fn none_version_never_current() {
-        assert!(!cache_is_current(None, 100));
-        assert!(!cache_is_current(None, 0));
+        assert!(!cache_is_current(None, Some(100)));
+        assert!(!cache_is_current(None, None));
+        assert!(!cache_is_current(Some(0), Some(0)));
     }
 
     /// 版本一致时按【远端 trackIds 顺序】重建,而非本地缓存写入时的顺序。
@@ -247,18 +168,20 @@ mod tests {
         seed_cache(&persist, &id, Some("我的歌单"), Some(700), &entries).await?;
 
         // 远端版本一致,但 trackIds 给出新顺序 3,1,2 → 重建应跟远端
-        let remote_ids = vec!["10003".to_owned(), "10001".to_owned(), "10002".to_owned()];
-        let Some(rebuilt) =
-            try_rebuild_if_current(&persist.scope(SourceKind::NETEASE), &id, 700, &remote_ids)
-                .await
-        else {
-            return Err(color_eyre::eyre::eyre!("版本一致应命中缓存"));
-        };
+        let remote_order = playlist_order(&[10003, 10001, 10002].map(|id| TrackId { id }));
+        let cached = CachedPlaylist::load(&persist.scope(SourceKind::NETEASE), &id).await;
+        let current = current(cached, Some(700))
+            .ok_or_else(|| color_eyre::eyre::eyre!("版本一致应命中缓存"))?;
+        let rebuilt = playlist_entries_from_order(&remote_order, &current.songs);
         let got = rebuilt
             .iter()
             .map(|entry| entry.song.id.value().to_owned())
             .collect::<Vec<String>>();
-        assert_eq!(got, remote_ids, "应按远端 trackIds 顺序重建");
+        assert_eq!(
+            got,
+            ["10003", "10001", "10002"],
+            "应按远端 trackIds 顺序重建"
+        );
         Ok(())
     }
 
@@ -277,37 +200,30 @@ mod tests {
         )
         .await?;
         // 远端版本戳变成 800
-        let remote_ids = vec!["10001".to_owned()];
+        let cached = CachedPlaylist::load(&persist.scope(SourceKind::NETEASE), &id).await;
         assert!(
-            try_rebuild_if_current(&persist.scope(SourceKind::NETEASE), &id, 800, &remote_ids)
-                .await
-                .is_none(),
+            current(cached, Some(800)).is_none(),
             "版本变更不得复用旧歌单快照"
         );
         Ok(())
     }
 
-    /// 完全无缓存时 try_rebuild_if_current 返回 None。
+    /// 完全无缓存时返回 None。
     #[tokio::test]
     async fn rebuild_miss_returns_none() -> color_eyre::Result<()> {
         let dir = tempfile::tempdir()?;
         let persist = ServerStore::open(&dir.path().join("test.db")).await?;
         let id = PlaylistId::new(SourceKind::NETEASE, "999");
         assert!(
-            try_rebuild_if_current(
-                &persist.scope(SourceKind::NETEASE),
-                &id,
-                1,
-                &["x".to_owned()]
-            )
-            .await
-            .is_none(),
+            CachedPlaylist::load(&persist.scope(SourceKind::NETEASE), &id)
+                .await
+                .is_none(),
             "无缓存应 miss"
         );
         Ok(())
     }
 
-    /// 缓存写回后 try_load_stale 能按缓存自身顺序重建(降级路径)。
+    /// 远端检查前按缓存自身顺序重建预览。
     #[tokio::test]
     async fn stale_rebuilds_in_cached_order() -> color_eyre::Result<()> {
         let dir = tempfile::tempdir()?;
@@ -317,7 +233,10 @@ mod tests {
         let entries = PlaylistEntry::enumerate(songs);
         seed_cache(&persist, &id, Some("我的歌单"), Some(700), &entries).await?;
 
-        let Some(rebuilt) = try_load_stale(&persist.scope(SourceKind::NETEASE), &id).await else {
+        let Some(rebuilt) = CachedPlaylist::load(&persist.scope(SourceKind::NETEASE), &id)
+            .await
+            .and_then(|cache| cache.preview(&id))
+        else {
             return Err(color_eyre::eyre::eyre!("有缓存应能降级重建"));
         };
         let got = rebuilt
@@ -360,7 +279,10 @@ mod tests {
                 ],
             )
             .await?;
-        let Some(rebuilt) = try_load_stale(&persist.scope(SourceKind::NETEASE), &id).await else {
+        let Some(rebuilt) = CachedPlaylist::load(&scope, &id)
+            .await
+            .and_then(|cache| cache.preview(&id))
+        else {
             return Err(color_eyre::eyre::eyre!("有剩余 metadata 应能重建"));
         };
         assert_eq!(
