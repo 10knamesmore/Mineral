@@ -14,7 +14,6 @@ clap                    = { workspace = true }
 thiserror               = { workspace = true }
 comfy-table             = { workspace = true }
 mineral-audio           = { workspace = true }
-mineral-channel-core    = { workspace = true }
 mineral-channel-netease = { workspace = true }
 mineral-channel-apple-music = { workspace = true }
 mineral-channel-bilibili = { workspace = true }
@@ -24,7 +23,6 @@ mineral-log             = { workspace = true }
 mineral-model           = { workspace = true }
 mineral-paths           = { workspace = true }
 mineral-persist         = { workspace = true }
-mineral-playback        = { workspace = true }
 mineral-protocol        = { workspace = true }
 mineral-script          = { workspace = true }
 mineral-server          = { workspace = true }

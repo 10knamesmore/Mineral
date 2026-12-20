@@ -41,7 +41,6 @@ sha2 = { workspace = true }
 futures-util = { workspace = true }
 tokio-util = { workspace = true }
 parking_lot = { workspace = true }
-byteorder = "1.5"
 cmac = "0.7"
 ctr = "0.9"
 hmac = "0.12"

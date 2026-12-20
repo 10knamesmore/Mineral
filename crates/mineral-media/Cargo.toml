@@ -10,7 +10,6 @@ rust-version.workspace = true
 
 [dependencies]
 thiserror     = { workspace = true }
-mineral-log   = { workspace = true }
 mineral-model = { workspace = true }
 typed-builder = { workspace = true }
 
@@ -20,6 +19,7 @@ typed-builder = { workspace = true }
 # serde / serde_json 仅 Linux:把结构化逐字歌词序列化成 mineral:words 的 JSON。
 # 其它平台暂用 no-op stub,不引入这些依赖。
 [target.'cfg(target_os = "linux")'.dependencies]
+mineral-log  = { workspace = true }
 mpris-server = { version = "0.10", features = ["tokio"] }
 serde        = { workspace = true }
 serde_json   = { workspace = true }

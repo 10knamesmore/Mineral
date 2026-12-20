@@ -36,13 +36,11 @@ derive-getters       = { workspace = true }
 typed-builder        = { workspace = true }
 mineral-spectrum     = { workspace = true }
 mineral-log          = { workspace = true }
-mineral-macros       = { workspace = true }
 mineral-model        = { workspace = true }
 mineral-paths        = { workspace = true }
 mineral-persist      = { workspace = true }
 mineral-protocol     = { workspace = true }
 mineral-script       = { workspace = true }
-mineral-server       = { workspace = true }
 mineral-task         = { workspace = true }
 nix                  = { workspace = true }
 rand                 = { workspace = true }
@@ -64,7 +62,6 @@ url                  = { workspace = true }
 color-eyre        = { workspace = true }
 tempfile           = "3"
 mineral-test       = { workspace = true }
-mineral-playback   = { workspace = true }
 proptest           = { workspace = true }
 pretty_assertions  = { workspace = true }
 tracing-subscriber = { workspace = true }
