@@ -10,11 +10,11 @@ use std::sync::{Arc, Mutex};
 use mineral_channel_core::ChannelCaps;
 use mineral_client::connection::Bootstrap;
 use mineral_client::operation::{Outcome, SubmitError};
-use mineral_client::state::{PlaybackMirror, PlayerMirror};
+use mineral_client::state::{PcmBatch, PlaybackMirror, PlayerMirror};
 use mineral_common::revision::Revision;
 use mineral_model::{
-    Album, MediaUrl, Playlist, PlaylistEntry, PlaylistId, RefreshScope, SearchKind, Song, SongId,
-    SourceKind,
+    Album, AudioSnapshot, MediaUrl, OutputTarget, Playlist, PlaylistEntry, PlaylistId,
+    RefreshScope, SearchKind, Song, SongId, SourceKind,
 };
 use mineral_protocol::{
     AdvanceSubscription, DownloadSummary, Event, FailureKind, PlayerSync, QueueContextWire,
@@ -270,12 +270,6 @@ pub(crate) struct TestClient {
     /// 待消费事件。
     pub(crate) events: Arc<Mutex<Vec<Event>>>,
 
-    /// PCM 样本。
-    pub(crate) pcm: Arc<Mutex<Vec<f32>>>,
-
-    /// PCM 断续标记。
-    pub(crate) pcm_discontinuity: Arc<std::sync::atomic::AtomicBool>,
-
     /// Subscription declarations made through the real TUI input path.
     pub(crate) subscriptions: Mutex<Vec<(SubscriptionId, SubscriptionTopic)>>,
 
@@ -316,7 +310,7 @@ impl Backend for TestClient {
             ));
     }
 
-    fn set_audio_output(&self, _target: mineral_audio::OutputTarget) {
+    fn set_audio_output(&self, _target: OutputTarget) {
         self.completions()
             .push(crate::runtime::backend::Completion::AudioOutputSelected(
                 mineral_client::operation::Outcome::Failed {
@@ -349,8 +343,8 @@ impl Backend for TestClient {
         f(&self.player);
     }
 
-    fn with_playback(&self, f: &mut dyn FnMut(&PlaybackMirror)) {
-        f(&self.playback);
+    fn display_snapshot(&self) -> AudioSnapshot {
+        self.playback.display_snapshot()
     }
 
     fn tasks(&self) -> Option<Snapshot> {
@@ -396,19 +390,8 @@ impl Backend for TestClient {
         Ok(())
     }
 
-    fn drain_pcm(&self) -> Vec<f32> {
-        self.pcm
-            .lock()
-            .map(|mut guard| guard.drain(..).collect())
-            .unwrap_or_default()
-    }
-
-    fn take_pcm_discontinuity(&self) -> bool {
-        self.pcm_discontinuity.swap(false, Ordering::SeqCst)
-    }
-
-    fn pcm_sample_rate(&self) -> Option<u32> {
-        Some(self.playback.anchor().sample_rate_hz).filter(|rate| *rate != 0)
+    fn drain_pcm(&self) -> PcmBatch {
+        PcmBatch::default()
     }
 
     fn pause(&self) {

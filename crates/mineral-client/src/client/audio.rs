@@ -1,6 +1,6 @@
 //! Runtime audio output discovery and switching.
 
-use mineral_audio::{OutputDevice, OutputTarget};
+use mineral_model::{OutputDevice, OutputTarget};
 use mineral_protocol::{Request, Response};
 
 use super::Client;

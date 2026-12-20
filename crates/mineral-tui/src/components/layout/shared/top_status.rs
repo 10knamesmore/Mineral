@@ -7,7 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use mineral_audio::AudioBackend;
+use mineral_model::AudioBackend;
 use mineral_task::ChannelFetchKindTag;
 
 use crate::render::color::lerp_color;

@@ -1,9 +1,11 @@
-//! UI 周期拉取的播放状态快照。
+//! 引擎和客户端共用的播放状态。
+
+use std::sync::Arc;
 
 use mineral_common::revision::Revision;
 use serde::{Deserialize, Serialize};
 
-use crate::bps::Bps;
+use super::{AudioOutput, Bps};
 
 /// 音频输出后端的当前形态。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -20,7 +22,7 @@ pub enum AudioBackend {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioSnapshot {
     /// 当前已打开的设备与实际流配置；没有可用输出流时为 `None`。
-    pub output: Option<std::sync::Arc<crate::AudioOutput>>,
+    pub output: Option<Arc<AudioOutput>>,
 
     /// 当前曲目已启用播放；暂停、结束、无曲目或无设备时为 false。
     pub playing: bool,
@@ -46,9 +48,8 @@ pub struct AudioSnapshot {
     /// client(CLI status / TUI 顶栏)据此提示用户。
     pub backend: AudioBackend,
 
-    /// 当前曲目已缓冲到的比例。本地 / 已完整缓存恒满;远端流式播放时由 stream-download
-    /// 的下载进度回调驱动,随已下字节占总字节推进。总长未知(无 Content-Length)时维持
-    /// 零,直到整段下完跳满。切歌瞬间回落零。
+    /// 当前曲目已缓冲的比例。流式播放按可用的字节或时长进度计算；
+    /// 总量未知时为零，下载完成后为满。
     pub buffered_bps: Bps,
 
     /// 当前曲目身份令牌:每次起播 / 无缝边界轮转 +1。上层认它的**值变化**判定换曲——
@@ -67,4 +68,12 @@ pub struct AudioSnapshot {
     /// 当前曲目采样率(Hz),由 decoder 解出后写入;无缝边界轮转时切到下一曲的值。
     /// 没在播 / 未探出为 0。transport 据此在 fmt 段显采样率(如 `44.1kHz`)。
     pub sample_rate_hz: u32,
+}
+
+impl AudioSnapshot {
+    /// 播放位置可随时间外推；暂停、停止和等待 PCM 时保持锚点位置。
+    #[must_use]
+    pub fn position_advances(&self) -> bool {
+        self.playing && !self.buffering
+    }
 }

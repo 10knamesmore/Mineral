@@ -1,7 +1,7 @@
 //! 实时 PCM → 频谱条计算。caller 喂 mono f32 样本 + 期望条数,本 crate 出对应根数的高度
 //! (0..=[`RES`])。FFT 大小 / 窗函数 / 桶映射 / dB 标定经 [`SpectrumParams`] 注入
 //! (生产值来自用户配置 `spectrum` 段),UI 端按 area.width 决定要几根条,
-//! 本 crate 在 (sr, bar_count) 缓存桶映射,只在变化时重算。
+//! 相同采样率和条数复用桶映射；窗口也没有变化时直接返回上次的条高。
 
 use std::sync::Arc;
 
@@ -88,11 +88,11 @@ pub struct SpectrumComputer {
     /// 第 i 根条对应的 fft_out 区间 `[start, end)`。`(sr, bar_count)` 变化时重算。
     bar_bins: Vec<(usize, usize)>,
 
-    /// 上次算 `bar_bins` 时用的 SR。0 = 还没算过。
-    cached_sr: u32,
+    /// 当前桶映射的采样率。条数取 `bar_bins.len()`。
+    cached_sr: Option<u32>,
 
-    /// 上次算 `bar_bins` 时用的 bar_count。0 = 还没算过。
-    cached_bars: usize,
+    /// 当前窗口的目标条高；写入新样本时清空，保留分配的空间。
+    bars: Vec<u16>,
 }
 
 impl SpectrumComputer {
@@ -120,8 +120,8 @@ impl SpectrumComputer {
             fft_out: vec![Complex32::new(0.0, 0.0); bins].into_boxed_slice(),
             hann,
             bar_bins: Vec::new(),
-            cached_sr: 0,
-            cached_bars: 0,
+            cached_sr: None,
+            bars: Vec::new(),
         }
     }
 
@@ -139,6 +139,10 @@ impl SpectrumComputer {
 
     /// 追加一批样本到环形缓冲。超过窗大小时自然覆盖最旧样本(环形语义)。
     pub fn push(&mut self, samples: &[f32]) {
+        if samples.is_empty() {
+            return;
+        }
+        self.bars.clear();
         for s in samples {
             if let Some(slot) = self.in_buf.get_mut(self.write_idx) {
                 *slot = *s;
@@ -152,25 +156,24 @@ impl SpectrumComputer {
 
     /// 清空样本环(流换代 / 缺口后重置,避免新旧流样本混入同一窗)。
     pub fn reset(&mut self) {
-        self.in_buf.fill(0.0);
+        self.bars.clear();
         self.write_idx = 0;
         self.filled = 0;
     }
 
-    /// 算一窗。
+    /// 借用当前窗口的目标条高。窗口、采样率和条数都未变时复用上次结果。
     ///
     /// # Params:
     ///   - `sample_rate`: 当前 PCM 来源的采样率(Hz)。变化时重算桶映射。
     ///   - `bar_count`: 期望的条数。变化时重算桶映射(对数等分到新条数)。
     ///
     /// # Return:
-    ///   - `Some(Vec<u16>)`:窗满,出 `bar_count` 根条的高度。
-    ///   - `None`:窗内样本数不足(刚开始播 / 切歌瞬间)或 `bar_count == 0`。
-    pub fn compute(&mut self, sample_rate: u32, bar_count: usize) -> Option<Vec<u16>> {
+    ///   窗未满、采样率或条数为零、FFT 失败时返回 `None`。
+    pub fn compute(&mut self, sample_rate: u32, bar_count: usize) -> Option<&[u16]> {
         if self.filled < self.size || sample_rate == 0 || bar_count == 0 {
             return None;
         }
-        if sample_rate != self.cached_sr || bar_count != self.cached_bars {
+        if self.cached_sr != Some(sample_rate) || self.bar_bins.len() != bar_count {
             self.bar_bins = compute_bar_bins(
                 sample_rate,
                 bar_count,
@@ -178,8 +181,10 @@ impl SpectrumComputer {
                 &self.params,
                 *self.params.log_axis_blend(),
             );
-            self.cached_sr = sample_rate;
-            self.cached_bars = bar_count;
+            self.cached_sr = Some(sample_rate);
+            self.bars.clear();
+        } else if !self.bars.is_empty() {
+            return Some(&self.bars);
         }
 
         // 环形缓冲的「最旧样本」就在 write_idx 位置,逻辑顺序是
@@ -202,12 +207,16 @@ impl SpectrumComputer {
             return None;
         }
 
-        let mut bars = vec![0u16; bar_count];
-        for (i, (lo, hi)) in self.bar_bins.iter().copied().enumerate() {
-            let Some(bar) = bars.get_mut(i) else { continue };
-            *bar = bin_band_to_height(&self.fft_out, lo, hi, self.size, &self.params);
+        for &(lo, hi) in &self.bar_bins {
+            self.bars.push(bin_band_to_height(
+                &self.fft_out,
+                lo,
+                hi,
+                self.size,
+                &self.params,
+            ));
         }
-        Some(bars)
+        Some(&self.bars)
     }
 }
 

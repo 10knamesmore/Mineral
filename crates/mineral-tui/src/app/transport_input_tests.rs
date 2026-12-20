@@ -3,6 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use mineral_model::AudioSnapshot;
 use mineral_protocol::{PlayMode, PlayerSync};
 
 use super::App;
@@ -135,7 +136,7 @@ fn volume_and_mode_update_after_backend_confirmation() -> color_eyre::Result<()>
     app.state
         .models
         .playback
-        .apply_audio_snapshot(mineral_audio::AudioSnapshot {
+        .apply_audio_snapshot(AudioSnapshot {
             volume_pct: 55,
             playing: true,
             ..Default::default()

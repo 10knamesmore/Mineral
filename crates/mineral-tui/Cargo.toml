@@ -25,7 +25,6 @@ kmeans_colors        = { workspace = true }
 palette              = { workspace = true }
 vte                  = { workspace = true }
 parking_lot          = { workspace = true }
-mineral-audio        = { workspace = true }
 mineral-channel-core = { workspace = true }
 mineral-client       = { workspace = true }
 mineral-common       = { workspace = true }

@@ -4,7 +4,7 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 use mineral_client::operation::Outcome;
-use mineral_model::{RefreshScope, SongId};
+use mineral_model::{OutputDevice, RefreshScope, SongId};
 use mineral_protocol::QueueEditOutcome;
 
 /// 操作完成事件(daemon 结论回流到 UI)。
@@ -27,7 +27,7 @@ pub(crate) enum Completion {
     },
 
     /// CPAL device list or structured failure.
-    AudioOutputs(Outcome<Vec<mineral_audio::OutputDevice>>),
+    AudioOutputs(Outcome<Vec<OutputDevice>>),
 
     /// The daemon's stream switch result.
     AudioOutputSelected(Outcome<()>),

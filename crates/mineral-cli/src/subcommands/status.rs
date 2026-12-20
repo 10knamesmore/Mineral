@@ -6,10 +6,11 @@
 use std::time::Duration;
 
 use crate::error::{Error, Result};
-use mineral_audio::{AudioBackend, AudioSnapshot};
 use mineral_client::Client;
 use mineral_client::connection::ClientConfig;
 use mineral_client::operation::Outcome;
+use mineral_client::state::PlaybackMirror;
+use mineral_model::{AudioBackend, AudioSnapshot};
 use mineral_protocol::{DownloadSummary, SocketWire, SubscriptionTopic};
 
 /// 等待 daemon 推送首帧订阅数据的上限(daemon 订阅即推,正常在毫秒级)。
@@ -63,8 +64,9 @@ pub async fn run() -> Result<()> {
         }
     };
 
-    let mut snap = client.playback_snapshot();
-    snap.position_ms = client.playback_position_ms();
+    let snap = client
+        .mirror()
+        .read_playback(PlaybackMirror::display_snapshot);
     let summary = client
         .mirror()
         .read_downloads_summary(DownloadSummary::clone);

@@ -9,6 +9,7 @@ use mineral_client::connection::ClientConfig;
 use mineral_client::operation::Outcome;
 use mineral_client::state::DownloadsDetailMirror;
 use mineral_common::revision::Revision;
+use mineral_model::AudioSnapshot;
 use mineral_protocol::{
     DownloadDetailDelta, DownloadDetailUpdate, DownloadId, DownloadOrigin, DownloadStatus,
     DownloadSummary, MessageBatch, Request, SessionMessage, SessionResult, SongDownloadView,
@@ -204,11 +205,11 @@ async fn playback_anchor_advances_locally() -> color_eyre::Result<()> {
                 &mut wire,
                 subscription,
                 Revision::default().next(),
-                UpdatePayload::Playback(Box::new(mineral_audio::AudioSnapshot {
+                UpdatePayload::Playback(Box::new(AudioSnapshot {
                     playing: true,
                     position_ms: 1_000,
                     duration_ms: Some(1_010),
-                    ..mineral_audio::AudioSnapshot::default()
+                    ..AudioSnapshot::default()
                 })),
             )
             .await?;

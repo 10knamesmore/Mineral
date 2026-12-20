@@ -7,9 +7,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use mineral_audio::AudioSnapshot;
 use mineral_media::{LoopMode, MediaCommand, MediaConfig, MediaService, NowPlaying, PlaybackState};
-use mineral_model::{Lyrics, MediaUrl, Song, SongId};
+use mineral_model::{AudioSnapshot, Lyrics, MediaUrl, Song, SongId};
 use mineral_protocol::{PlayMode, Repeat};
 
 use crate::player::PlayerCore;

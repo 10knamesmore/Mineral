@@ -7,6 +7,7 @@ use crate::persistence::ServerStore;
 use mineral_audio::{AudioHandle, AudioMode};
 use mineral_channel_core::MusicChannel;
 use mineral_channel_core::store::NamespaceStore;
+use mineral_model::AudioBackend;
 use mineral_playback::PlaybackRegistry;
 use mineral_protocol::{Event, PlayMode};
 use mineral_task::Scheduler;
@@ -117,8 +118,8 @@ impl Server {
         // 埋点:daemon 启动(app_lifecycle;audio 已 spawn 故后端已定,会话恢复已知)。
         // daemon 总要发,recorder 降级 disabled 时此调用静默 no-op。
         let audio_backend = match player.audio_snapshot().backend {
-            mineral_audio::AudioBackend::Device => mineral_stats::AudioBackend::Device,
-            mineral_audio::AudioBackend::Null => mineral_stats::AudioBackend::Null,
+            AudioBackend::Device => mineral_stats::AudioBackend::Device,
+            AudioBackend::Null => mineral_stats::AudioBackend::Null,
         };
         player
             .inner

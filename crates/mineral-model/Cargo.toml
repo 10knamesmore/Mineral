@@ -10,9 +10,10 @@ rust-version.workspace = true
 
 [dependencies]
 derive-getters = { workspace = true }
+mineral-common = { workspace = true }
 mineral-macros = { workspace = true }
 rustc-hash     = { workspace = true }
-serde          = { workspace = true }
+serde          = { workspace = true, features = ["rc"] }
 serde_json     = { workspace = true }
 typed-builder  = { workspace = true }
 url            = { workspace = true }

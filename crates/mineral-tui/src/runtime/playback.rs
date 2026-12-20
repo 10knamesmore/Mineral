@@ -1,7 +1,11 @@
 //! 当前曲目及播放进度、媒体信息和波形的展示状态。
 
-use mineral_audio::{AudioBackend, AudioSnapshot, Bps};
-use mineral_model::{DirectMedia, Envelope, PlaybackMediaInfo, Song, SongId};
+use std::sync::Arc;
+
+use mineral_model::{
+    AudioBackend, AudioOutput, AudioSnapshot, Bps, DirectMedia, Envelope, PlaybackMediaInfo, Song,
+    SongId,
+};
 use mineral_protocol::AdvanceKind;
 pub use mineral_protocol::{PlayMode, PlaybackOrigin};
 
@@ -41,7 +45,7 @@ pub struct Playback {
     pub audio_backend: AudioBackend,
 
     /// Device and format confirmed by the daemon's active CPAL stream.
-    pub output: Option<std::sync::Arc<mineral_audio::AudioOutput>>,
+    pub output: Option<Arc<AudioOutput>>,
 
     /// 当前曲目已缓冲比例。本地 / 已缓存恒满;远端流式播放时随下载推进。
     /// transport 进度条据此在播放头之后画一段更亮的「已缓冲」轨道。
@@ -332,8 +336,7 @@ impl Default for Playback {
 
 #[cfg(test)]
 mod tests {
-    use mineral_audio::Bps;
-    use mineral_model::{Song, SongId, SourceKind};
+    use mineral_model::{AudioSnapshot, Bps, Song, SongId, SourceKind};
 
     use super::{EnvelopeState, Playback};
 
@@ -441,12 +444,12 @@ mod tests {
     #[test]
     fn apply_snapshot_propagates_buffered_bps() {
         let mut pb = Playback::new();
-        let snap = mineral_audio::AudioSnapshot {
+        let snap = AudioSnapshot {
             playing: true,
             position_ms: 12_000,
             volume_pct: 55,
             buffered_bps: Bps::new(7_500),
-            ..mineral_audio::AudioSnapshot::default()
+            ..AudioSnapshot::default()
         };
         pb.apply_audio_snapshot(snap);
         assert!(pb.playing);
@@ -459,10 +462,10 @@ mod tests {
     #[test]
     fn apply_snapshot_propagates_prefetch() {
         let mut pb = Playback::new();
-        let snap = mineral_audio::AudioSnapshot {
+        let snap = AudioSnapshot {
             next_ready: true,
             next_buffered_bps: Bps::new(6_000),
-            ..mineral_audio::AudioSnapshot::default()
+            ..AudioSnapshot::default()
         };
         pb.apply_audio_snapshot(snap);
         assert!(pb.prefetch.ready);

@@ -17,6 +17,7 @@
 pub mod album;
 /// 艺人及其代表曲目。
 pub mod artist;
+mod audio;
 /// 跨 channel 的归一化音质等级。
 pub mod bitrate;
 /// Album / Playlist 中 Song membership 的显式 relation。
@@ -46,6 +47,7 @@ pub mod url;
 
 pub use album::Album;
 pub use artist::Artist;
+pub use audio::{AudioBackend, AudioOutput, AudioSnapshot, Bps, OutputDevice, OutputTarget};
 pub use bitrate::BitRate;
 pub use collection::{AlbumTrack, CollectionIndex, PlaylistEntry};
 pub use direct_media::{

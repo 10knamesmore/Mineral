@@ -37,10 +37,12 @@ impl crate::components::lifecycle::Prepare for SpectrumState {
     type Input<'a> = ();
 
     /// 按面板内宽同步柱条状态，首帧与尺寸变化无需等待音频更新。
-    /// 转场内区为空时保留上一次柱条状态，继续为历史频谱供数。
+    /// 内区为空时暂停取频谱，保留上次布局的轮廓。
     fn prepare(&mut self, area: Rect, (): (), _cx: &mut crate::components::frame::PrepareCx<'_>) {
         let inner = Block::new().borders(Borders::ALL).inner(area);
-        if !inner.is_empty() {
+        if inner.is_empty() {
+            self.hide();
+        } else {
             self.resize_bars(usize::from(inner.width));
         }
     }

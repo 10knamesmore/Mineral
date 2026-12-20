@@ -1,8 +1,9 @@
 //! CPAL 输出设备枚举和按身份解析；不建立输出流。
 
 use cpal::traits::{DeviceTrait, HostTrait};
+use mineral_model::{OutputDevice, OutputTarget};
 
-use crate::{Error, OutputDevice, OutputTarget, Result};
+use crate::{Error, Result};
 
 /// 返回 daemon 所在机器的输出设备；单个已拔出的设备不阻止返回其他设备。
 pub(super) fn list() -> Result<Vec<OutputDevice>> {

@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::Duration;
 
+use mineral_model::{AudioBackend, AudioSnapshot};
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 
@@ -12,7 +13,6 @@ use super::playback::Engine;
 use super::render::SharedPlayback;
 use crate::command::{AudioCommand, SeekRequest};
 use crate::handle::{AudioMode, EngineParams};
-use crate::snapshot::{AudioBackend, AudioSnapshot};
 
 /// Shared handles transferred into the dedicated audio thread.
 pub(crate) struct EngineIo {

@@ -5,6 +5,7 @@
 
 use crate::config::{MenuAlign, MenuReveal};
 use crossterm::event::KeyEvent;
+use mineral_model::OutputTarget;
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -104,7 +105,7 @@ pub(crate) enum OverlayAction {
     FlashError(String),
 
     /// Selects a CPAL device or system default routing.
-    SelectAudioOutput(mineral_audio::OutputTarget),
+    SelectAudioOutput(OutputTarget),
 
     /// 退出程序。
     Quit,

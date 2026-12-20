@@ -13,6 +13,7 @@ use mineral_client::Client;
 use mineral_client::connection::{ClientConfig, ConnectError};
 use mineral_client::operation::{Outcome, SubmitError, UnknownReason};
 use mineral_common::revision::Revision;
+use mineral_model::AudioSnapshot;
 use mineral_protocol::{
     AdvanceSubscription, FailureKind, MessageBatch, OperationResult, PlayQueueError,
     QueueContextWire, RejectReason, Request, Response, ServerHello, SessionMessage, SessionResult,
@@ -583,10 +584,10 @@ async fn reader_stays_live_while_writer_blocks() -> color_eyre::Result<()> {
         let mut version = Revision::default();
         for volume in 1_u8..=5 {
             version = version.next();
-            let snapshot = mineral_audio::AudioSnapshot {
+            let snapshot = AudioSnapshot {
                 playing: true,
                 volume_pct: volume,
-                ..mineral_audio::AudioSnapshot::default()
+                ..AudioSnapshot::default()
             };
             wire.send(MessageBatch::one(SessionMessage::Update(
                 mineral_protocol::UpdateEnvelope {

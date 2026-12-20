@@ -5,10 +5,10 @@
 //! 廉价(单次读 + 比较),但不会构造 per-connection 数据。
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use mineral_audio::{AudioHandle, AudioSnapshot};
-use mineral_common::revision::Revision;
+use mineral_audio::AudioHandle;
+use mineral_model::AudioSnapshot;
 use mineral_protocol::{
     DownloadDetailDelta, DownloadDetailUpdate, DownloadSummary, Event, SongDownloadView,
 };
@@ -36,7 +36,7 @@ const DOWNLOADS_SUMMARY_SAMPLE_MS: u64 = 250;
 #[derive(Clone)]
 pub(crate) struct DomainPublishers {
     /// 播放锚点最新值。
-    playback: watch::Receiver<Arc<AudioSnapshot>>,
+    playback: watch::Receiver<AudioSnapshot>,
 
     /// 任务摘要最新值。
     tasks: watch::Receiver<Arc<Snapshot>>,
@@ -59,7 +59,7 @@ pub(crate) struct DomainPublishers {
 
 impl DomainPublishers {
     /// 订阅播放锚点。
-    pub(crate) fn playback(&self) -> watch::Receiver<Arc<AudioSnapshot>> {
+    pub(crate) fn playback(&self) -> watch::Receiver<AudioSnapshot> {
         self.playback.clone()
     }
 
@@ -123,96 +123,43 @@ pub(crate) fn spawn(
 ///
 /// 快照写入会立即唤醒(见 [`AudioHandle::snapshot_changes`]),音量 / 起停这类
 /// 由写入点驱动的变化因此不必等采样拍。
-fn spawn_playback_publisher(audio: AudioHandle) -> watch::Receiver<Arc<AudioSnapshot>> {
-    let (tx, rx) = watch::channel(Arc::new(audio.snapshot()));
+fn spawn_playback_publisher(audio: AudioHandle) -> watch::Receiver<AudioSnapshot> {
+    let (tx, rx) = watch::channel(audio.snapshot());
     let changes = audio.snapshot_changes();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_millis(PLAYBACK_SAMPLE_MS));
-        let mut last_signature: Option<PlaybackSignature> = None;
-        let mut last_sent = std::time::Instant::now();
+        let mut last_sent = Instant::now();
         loop {
             tokio::select! {
                 _ = tick.tick() => {}
                 () = changes.notified() => {}
             }
             let snapshot = audio.snapshot();
-            let signature = PlaybackSignature::of(&snapshot);
-            let changed = last_signature.as_ref() != Some(&signature);
-            let reanchor = snapshot.playing
-                && !snapshot.buffering
+            let reanchor = snapshot.position_advances()
                 && last_sent.elapsed() >= Duration::from_millis(PLAYBACK_REANCHOR_MS);
-            if changed || reanchor {
-                last_signature = Some(signature);
-                last_sent = std::time::Instant::now();
-                let _ = tx.send(Arc::new(snapshot));
+            if reanchor || playback_changed(&tx.borrow(), &snapshot) {
+                last_sent = Instant::now();
+                let _ = tx.send(snapshot);
             }
         }
     });
     rx
 }
 
-/// 连续播放的位置由 client 外推；暂停或缓冲期间的位置变化必须立即发布。
-#[derive(PartialEq, Eq)]
-struct PlaybackSignature {
-    /// Successfully opened output device and stream configuration.
-    output: Option<Arc<mineral_audio::AudioOutput>>,
-
-    /// 是否在出声。
-    playing: bool,
-
-    /// Whether PCM supply has temporarily stopped media progress.
-    buffering: bool,
-
-    /// Seek remains observable while no media frames are being rendered.
-    stationary_position_ms: Option<u64>,
-
-    /// 时长。
-    duration_ms: Option<u64>,
-
-    /// 音量。
-    volume_pct: u8,
-
-    /// 曲终 latch。
-    track_finished_seq: u64,
-
-    /// 后端形态。
-    backend: mineral_audio::AudioBackend,
-
-    /// 轨道令牌。
-    current_track_token: Revision,
-
-    /// 预排时长。
-    next_duration_ms: Option<u64>,
-
-    /// 预排就绪。
-    next_ready: bool,
-
-    /// 采样率。
-    sample_rate_hz: u32,
-}
-
-impl PlaybackSignature {
-    /// 从快照取签名。
-    ///
-    /// # Params:
-    ///   - `snapshot`: 音频快照
-    fn of(snapshot: &AudioSnapshot) -> Self {
-        Self {
-            output: snapshot.output.clone(),
-            playing: snapshot.playing,
-            buffering: snapshot.buffering,
-            stationary_position_ms: (!snapshot.playing || snapshot.buffering)
-                .then_some(snapshot.position_ms),
-            duration_ms: snapshot.duration_ms,
-            volume_pct: snapshot.volume_pct,
-            track_finished_seq: snapshot.track_finished_seq,
-            backend: snapshot.backend,
-            current_track_token: snapshot.current_track_token,
-            next_duration_ms: snapshot.next_duration_ms,
-            next_ready: snapshot.next_ready,
-            sample_rate_hz: snapshot.sample_rate_hz,
-        }
-    }
+/// 缓冲比例和连续播放的位置随下次锚点发布；暂停或缓冲时的 seek 立即发布。
+fn playback_changed(previous: &AudioSnapshot, current: &AudioSnapshot) -> bool {
+    previous.output != current.output
+        || previous.playing != current.playing
+        || previous.buffering != current.buffering
+        || (!current.position_advances() && previous.position_ms != current.position_ms)
+        || previous.duration_ms != current.duration_ms
+        || previous.volume_pct != current.volume_pct
+        || previous.track_finished_seq != current.track_finished_seq
+        || previous.backend != current.backend
+        || previous.current_track_token != current.current_track_token
+        || previous.next_duration_ms != current.next_duration_ms
+        || previous.next_ready != current.next_ready
+        || previous.sample_rate_hz != current.sample_rate_hz
 }
 
 /// 任务摘要发布:变化才发(初值即当前摘要,新订阅者立刻拿到)。
@@ -383,7 +330,7 @@ mod tests {
             crate::config::ServerConfig::from_config(&crate::config::DaemonConfig::defaults()?);
         let (audio, _tap) = AudioHandle::spawn(AudioMode::ForceNull, cfg.engine().clone())?;
         let mut rx = spawn_playback_publisher(audio.clone());
-        // 先让发布器把首帧发掉,后面只认音量那一次推送。
+        // 先读初始锚点，后面只认音量变化的推送。
         yield_now().await;
         rx.borrow_and_update();
 

@@ -10,3 +10,4 @@ mod pcm;
 
 pub(crate) use mirror::ApplyOutcome;
 pub use mirror::{DownloadsDetailMirror, Mirror, PlaybackMirror, PlayerMirror};
+pub use pcm::PcmBatch;

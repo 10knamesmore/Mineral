@@ -1,8 +1,8 @@
 //! Keyboard-only output selection using devices and stream state from the daemon.
 
 use crossterm::event::{KeyCode, KeyEvent};
-use mineral_audio::{OutputDevice, OutputTarget};
 use mineral_client::operation::Outcome;
+use mineral_model::{AudioOutput, OutputDevice, OutputTarget};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Rect};
 use ratatui::style::{Modifier, Style};
@@ -48,7 +48,7 @@ impl AudioSettingsOverlay {
     pub(crate) fn apply_devices(
         &mut self,
         outcome: Outcome<Vec<OutputDevice>>,
-        ctx: &Option<&mineral_audio::AudioOutput>,
+        ctx: &Option<&AudioOutput>,
     ) {
         match outcome {
             Outcome::Applied(devices) | Outcome::Accepted(devices) => {
@@ -120,7 +120,7 @@ impl AudioSettingsOverlay {
         &self,
         buf: &mut Buffer,
         area: Rect,
-        ctx: &Option<&mineral_audio::AudioOutput>,
+        ctx: &Option<&AudioOutput>,
         theme: &Theme,
     ) {
         let Some(devices) = &self.devices else {
@@ -180,11 +180,11 @@ impl AudioSettingsOverlay {
 }
 
 impl Overlay for AudioSettingsOverlay {
-    type Input<'a> = Option<&'a mineral_audio::AudioOutput>;
+    type Input<'a> = Option<&'a AudioOutput>;
 
     fn dependencies(
         &self,
-        ctx: &Option<&mineral_audio::AudioOutput>,
+        ctx: &Self::Input<'_>,
         _env: crate::components::frame::FrameEnv<'_>,
         inputs: &mut crate::render::memo::Dependencies<'_>,
     ) {
@@ -220,12 +220,7 @@ impl Overlay for AudioSettingsOverlay {
         }
     }
 
-    fn block(
-        &self,
-        _ctx: &Option<&mineral_audio::AudioOutput>,
-        theme: &Theme,
-        focused: bool,
-    ) -> Block<'static> {
+    fn block(&self, _ctx: &Self::Input<'_>, theme: &Theme, focused: bool) -> Block<'static> {
         base_block(theme)
             .border_style(Style::new().fg(if focused {
                 theme.accent
@@ -238,7 +233,7 @@ impl Overlay for AudioSettingsOverlay {
     fn prepare(
         &mut self,
         inner: Rect,
-        _ctx: &Option<&mineral_audio::AudioOutput>,
+        _ctx: &Self::Input<'_>,
         _cx: &mut crate::components::frame::PrepareCx<'_>,
         _reveal: crate::runtime::state::OverlayReveal,
     ) {
@@ -256,13 +251,7 @@ impl Overlay for AudioSettingsOverlay {
         }
     }
 
-    fn render_content(
-        &self,
-        buf: &mut Buffer,
-        inner: Rect,
-        ctx: &Option<&mineral_audio::AudioOutput>,
-        theme: &Theme,
-    ) {
+    fn render_content(&self, buf: &mut Buffer, inner: Rect, ctx: &Self::Input<'_>, theme: &Theme) {
         if inner.height < 3 || inner.width < 2 {
             return;
         }
@@ -301,11 +290,7 @@ impl Overlay for AudioSettingsOverlay {
             .render(Rect::new(inner.x, inner.bottom() - 1, inner.width, 1), buf);
     }
 
-    fn on_key(
-        &mut self,
-        key: &KeyEvent,
-        _ctx: &Option<&mineral_audio::AudioOutput>,
-    ) -> OverlayResponse {
+    fn on_key(&mut self, key: &KeyEvent, _ctx: &Self::Input<'_>) -> OverlayResponse {
         if key.code == KeyCode::Esc {
             OverlayResponse::Do(OverlayAction::CloseTop)
         } else {
@@ -313,11 +298,7 @@ impl Overlay for AudioSettingsOverlay {
         }
     }
 
-    fn on_action(
-        &mut self,
-        action: Action,
-        _ctx: &Option<&mineral_audio::AudioOutput>,
-    ) -> Option<OverlayResponse> {
+    fn on_action(&mut self, action: Action, _ctx: &Self::Input<'_>) -> Option<OverlayResponse> {
         match action {
             Action::OpenAudioSettings | Action::BackOrClearSearch | Action::OpenQuitConfirm => {
                 Some(OverlayResponse::Do(OverlayAction::CloseTop))

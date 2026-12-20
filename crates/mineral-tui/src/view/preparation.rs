@@ -272,6 +272,8 @@ impl App {
         };
         if let Some(area) = spectrum_area {
             self.state.ui.spectrum.prepare(area, (), &mut cx);
+        } else {
+            self.state.ui.spectrum.hide();
         }
         self.state
             .ui

@@ -4,12 +4,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use mineral_common::revision::Revision;
+use mineral_model::{AudioOutput, OutputDevice, OutputTarget};
 
 use super::devices;
 use super::stream::DeviceStream;
 use super::watchdog::{OutputActivity, OutputWatchdog, WatchdogSample};
 use crate::engine::render::SharedPlayback;
-use crate::{AudioOutput, OutputDevice, OutputTarget};
 
 /// 系统默认路由检查间隔与回调停滞超时。
 const DEVICE_CHECK_INTERVAL: Duration = Duration::from_secs(1);

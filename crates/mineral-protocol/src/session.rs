@@ -12,9 +12,8 @@
 //! - **结果分类**:[`OperationResult`] 区分已应用、已受理、查询载荷与业务失败;
 //!   「未提交」与「发送后结果未知」由 client 侧表达,不伪造为业务默认值。
 
-use mineral_audio::AudioSnapshot;
 use mineral_common::revision::Revision;
-use mineral_model::{ArtistId, PlaylistId, SearchKind, Song, SourceKind};
+use mineral_model::{ArtistId, AudioSnapshot, PlaylistId, SearchKind, Song, SourceKind};
 use mineral_task::{Priority, Snapshot};
 use serde::{Deserialize, Serialize};
 
