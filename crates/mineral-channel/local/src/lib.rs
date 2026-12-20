@@ -35,16 +35,6 @@ pub struct LocalLibrary {
 }
 
 impl LocalLibrary {
-    async fn read_catalog(&self, cache: CachePolicy) -> Result<Arc<Catalog>> {
-        if cache == CachePolicy::UseCache {
-            return self.catalog().await;
-        }
-        let _loading = self.load_lock.lock().await;
-        self.catalog.store(None);
-        let catalog = Arc::new(self.load_catalog().await?);
-        self.catalog.store(Some(Arc::clone(&catalog)));
-        Ok(catalog)
-    }
     /// Capture startup configuration without scanning directories.
     /// The first successful channel request loads the catalog.
     ///
@@ -63,13 +53,17 @@ impl LocalLibrary {
         }
     }
 
-    /// Return a stable snapshot, loading it on the first successful read.
-    async fn catalog(&self) -> Result<Arc<Catalog>> {
-        if let Some(catalog) = self.catalog.load_full() {
+    /// A failed reload returns its error and leaves the last snapshot available to cached reads.
+    async fn read_catalog(&self, cache: CachePolicy) -> Result<Arc<Catalog>> {
+        let cached = || match cache {
+            CachePolicy::UseCache => self.catalog.load_full(),
+            CachePolicy::Reload => None,
+        };
+        if let Some(catalog) = cached() {
             return Ok(catalog);
         }
         let _loading = self.load_lock.lock().await;
-        if let Some(catalog) = self.catalog.load_full() {
+        if let Some(catalog) = cached() {
             return Ok(catalog);
         }
         mineral_log::info!(target: "local_library", roots = self.roots.len(), "loading local catalog");
@@ -87,7 +81,7 @@ impl LocalLibrary {
         Ok(catalog)
     }
 
-    /// Scan on a blocking worker, then update generic song metadata.
+    /// Finish traversing all roots before replacing this source's metadata, even for an empty catalog.
     async fn load_catalog(&self) -> Result<Catalog> {
         let roots = self.roots.clone();
         let cover_dir = self.cover_dir.clone();

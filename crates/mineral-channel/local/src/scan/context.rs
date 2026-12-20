@@ -9,7 +9,7 @@ use crate::metadata::{self, Metadata};
 
 /// One scan's immutable input after traversal and metadata probing finish.
 pub(crate) struct ScanContext {
-    /// Parsed facts for every recognized file in this scan.
+    /// Metadata for the files successfully probed during this scan.
     pub(super) probes: FxHashMap<PathBuf, Metadata>,
 
     /// Extracted artwork directory.
@@ -17,10 +17,22 @@ pub(crate) struct ScanContext {
 }
 
 impl ScanContext {
-    /// Probe the current file entirely on the Rust worker.
+    /// Skip files rejected by the audio parser. Opening the file and storing artwork can fail the scan.
     pub fn probe(&mut self, path: &Path) -> Result<()> {
-        let metadata = metadata::probe(path, &self.cover_dir)?;
-        self.probes.insert(path.to_owned(), metadata);
+        match metadata::probe(path, &self.cover_dir) {
+            Ok(metadata) => {
+                self.probes.insert(path.to_owned(), metadata);
+            }
+            Err(Error::Probe { path, source }) => {
+                mineral_log::warn!(
+                    target: "local_library",
+                    path = %path.display(),
+                    error = mineral_log::chain(&source),
+                    "skipping local audio file after metadata probe failed"
+                );
+            }
+            Err(error) => return Err(error),
+        }
         Ok(())
     }
 }

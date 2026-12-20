@@ -1,20 +1,32 @@
 //! `mineral` 二进制入口。
 
+use std::error::Error as StdError;
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::Parser;
 use color_eyre::eyre::WrapErr;
-use mineral_channel_apple_music::AppleMusicChannel;
-use mineral_channel_bilibili::BilibiliChannel;
+use mineral_channel_apple_music::{
+    AppleMusicChannel, Result as AppleMusicResult, load_stored as load_apple_music,
+};
+use mineral_channel_bilibili::{
+    BilibiliChannel, Result as BilibiliResult, load_stored as load_bilibili,
+};
 use mineral_channel_core::MusicChannel;
-use mineral_channel_netease::{NeteaseChannel, load_stored};
+use mineral_channel_local::LocalLibrary;
+use mineral_channel_mineral::MineralChannel;
+use mineral_channel_netease::{
+    NeteaseChannel, Result as NeteaseResult, load_stored as load_netease,
+};
 use mineral_cli::{Args, Command};
 use mineral_config::ConfigWarning;
 use mineral_model::SourceKind;
 use mineral_playback::{PlaybackProvider, PlaybackRegistry};
-use mineral_server::ServerStore;
-use mineral_server::config::DaemonLoad;
+use mineral_server::config::{
+    AppleMusicSection, BilibiliSection, DaemonLoad, NeteaseSection, SourcesConfig,
+    load_daemon_with_vm,
+};
+use mineral_server::{ScriptParts, ServerStore, SourceBackends};
 use tokio::runtime::Runtime;
 
 use crate::error::{Error, Result};
@@ -87,7 +99,7 @@ pub(crate) fn serve_blocking() -> Result<()> {
         let host = mineral_script::ScriptHost::new(cmd_tx.clone(), push_tx.clone());
         let dir = mineral_paths::config_dir()?;
         let daemon_path = dir.join("daemon.lua");
-        let loaded = mineral_server::config::load_daemon_with_vm(&daemon_path, |lua| {
+        let loaded = load_daemon_with_vm(&daemon_path, |lua| {
             mineral_script::install_daemon_api(lua, &host)
         })?;
         log_config_warnings(&loaded.warnings);
@@ -99,22 +111,11 @@ pub(crate) fn serve_blocking() -> Result<()> {
                 tree: daemon_tree,
                 ..
             } = loaded;
-            let script =
-                mineral_server::ScriptParts::new(vm, host, cmd_tx, cmd_rx, push_tx, push_rx);
+            let script = ScriptParts::new(vm, host, cmd_tx, cmd_rx, push_tx, push_rx);
             let persist = open_persist().await;
             let sources = build_sources(&persist, config.sources())?;
-            mineral_cli::serve_run(
-                mineral_server::SourceBackends::builder()
-                    .channels(sources.channels)
-                    .playback(sources.playback)
-                    .build(),
-                persist,
-                config,
-                script,
-                daemon_tree,
-                daemon_path,
-            )
-            .await?;
+            mineral_cli::serve_run(sources, persist, config, script, daemon_tree, daemon_path)
+                .await?;
             Ok(())
         })
     })();
@@ -128,7 +129,7 @@ pub(crate) fn serve_blocking() -> Result<()> {
 ///
 /// # Return:
 ///   成功返回启用的句柄,失败或路径解析错误返回 disabled 句柄。
-async fn open_persist() -> mineral_server::ServerStore {
+async fn open_persist() -> ServerStore {
     match mineral_paths::data_dir() {
         Ok(dir) => {
             if let Err(e) = tokio::fs::create_dir_all(&dir).await {
@@ -137,9 +138,9 @@ async fn open_persist() -> mineral_server::ServerStore {
                     error = mineral_log::chain(&e),
                     "建数据目录失败,持久化降级"
                 );
-                return mineral_server::ServerStore::disabled();
+                return ServerStore::disabled();
             }
-            match mineral_server::ServerStore::open(&dir.join("mineral.db")).await {
+            match ServerStore::open(&dir.join("mineral.db")).await {
                 Ok(p) => p,
                 Err(e) => {
                     mineral_log::warn!(
@@ -147,7 +148,7 @@ async fn open_persist() -> mineral_server::ServerStore {
                         error = mineral_log::chain(&e),
                         "打开持久化数据库失败,降级 disabled"
                     );
-                    mineral_server::ServerStore::disabled()
+                    ServerStore::disabled()
                 }
             }
         }
@@ -157,7 +158,7 @@ async fn open_persist() -> mineral_server::ServerStore {
                 error = mineral_log::chain(&e),
                 "定位数据目录失败,持久化降级"
             );
-            mineral_server::ServerStore::disabled()
+            ServerStore::disabled()
         }
     }
 }
@@ -179,83 +180,75 @@ fn log_config_warnings(warnings: &[ConfigWarning]) {
     }
 }
 
-/// 构造内建 channel 与对应的 playback provider。
-///
-/// Mineral 聚合 channel 恒注册。Apple Music 凭证损坏会中止构建；
-/// 网易和 B站构建失败只 warn + 跳过。
-///
-/// # Params:
-///   - `persist`: 服务端存储；为各 channel 注入固定来源的存储句柄。
-///   - `sources`: 音乐源段配置。
-fn build_sources(
-    persist: &mineral_server::ServerStore,
-    sources: &mineral_server::config::SourcesConfig,
-) -> Result<BuiltSources> {
+/// 目录查询和播放共用同一来源实例。单个来源初始化失败时，其他来源仍可用。
+fn build_sources(persist: &ServerStore, sources: &SourcesConfig) -> Result<SourceBackends> {
     let mut channels = Vec::<Arc<dyn MusicChannel>>::new();
     let mut providers = Vec::<Arc<dyn PlaybackProvider>>::new();
-    // 聚合源(全源收藏投影):纯 persist 投影、无凭证依赖,恒注册。放列表首位,
-    // 其歌单列表(本地 SQL)最先就绪,聚合收藏歌单自然排 sidebar 顶部。
-    channels.push(Arc::new(mineral_channel_mineral::MineralChannel::new(
-        Arc::new(persist.clone()),
-    )));
-    let library = Arc::new(mineral_channel_local::LocalLibrary::new(
-        Arc::new(persist.scope(mineral_model::SourceKind::LOCAL)),
-        mineral_paths::data_dir()?.join("local-covers"),
-        sources.local().roots().clone(),
-    ));
-    channels.push(library.clone());
-    providers.push(library);
-    if let Some(pair) = build_apple_music(persist, sources.am())? {
-        channels.push(pair.channel);
-        providers.push(pair.provider);
+    // 聚合收藏排在歌单列表首位，曲目由各自的来源播放。
+    channels.push(Arc::new(MineralChannel::new(Arc::new(persist.clone()))));
+    match mineral_paths::data_dir() {
+        Ok(data_dir) => {
+            let library = Arc::new(LocalLibrary::new(
+                Arc::new(persist.scope(SourceKind::LOCAL)),
+                data_dir.join("local-covers"),
+                sources.local().roots().clone(),
+            ));
+            channels.push(library.clone());
+            providers.push(library);
+        }
+        Err(error) => warn_source_skipped("local", &error),
+    }
+    match build_apple_music(persist, sources.am()) {
+        Ok(Some(apple)) => {
+            channels.push(apple.clone());
+            providers.push(apple);
+        }
+        Ok(None) => {}
+        Err(error) => warn_source_skipped("Apple Music", &error),
     }
     match build_netease(persist, sources.netease()) {
-        Ok(Some(pair)) => {
-            channels.push(pair.channel);
-            providers.push(pair.provider);
+        Ok(Some(netease)) => {
+            channels.push(netease.clone());
+            providers.push(netease);
         }
         Ok(None) => mineral_log::info!(target: "channel", "netease 未登录,跳过"),
-        Err(e) => mineral_log::warn!(
-            target: "channel",
-            error = mineral_log::chain(&e),
-            "netease channel 构建失败,跳过(不影响其他源 / daemon)"
-        ),
+        Err(error) => warn_source_skipped("netease", &error),
     }
     // B站 guest 模式无需登录即可搜索/详情/取流,故恒尝试构建。
     match build_bilibili(persist, sources.bilibili()) {
-        Ok(pair) => {
-            channels.push(pair.channel);
-            providers.push(pair.provider);
+        Ok(bilibili) => {
+            channels.push(bilibili.clone());
+            providers.push(bilibili);
         }
-        Err(e) => mineral_log::warn!(
-            target: "channel",
-            error = mineral_log::chain(&e),
-            "bilibili channel 构建失败,跳过(不影响其他源 / daemon)"
-        ),
+        Err(error) => warn_source_skipped("bilibili", &error),
     }
-    Ok(BuiltSources {
-        channels,
-        playback: PlaybackRegistry::new(providers)?,
-    })
+    Ok(SourceBackends::builder()
+        .channels(channels)
+        .playback(PlaybackRegistry::new(providers)?)
+        .build())
+}
+
+/// 报告单个来源初始化失败并跳过它；不输出可能包含凭证内容的底层错误链。
+fn warn_source_skipped(source: &str, error: &dyn StdError) {
+    mineral_log::warn!(target: "channel", source, %error, "音乐来源初始化失败，已跳过");
+    eprintln!("{source} 初始化失败，已跳过：{error}");
 }
 
 /// Metadata and playback share one account client; device files are not read at startup.
 fn build_apple_music(
     persist: &ServerStore,
-    section: &mineral_server::config::AppleMusicSection,
-) -> Result<Option<SourcePair>> {
-    let Some(auth) = mineral_channel_apple_music::load_stored()? else {
+    section: &AppleMusicSection,
+) -> AppleMusicResult<Option<Arc<AppleMusicChannel>>> {
+    let Some(auth) = load_apple_music()? else {
         return Ok(None);
     };
     let config = mineral_cli::apple_music_config_from(section);
-    let concrete = Arc::new(AppleMusicChannel::with_credential(
+    let channel = AppleMusicChannel::with_credential(
         &config,
         auth,
         Some(Arc::new(persist.scope(SourceKind::APPLE_MUSIC))),
-    )?);
-    let channel: Arc<dyn MusicChannel> = concrete.clone();
-    let provider: Arc<dyn PlaybackProvider> = concrete;
-    Ok(Some(SourcePair { channel, provider }))
+    )?;
+    Ok(Some(Arc::new(channel)))
 }
 
 /// 构造 B站 channel；有已存凭证时带登录态，否则使用 guest 模式。
@@ -267,11 +260,10 @@ fn build_apple_music(
 ///   - `bilibili`: B站源段配置(timeout / proxy / 并发)。
 fn build_bilibili(
     persist: &ServerStore,
-    bilibili: &mineral_server::config::BilibiliSection,
-) -> Result<SourcePair> {
+    bilibili: &BilibiliSection,
+) -> BilibiliResult<Arc<BilibiliChannel>> {
     let bc = mineral_cli::bilibili_config_from(bilibili);
-    // 有存储凭证 → 带登录态(解锁我的收藏夹 / 高码率);否则 guest。
-    let channel = match mineral_channel_bilibili::load_stored()? {
+    let channel = match load_bilibili()? {
         Some(auth) => BilibiliChannel::with_credential(
             &bc,
             &auth,
@@ -279,10 +271,7 @@ fn build_bilibili(
         )?,
         None => BilibiliChannel::new(&bc)?,
     };
-    let concrete = Arc::new(channel);
-    let channel: Arc<dyn MusicChannel> = concrete.clone();
-    let provider: Arc<dyn PlaybackProvider> = concrete;
-    Ok(SourcePair { channel, provider })
+    Ok(Arc::new(channel))
 }
 
 /// 读本地凭证 → 构造 [`NeteaseChannel`];没凭证返回 `Ok(None)`(尚未登录,正常)。
@@ -292,10 +281,10 @@ fn build_bilibili(
 ///   - `persist`: 服务端存储；只向网易云注入其来源空间。
 ///   - `netease`: 网易云源段配置(timeout / proxy / 并发)。
 fn build_netease(
-    persist: &mineral_server::ServerStore,
-    netease: &mineral_server::config::NeteaseSection,
-) -> Result<Option<SourcePair>> {
-    let Some(auth) = load_stored()? else {
+    persist: &ServerStore,
+    netease: &NeteaseSection,
+) -> NeteaseResult<Option<Arc<NeteaseChannel>>> {
+    let Some(auth) = load_netease()? else {
         return Ok(None);
     };
     let nc = mineral_cli::netease_config_from(netease);
@@ -303,28 +292,7 @@ fn build_netease(
         &nc,
         &auth.music_u,
         auth.user_id,
-        Some(Arc::new(persist.scope(mineral_model::SourceKind::NETEASE))),
+        Some(Arc::new(persist.scope(SourceKind::NETEASE))),
     )?;
-    let concrete = Arc::new(channel);
-    let channel: Arc<dyn MusicChannel> = concrete.clone();
-    let provider: Arc<dyn PlaybackProvider> = concrete;
-    Ok(Some(SourcePair { channel, provider }))
-}
-
-/// Channel and playback dependencies assembled for one process.
-struct BuiltSources {
-    /// Catalog, library, and user-data connectors.
-    channels: Vec<Arc<dyn MusicChannel>>,
-
-    /// Playback resource providers keyed by source identity.
-    playback: PlaybackRegistry,
-}
-
-/// Sibling channel and playback provider handles for one concrete source adapter.
-struct SourcePair {
-    /// Catalog, library, and user-data connector.
-    channel: Arc<dyn MusicChannel>,
-
-    /// Playback resource provider.
-    provider: Arc<dyn PlaybackProvider>,
+    Ok(Some(Arc::new(channel)))
 }

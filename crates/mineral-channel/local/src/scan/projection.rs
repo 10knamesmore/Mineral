@@ -11,7 +11,7 @@ use crate::{
     metadata,
 };
 
-/// Include every recognized file and group songs by their directly containing directory.
+/// Group successfully probed songs by their directly containing directory.
 pub(crate) fn build(context: ScanContext) -> Result<Catalog> {
     let mut files = context.probes.into_iter().collect::<Vec<_>>();
     files.sort_by(|(left, _), (right, _)| left.cmp(right));

@@ -71,7 +71,7 @@ impl MusicChannel for LocalLibrary {
     }
 
     async fn lyrics(&self, id: &SongId) -> Result<Lyrics> {
-        let catalog = self.catalog().await?;
+        let catalog = self.read_catalog(CachePolicy::UseCache).await?;
         let record = catalog.file(id).ok_or(Error::NotFound)?;
         let sidecar = record.path.with_extension("lrc");
         let lyrics = match tokio::fs::read(&sidecar).await {
@@ -118,7 +118,7 @@ impl PlaybackProvider for LocalLibrary {
         if cancellation.is_cancelled() {
             return Err(PlaybackError::Cancelled);
         }
-        let catalog = self.catalog().await?;
+        let catalog = self.read_catalog(CachePolicy::UseCache).await?;
         if cancellation.is_cancelled() {
             return Err(PlaybackError::Cancelled);
         }

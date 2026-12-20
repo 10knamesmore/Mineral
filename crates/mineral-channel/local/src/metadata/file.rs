@@ -69,7 +69,7 @@ pub(crate) fn supported(path: &Path) -> bool {
     path.extension().and_then(FileType::from_ext).is_some()
 }
 
-/// Probe a recognized file. Malformed audio is a scan error, not a silently removed song.
+/// Read tags and media properties from a recognized audio file.
 pub(crate) fn probe(path: &Path, cover_dir: &Path) -> LocalResult<Metadata> {
     let mut file = std::fs::File::open(path).map_err(|source| Error::File {
         operation: "open local audio",

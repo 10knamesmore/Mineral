@@ -7,7 +7,7 @@ use walkdir::WalkDir;
 use super::context::{self, ScanContext};
 use crate::{error::Result, metadata};
 
-/// Collect all recognized files without following symlinks.
+/// Traverse all roots without following symlinks. A traversal error invalidates the scan.
 pub(crate) fn run(roots: &[PathBuf], cover_dir: PathBuf) -> Result<ScanContext> {
     let roots = context::roots(roots)?;
     let mut context = ScanContext {
