@@ -1,4 +1,4 @@
-//! detail 面板的实体详情栈：结果列选中实体为栈底，下钻 push 一帧、back pop 一帧。
+//! 结果列选中实体为详情栈底，下钻和返回分别压入和弹出一帧。
 //!
 //! 一种机制覆盖所有「看详情」：歌曲/专辑/歌单看曲目、artist 看热门曲与专辑、artist 专辑区
 //! 进某专辑看曲目。栈帧携带已有的完整实体（头部立即可画），补充的列表/详情由对应
@@ -232,7 +232,7 @@ impl DetailFrame {
             .inner(area);
         let list = crate::components::layout::search::detail::detail_list_area(
             inner,
-            matches!(self.entity, EntityRef::Artist(_)),
+            self.has_section_tabs(),
         );
         self.list.dependencies(
             inputs,
@@ -295,6 +295,13 @@ impl DetailFrame {
     /// 该帧 artist 源的可用分区（`None` = caps 未落定;渲染据此决定画哪些 tab）。非 artist 帧无意义。
     pub fn artist_sections(&self) -> Option<&ArtistSections> {
         self.artist_sections.as_ref()
+    }
+
+    pub(crate) fn has_section_tabs(&self) -> bool {
+        matches!(self.entity, EntityRef::Artist(_))
+            && self
+                .artist_sections()
+                .is_none_or(|sections| sections.kinds().len() > 1)
     }
 
     /// 落定 artist 源的可用分区(`caps.artist_sections`),并把当前分区收到首个可用区。由持 caps 的

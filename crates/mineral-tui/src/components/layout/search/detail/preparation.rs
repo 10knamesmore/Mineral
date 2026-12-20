@@ -58,10 +58,7 @@ pub(crate) fn prepare(
             images.display(frame.selected_cover(), area, phase);
         }
         meta::prepare(metadata, frame, theme, stable && show_back);
-        let single = frame
-            .artist_sections()
-            .is_some_and(|sections| sections.kinds().len() < 2);
-        let list_area = if artist && !single {
+        let list_area = if frame.has_section_tabs() {
             geometry::split_artist_body(body).1
         } else {
             body

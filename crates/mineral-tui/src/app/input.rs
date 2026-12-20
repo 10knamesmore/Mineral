@@ -260,18 +260,7 @@ impl App {
         if self.state.ui.browse.fullscreen.on() {
             return;
         }
-        let entering_from_browse = self.state.ui.channel_search.active.at_min();
-        self.state.ui.channel_search.active.toggle();
-        mineral_log::debug!(
-            target: "tui",
-            search = self.state.ui.channel_search.active.on(),
-            progress = self.state.ui.channel_search.active.raw(),
-            "search layout transition"
-        );
-        // 从浏览端点进入时建立会话；中途反向沿用搜索焦点与输入状态。
-        if self.state.ui.channel_search.active.on() && entering_from_browse {
-            self.state.ui.channel_search.enter(&self.state.models.caps);
-        }
+        self.state.ui.channel_search.toggle(&self.state.models.caps);
     }
 
     /// `t` 键:循环歌词副轨档,并把新档落盘(跨会话保留,fire-and-forget)。

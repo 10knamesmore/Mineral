@@ -105,10 +105,7 @@ fn draw_artist_body(
         return;
     }
     // 单区源(如 B站仅专辑):不画切换 tab,整块给该区列表(分区已收到那唯一可用区)。
-    let single_section = dframe
-        .artist_sections()
-        .is_some_and(|sections| sections.kinds().len() < 2);
-    if single_section {
+    if !dframe.has_section_tabs() {
         draw_artist_section(buf, body, dframe.section, dframe, state, theme);
         return;
     }

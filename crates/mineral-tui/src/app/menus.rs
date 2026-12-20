@@ -8,18 +8,16 @@ use crate::app::AppOverlay;
 
 use crate::config::{CopyContext, CopyTemplate};
 use mineral_model::{Album, Artist, ArtistRef, Playlist, PlaylistEntry, Song};
-use mineral_protocol::{QueueAnchor, QueueOp, QueuePos};
+use mineral_protocol::{QueueAnchor, QueueContextWire, QueueOp, QueuePos};
 use mineral_script::CopyTemplateCtx;
-use mineral_task::SearchPayload;
-use ratatui::layout::Rect;
+use ratatui::layout::{Margin, Rect};
 
-use crate::components::layout::search::detail::detail_list_area;
 use crate::components::layout::shared::compute::{compute, compute_search};
 use crate::components::popup::{ContainerRef, MenuAction, MenuItem, Placement, PopMenu};
 use crate::runtime::collection::CollectionRef;
 use crate::runtime::scroll::list::ScrollList;
 use crate::runtime::scroll::viewport::pin_cursor;
-use crate::runtime::state::{EntityRef, SearchFocus, View};
+use crate::runtime::state::{EntityRef, View};
 
 use super::App;
 
@@ -34,49 +32,17 @@ pub(crate) enum MenuKind {
     Action,
 }
 
-/// 当前活跃 list 面的种类:决定 `o` 操作项的导航语义(查看专辑只在有 detail 栈处、
-/// 容器「进入」browse=激活歌单 ≠ search=下钻)。
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SurfaceKind {
-    /// 浏览态曲目列表。
-    BrowseTracks,
-
-    /// 浏览态分组曲库列表。
-    BrowseCollections,
-
-    /// 搜索态结果列。
-    SearchResults,
-
-    /// 搜索态 detail 面板焦点的当前区列表（曲目 / artist 某区）。
-    SearchDetail,
-}
-
-/// 一次行级菜单的落点:活跃 list 选中行的实体、屏幕锚点矩形、所在面种类。
-///
-/// 这是「共同行为」的核心载体——每个 list 面在 [`App::current_list_selection`] 注册成一条
-/// arm 产出它,`y`/`o` 都消费同一个,保证两键在每个面成对、一致地出现。
+/// 复制和操作菜单共用的行级落点。
 pub(crate) struct ListSelection {
     /// 选中行的实体(四类型统一,行级菜单据此构造项)。
     pub entity: EntityRef,
 
     /// 菜单贴出的屏幕矩形(选中行正下方弹)。
     pub anchor: Rect,
-
-    /// 所在 list 面(操作项的导航语义按它分流)。
-    pub surface: SurfaceKind,
-}
-
-/// 某个 surface 在 PlayQueue boundary 的 projection 与 exact target coordinate。
-struct SurfaceQueue {
-    /// Project 后的 queue。
-    songs: Vec<Song>,
-
-    /// `songs` 内的 exact selected occurrence。
-    target: usize,
 }
 
 impl App {
-    /// 解析当前活跃 list 面的选中行 → 实体 + 锚点 + 面种类。全屏态 / 无活跃 list / 无选中
+    /// 解析当前活跃 list 面的选中行 → 实体 + 锚点。全屏态 / 无活跃 list / 无选中
     /// 实体 → `None`。**共同行为的单一入口**:每个 list 面在此注册一条 arm,`y`/`o` 共用。
     ///
     /// queue 浮层不在此(它走 overlay 路由,见 [`App::open_queue_copy_menu`]),是唯一接缝。
@@ -85,34 +51,23 @@ impl App {
             return None;
         }
         if self.state.ui.channel_search.active.on() {
-            let entity = self.state.ui.channel_search.selected_entity()?;
-            return match self.state.ui.channel_search.focus {
-                SearchFocus::Results => Some(ListSelection {
-                    entity,
-                    anchor: self.search_row_anchor()?,
-                    surface: SurfaceKind::SearchResults,
-                }),
-                // detail 焦点:当前区选中行的实体（曲目 / artist 某区），锚到 detail 面板内
-                // 该列表区的选中行下方。
-                SearchFocus::Detail => Some(ListSelection {
-                    entity,
-                    anchor: self.search_detail_row_anchor()?,
-                    surface: SurfaceKind::SearchDetail,
-                }),
-                // prompt 是模态文本输入,无行级实体。
-                SearchFocus::Prompt => None,
-            };
+            let page = &self.state.ui.channel_search;
+            return Some(ListSelection {
+                entity: page.selected_entity()?,
+                anchor: page.menu_anchor(&compute_search(
+                    self.state.ui.frame_area,
+                    self.state.cfg.layout(),
+                ))?,
+            });
         }
         match self.state.ui.browse.view.current() {
             View::Tracks => Some(ListSelection {
                 entity: EntityRef::Song(Box::new(self.selected_track_song()?)),
                 anchor: self.library_row_anchor(),
-                surface: SurfaceKind::BrowseTracks,
             }),
             View::Collections => Some(ListSelection {
                 entity: self.state.selected_collection()?.entity(),
                 anchor: self.collection_row_anchor(),
-                surface: SurfaceKind::BrowseCollections,
             }),
         }
     }
@@ -125,7 +80,7 @@ impl App {
         };
         let items = match kind {
             MenuKind::Copy => self.copy_items(&sel.entity),
-            MenuKind::Action => self.action_items(&sel.entity, sel.surface),
+            MenuKind::Action => self.action_items(&sel.entity),
         };
         if items.is_empty() {
             return;
@@ -243,19 +198,22 @@ impl App {
 
     /// 选中实体的 `o` 操作项(按实体类型 + 面种类)。歌曲给队列动作(`p` 替换队列起播取所在
     /// 列表整列作上下文);容器(专辑/歌单/artist)给播放全部 / 加入队列(见 [`container_action_items`])。
-    fn action_items(&self, entity: &EntityRef, surface: SurfaceKind) -> Vec<MenuItem> {
+    fn action_items(&self, entity: &EntityRef) -> Vec<MenuItem> {
         match entity {
             EntityRef::Song(song) => {
-                let context = self.surface_play_context(surface);
+                let target = self.menu_play_target();
+                let context = target
+                    .as_ref()
+                    .map_or(QueueContextWire::Unknown, |(_, _, ctx)| ctx.clone());
                 let mut items = Vec::new();
-                if let Some(surface_queue) = self.surface_queue(surface) {
+                if let Some((queue, target, context)) = target {
                     items.push(MenuItem::keyed(
                         'p',
                         "Play",
                         MenuAction::Play {
-                            queue: surface_queue.songs,
-                            target: surface_queue.target,
-                            context: context.clone(),
+                            queue,
+                            target,
+                            context,
                         },
                     ));
                 }
@@ -311,63 +269,17 @@ impl App {
         }
     }
 
-    /// 某 list 面的「整列歌曲」(`Play` 的队列上下文,语义同该面 activate 起播):
-    /// Library 按 `behavior.filter_play_scope` 取完整 collection 或当前过滤结果、search 结果列
-    /// 取整列结果(仅歌曲 kind)，并在同一 projection 上携带 exact target coordinate。
-    fn surface_queue(&self, surface: SurfaceKind) -> Option<SurfaceQueue> {
-        match surface {
-            SurfaceKind::BrowseTracks => {
-                self.state
-                    .library_queue_projection()
-                    .map(|projection| SurfaceQueue {
-                        songs: projection.songs,
-                        target: projection.target,
-                    })
-            }
-            SurfaceKind::SearchResults => {
-                self.state
-                    .ui
-                    .channel_search
-                    .active_results()
-                    .and_then(|kr| match &kr.results {
-                        SearchPayload::Songs(songs) => Some(SurfaceQueue {
-                            songs: songs.clone(),
-                            target: kr.sel(),
-                        }),
-                        SearchPayload::Albums(_)
-                        | SearchPayload::Playlists(_)
-                        | SearchPayload::Artists(_) => None,
-                    })
-            }
-            // detail 面板当前区的整列歌曲（专辑/歌单曲目、artist 热门曲；Albums 区行是容器，
-            // 走容器动作不取此）。
-            SurfaceKind::SearchDetail => self
-                .state
-                .ui
-                .channel_search
-                .active_results()
-                .and_then(|kr| kr.detail.current())
-                .map(|frame| SurfaceQueue {
-                    songs: frame.song_list(),
-                    target: frame.list().sel(),
-                }),
-            SurfaceKind::BrowseCollections => None,
+    /// 由当前页面决定整列歌曲、选中位置和语境。
+    fn menu_play_target(&self) -> Option<(Vec<Song>, usize, QueueContextWire)> {
+        if self.state.ui.channel_search.active.on() {
+            return self.state.ui.channel_search.play_target();
         }
-    }
-
-    /// 某 list 面「整列起播」的队列语境(埋点 provenance,与 [`Self::surface_queue`] 取的
-    /// 队列同源):Library 归当前歌单、search 结果列归搜索词、detail 面板归当前容器身份;
-    /// Playlists 面选中的是容器本身(不在此起单曲队列)→ `Unknown`。
-    fn surface_play_context(&self, surface: SurfaceKind) -> mineral_protocol::QueueContextWire {
-        match surface {
-            SurfaceKind::BrowseTracks => self.state.selected_collection().map_or(
-                mineral_protocol::QueueContextWire::Unknown,
-                CollectionRef::play_context,
-            ),
-            SurfaceKind::SearchResults => self.state.ui.channel_search.search_context(),
-            SurfaceKind::SearchDetail => self.state.ui.channel_search.detail_context(),
-            SurfaceKind::BrowseCollections => mineral_protocol::QueueContextWire::Unknown,
-        }
+        let projection = self.state.library_queue_projection()?;
+        let context = self
+            .state
+            .selected_collection()
+            .map_or(QueueContextWire::Unknown, CollectionRef::play_context);
+        Some((projection.songs, projection.target, context))
     }
 
     /// 选中实体的 `y` 复制项，后随 Lua 自定义模板项；`web_url` 缺失时不显示 Copy URL。
@@ -458,33 +370,6 @@ impl App {
         })
     }
 
-    /// Search 结果列选中行的屏幕矩形。
-    ///
-    /// 走结果列的 [`ScrollList`] 读取 offset 还原屏幕行，与左栏 `row_anchor` 使用同一算法。
-    fn search_row_anchor(&self) -> Option<Rect> {
-        let panel = compute_search(self.state.ui.frame_area, self.state.cfg.layout()).left;
-        let kr = self.state.ui.channel_search.active_results()?;
-        Some(row_anchor(panel, kr.list(), kr.len(), 1))
-    }
-
-    /// Search detail 面板当前区选中行的屏幕矩形（detail 焦点 `y`/`o` 贴行下方弹）。
-    ///
-    /// 走 detail 面板专属几何：右面板去外框 → [`detail_list_area`] 取列表区（该区无自己的
-    /// block 边框，[`borderless_row_anchor`] 据此还原行 y）。`.right` 为 `Option`（搜索布局恒
-    /// `Some`）、空栈无栈顶帧 → `None`。
-    fn search_detail_row_anchor(&self) -> Option<Rect> {
-        let kr = self.state.ui.channel_search.active_results()?;
-        let dframe = kr.detail.current()?;
-        let panel = compute_search(self.state.ui.frame_area, self.state.cfg.layout()).right?;
-        let is_artist = matches!(dframe.entity, EntityRef::Artist(_));
-        let list_area = detail_list_area(panel_inner(panel), is_artist);
-        Some(borderless_row_anchor(
-            list_area,
-            dframe.list(),
-            dframe.list_len(),
-        ))
-    }
-
     /// Library 视图选中歌(过滤投影后的当前行)。
     fn selected_track_song(&self) -> Option<Song> {
         self.state
@@ -496,10 +381,9 @@ impl App {
     /// Library 选中行的屏幕矩形。
     fn library_row_anchor(&self) -> Rect {
         row_anchor(
-            self.left_panel(),
+            self.left_panel().inner(Margin::new(1, 1)),
             self.state.ui.browse.tracks.scroll(),
             self.state.filtered_tracks().len(),
-            1,
         )
     }
 
@@ -518,38 +402,8 @@ impl App {
     }
 }
 
-/// 选中行在屏幕上的矩形:面板内容区(去边框)第 `表头 + (sel - offset)` 行。
-/// offset 走滚动态的只读快照(`Frozen`,不推进动画);平移途中光标可能在视口外,
-/// `pin_cursor` 与渲染端同款钳边,保证锚点恒落在面板内。
-///
-/// # Params:
-///   - `panel`: 列表面板矩形(含边框)
-///   - `list`: 该列表的光标 + 视口滚动态
-///   - `len`: 列表总行数
-///   - `header_rows`: 内容区顶部固定的表头行数
-fn row_anchor(panel: Rect, list: &ScrollList, len: usize, header_rows: u16) -> Rect {
-    // 与渲染端同款视口数学:高 - 上下边框 - 表头。
-    let viewport = usize::from(panel.height.saturating_sub(2 + header_rows));
-    let offset = list.offset(len, viewport);
-    let pinned = pin_cursor(list.sel(), offset, viewport);
-    let dy = u16::try_from(pinned.saturating_sub(offset)).unwrap_or(0);
-    Rect::new(
-        panel.x.saturating_add(1),
-        panel.y.saturating_add(1 + header_rows).saturating_add(dy),
-        panel.width.saturating_sub(2),
-        1,
-    )
-}
-
-/// detail 面板内（列表区**无**自己的 block 边框）选中行的屏幕矩形：视口 = 区高 − 表头一行，
-/// 行 y = 区顶 + 表头 + (钳后光标 − offset)。区别于带边框面板的 [`row_anchor`]（那里另算上下
-/// 边框行）；offset 走只读 `Frozen` 快照，平移途中 `pin_cursor` 钳边与渲染端一致。
-///
-/// # Params:
-///   - `area`: 列表区矩形（已去面板外框 + artist Tab 行，见 [`detail_list_area`]）
-///   - `list`: 该列表的光标 + 视口滚动态
-///   - `len`: 当前区列表总行数
-fn borderless_row_anchor(area: Rect, list: &ScrollList, len: usize) -> Rect {
+/// 列表内容区含一行表头。滚动途中与绘制共用 `pin_cursor`，使菜单跟随可见行。
+pub(super) fn row_anchor(area: Rect, list: &ScrollList, len: usize) -> Rect {
     let viewport = usize::from(area.height.saturating_sub(1));
     let offset = list.offset(len, viewport);
     let pinned = pin_cursor(list.sel(), offset, viewport);
@@ -560,16 +414,6 @@ fn borderless_row_anchor(area: Rect, list: &ScrollList, len: usize) -> Rect {
         area.y.saturating_add(1).saturating_add(dy),
         area.width,
         1,
-    )
-}
-
-/// 去四周 1 格边框后的内区（detail 面板 Borders::ALL）。
-fn panel_inner(r: Rect) -> Rect {
-    Rect::new(
-        r.x.saturating_add(1),
-        r.y.saturating_add(1),
-        r.width.saturating_sub(2),
-        r.height.saturating_sub(2),
     )
 }
 
@@ -1486,7 +1330,8 @@ mod tests {
         draw_once(&mut app)?;
 
         let anchor = app
-            .search_row_anchor()
+            .current_list_selection()
+            .map(|selection| selection.anchor)
             .ok_or_else(|| color_eyre::eyre::eyre!("有结果时应能算出锚点"))?;
         let results = compute_search(app.state.ui.frame_area, app.state.cfg.layout()).left;
         assert_eq!(anchor.x, results.x + 1, "锚点在 results 面板内(去左边框)");
@@ -1593,7 +1438,8 @@ mod tests {
     fn y_in_search_detail_anchors_copy_menu_in_detail_panel() -> color_eyre::Result<()> {
         let app = app_in_album_detail()?;
         let anchor = app
-            .search_detail_row_anchor()
+            .current_list_selection()
+            .map(|selection| selection.anchor)
             .ok_or_else(|| color_eyre::eyre::eyre!("有详情应能算出锚点"))?;
         let right = compute_search(app.state.ui.frame_area, app.state.cfg.layout())
             .right

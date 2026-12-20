@@ -3,19 +3,11 @@
 use mineral_model::{Album, AlbumId, Artist, ArtistId, SearchKind, SourceKind};
 use mineral_task::SearchPayload;
 
-use super::AppState;
+use crate::runtime::state::AppState;
 
 impl AppState {
-    /// 把一页搜索结果落进配对的会话：按事件自带 `source` 找会话、`query` 配对（源级，
-    /// 改 query 作废全部 kind 桶），事件自带 `kind` 决定存哪个桶——这样切 kind 时旧 kind
-    /// 的飞行响应也能落对桶。首批建桶，后续批次追加。
-    ///
-    /// # Params:
-    ///   - `source` / `kind` / `query`: 回带的请求三元组（source 找会话、query 配对、kind 选桶）
-    ///   - `batch`: 从零开始的批次序号
-    ///   - `payload`: 结果载荷
-    ///   - `complete`: 来源是否已经读完
-    pub(super) fn apply_search_results(
+    /// 切换来源或类型后，回包仍追加到原列表。只有首批初始化艺人分区。
+    pub(crate) fn apply_search_results(
         &mut self,
         source: SourceKind,
         kind: SearchKind,
@@ -24,54 +16,37 @@ impl AppState {
         payload: &SearchPayload,
         complete: bool,
     ) {
-        // caps 先读，随后 session 借走 channel_search。仅首页建桶时设置默认分区；
-        // 续页保留已操作的详情导航，新选中实体的默认分区由结果桶保存的能力初始化。
-        let sections = self
-            .models
-            .caps
-            .get(&source)
-            .map(|channel_caps| channel_caps.artist_sections().clone());
-        let Some(session) = self.ui.channel_search.session_for_mut(source) else {
-            return;
-        };
-        if session.query() != query {
-            return;
-        }
-        if !session.apply_page(kind, payload.clone(), batch, complete) {
-            return;
-        }
-        if batch == 0
-            && let Some(sections) = sections
+        if let Some(session) = self.ui.channel_search.matching_session(source, query)
+            && session.apply_page(kind, payload.clone(), batch, complete)
+            && batch == 0
+            && let Some(caps) = self.models.caps.get(&source)
         {
-            mineral_log::debug!(target: "tui", ?source, ?kind, "initialize search detail sections");
-            session.apply_sections(kind, sections);
+            session.apply_sections(kind, caps.artist_sections().clone());
         }
     }
 
     /// 按 source、kind、query 与批次序号释放失败请求；切 source / kind 后仍更新原桶。
-    pub(super) fn apply_search_page_failed(
+    pub(crate) fn apply_search_page_failed(
         &mut self,
         source: SourceKind,
         kind: SearchKind,
         query: &str,
         batch: u64,
     ) {
-        if let Some(session) = self.ui.channel_search.session_for_mut(source)
-            && session.query() == query
-        {
+        if let Some(session) = self.ui.channel_search.matching_session(source, query) {
             session.fail_page(kind, batch);
         }
     }
 
     /// 将艺人详情应用到所有会话中匹配的保留帧。
-    pub(super) fn apply_artist_detail(&mut self, id: &ArtistId, artist: &Artist) {
+    pub(crate) fn apply_artist_detail(&mut self, id: &ArtistId, artist: &Artist) {
         for results in self.ui.channel_search.retained_results_mut() {
             results.fill_artist_detail(id, artist);
         }
     }
 
     /// 共享列表接收批次，再同步到各个保留帧。
-    pub(super) fn apply_artist_albums(
+    pub(crate) fn apply_artist_albums(
         &mut self,
         id: &ArtistId,
         albums: &[Album],
@@ -93,14 +68,14 @@ impl AppState {
     }
 
     /// 失败只释放对应批次，后续导航继续原订阅。
-    pub(super) fn apply_artist_albums_page_failed(&mut self, id: &ArtistId, batch: u64) {
+    pub(crate) fn apply_artist_albums_page_failed(&mut self, id: &ArtistId, batch: u64) {
         if let Some(listing) = self.models.library.artist_albums.get_mut(id) {
             listing.albums.fail_batch(batch);
             self.sync_artist_albums(id);
         }
     }
 
-    pub(crate) fn sync_artist_albums(&mut self, id: &ArtistId) {
+    pub(super) fn sync_artist_albums(&mut self, id: &ArtistId) {
         if let Some(listing) = self.models.library.artist_albums.get(id) {
             for results in self.ui.channel_search.retained_results_mut() {
                 results.fill_artist_albums(id, &listing.albums);
@@ -109,9 +84,15 @@ impl AppState {
     }
 
     /// 将完整专辑应用到所有会话中匹配的保留帧和结果行。
-    pub(super) fn apply_album_detail(&mut self, id: &AlbumId, album: &Album, fresh: bool) {
-        for results in self.ui.channel_search.retained_results_mut() {
-            results.fill_album_detail(id, album, fresh);
+    pub(crate) fn apply_album_detail(&mut self, id: &AlbumId, album: &Album, fresh: bool) {
+        for session in self.ui.channel_search.sessions.values_mut() {
+            let mut changed = false;
+            for results in session.retained_results_mut() {
+                changed |= results.fill_album_detail(id, album, fresh);
+            }
+            if changed {
+                session.revision = session.revision.next();
+            }
         }
     }
 }
@@ -121,6 +102,7 @@ mod tests {
     use mineral_model::{SearchKind, SourceKind};
 
     use super::AppState;
+    use crate::runtime::line_input::InputRequest;
 
     /// 造一个已入会(源 NETEASE、kind Song、query 给定)的 AppState,供 SearchResults 配对测试用。
     fn state_in_search(query: &str) -> color_eyre::Result<AppState> {
@@ -755,9 +737,9 @@ mod tests {
                     .current_mut()
                     .ok_or_else(|| color_eyre::eyre::eyre!("应有搜索会话"))?;
             if insert {
-                session.push_query_char('x');
+                session.edit(InputRequest::Insert('x'));
             } else {
-                assert!(session.pop_query_char());
+                assert!(session.edit(InputRequest::DeletePrev));
             }
             assert!(
                 !s.ui.channel_search.current_loading(),

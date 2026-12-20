@@ -5,10 +5,11 @@ use mineral_channel_core::ArtistSections;
 use mineral_model::{Album, AlbumId, Artist, ArtistId, PlaylistId};
 use mineral_task::SearchPayload;
 
+use crate::runtime::action::SelectionMove;
+use crate::runtime::marquee::Marquee;
 use crate::runtime::scroll::list::ScrollList;
 
-use super::super::ArtistAlbums;
-use super::super::detail::{DetailFetch, DetailStack, EntityRef};
+use super::{ArtistAlbums, DetailFetch, DetailStack, EntityRef};
 
 /// 某个 (source, kind) 的结果、批次进度、光标及详情栈。
 ///
@@ -21,7 +22,7 @@ pub struct KindResults {
     list: ScrollList,
 
     /// 本列表选中标题的滚动状态。
-    pub(crate) title: crate::runtime::marquee::Marquee,
+    pub(crate) title: Marquee,
 
     /// 下一批的本地序号；None 表示来源已读完。
     next_batch: Option<u64>,
@@ -46,7 +47,7 @@ impl KindResults {
         Self {
             results: payload,
             list: ScrollList::new(),
-            title: crate::runtime::marquee::Marquee::default(),
+            title: Marquee::default(),
             next_batch: (!complete).then_some(1),
             pending_batch: None,
             detail,
@@ -129,26 +130,35 @@ impl KindResults {
         &mut self.list
     }
 
-    /// 移动结果列光标到 `idx`（钳末行）；**真的移动了**才把 detail 栈复位到新选中实体
-    /// （边界钳制不动则保留下钻栈）。
+    #[cfg(test)]
     pub fn set_sel(&mut self, idx: usize) {
-        let clamped = idx.min(self.len().saturating_sub(1));
-        if clamped == self.list.sel() {
-            return;
-        }
-        self.list.set_sel(clamped);
-        if let Some(entity) = EntityRef::from_payload(&self.results, clamped) {
+        let distance = idx.abs_diff(self.sel());
+        self.move_by(if idx < self.sel() {
+            SelectionMove::Up(distance)
+        } else {
+            SelectionMove::Down(distance)
+        });
+    }
+
+    /// 到达边界后继续导航仍可翻页，只有选中行改变时才重建详情。
+    pub(super) fn move_by(&mut self, movement: SelectionMove) {
+        let previous = self.sel();
+        self.list.move_by(movement, self.len());
+        if self.sel() != previous
+            && let Some(entity) = EntityRef::from_payload(&self.results, self.sel())
+        {
             self.detail.reset_to(entity);
-            // 新 root 帧默认建;artist 帧沿用桶级分区声明把分区收到首个可用区(无热门曲的源即 Albums)。
             self.apply_sections_to_root();
         }
     }
 
     /// 将专辑详情填入所有匹配的保留帧，并回填结果列同 ID 专辑的曲目数。
     /// 歌曲帧按所属专辑匹配；移动结果光标后已销毁的帧不再接收。
-    pub fn fill_album_detail(&mut self, id: &AlbumId, album: &Album, fresh: bool) {
+    pub fn fill_album_detail(&mut self, id: &AlbumId, album: &Album, fresh: bool) -> bool {
+        let mut changed = false;
         if let SearchPayload::Albums(albums) = &mut self.results {
             for listed in albums.iter_mut().filter(|a| a.id == *id) {
+                changed |= listed.track_count != album.track_count;
                 listed.track_count = album.track_count;
             }
         }
@@ -158,6 +168,7 @@ impl KindResults {
         {
             frame.set_album_detail(Box::new(album.clone()), fresh);
         }
+        changed
     }
 
     /// 将歌单曲目填入所有匹配的保留帧。

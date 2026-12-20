@@ -33,7 +33,6 @@ impl SearchView<'_> {
         inputs.observe(&self.dock_right);
         inputs.observe(&self.page.active_results().is_some());
         if let Some(results) = self.page.active_results() {
-            inputs.observe(&results.results);
             inputs.observe(&results.exhausted());
             results.list().dependencies(
                 inputs,
