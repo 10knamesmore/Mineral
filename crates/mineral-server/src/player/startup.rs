@@ -12,6 +12,7 @@ use parking_lot::Mutex;
 use tokio::sync::Mutex as AsyncMutex;
 
 use super::{Inner, PlayerCore};
+use crate::config::{ConfigHost, DaemonBase, ServerConfig};
 use crate::download;
 use crate::media_cache::MediaCache;
 use crate::server::SourceBackends;
@@ -21,10 +22,10 @@ use crate::state::State;
 /// **同一次加载**的两面,成对传递。
 pub(crate) struct SpawnConfig<'a> {
     /// daemon 配置切片(音质 / gapless 窗口 / 各间隔 / 下载目录)。
-    pub(crate) slices: &'a crate::config::ServerConfig,
+    pub(crate) slices: &'a ServerConfig,
 
-    /// 有效配置底树(加载管线产物,配置宿主的初始状态)。
-    pub(crate) tree: serde_json::Value,
+    /// 宿主校验后的配置和底树，作为 session 的初始状态。
+    pub(crate) base: DaemonBase,
 }
 
 /// [`PlayerCore::spawn`] 的两个 fire-and-forget 出口:事件通知 + 埋点 recorder。
@@ -59,9 +60,6 @@ impl PlayerCore {
     ///   - `storage`: Local persistence, playback cache, and permanent download root.
     ///   - `spawn_config`: 配置侧参数包(切片 + 有效配置底树)。
     ///   - `sinks`: 事件通知 + 埋点 recorder 两个 fire-and-forget 出口。
-    ///
-    /// # Error:
-    ///   私有 daemon 配置树未通过落型校验时，不启动维护任务。
     pub(crate) fn spawn(
         audio: AudioHandle,
         scheduler: Scheduler,
@@ -69,18 +67,18 @@ impl PlayerCore {
         storage: PlayerStorage,
         spawn_config: SpawnConfig<'_>,
         sinks: Sinks,
-    ) -> Result<Self, mineral_config::ConfigWarning> {
+    ) -> Self {
         let SpawnConfig {
             slices: config,
-            tree: config_tree,
+            base,
         } = spawn_config;
         let Sinks { notify, stats } = sinks;
-        let config_host = crate::config::ConfigHost::new(
-            config_tree,
+        let config_host = ConfigHost::new(
+            base,
             notify
                 .script_sender()
                 .is_some_and(|sender| sender.is_attached()),
-        )?;
+        );
         let PlayerStorage {
             persist,
             media_cache,
@@ -165,6 +163,6 @@ impl PlayerCore {
         let me = Self { inner };
         let bg = me.clone();
         tokio::spawn(async move { bg.background_loop().await });
-        Ok(me)
+        me
     }
 }

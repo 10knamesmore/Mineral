@@ -1,5 +1,5 @@
 ---
-source: crates/mineral-cli/src/subcommands/ctl/render.rs
+source: crates/mineral/src/cli/ctl/render.rs
 description: "ctl --json 信封:核心字段 + 命令专属字段 + 四种结论态"
 expression: lines
 ---

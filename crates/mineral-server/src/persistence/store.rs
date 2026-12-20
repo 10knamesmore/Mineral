@@ -92,7 +92,7 @@ impl ServerStore {
     ///   - `source`: 来源标识(决定 namespace 过滤)
     ///
     /// # Return:
-    ///   绑定该 namespace 的 [`NamespaceStore`]。
+    ///   绑定该 namespace 的 `NamespaceStore`。
     pub fn scope(&self, source: SourceKind) -> NamespaceStore {
         NamespaceStore::new(self.clone(), source)
     }
@@ -100,7 +100,7 @@ impl ServerStore {
     /// 取全局会话存储。
     ///
     /// # Return:
-    ///   [`SessionStore`]。
+    ///   `SessionStore`。
     pub fn session(&self) -> SessionStore {
         SessionStore::new(self.clone())
     }

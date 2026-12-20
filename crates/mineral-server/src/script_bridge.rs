@@ -39,7 +39,7 @@ enum QueryError {
     NoDirectMedia(SongId),
 }
 
-/// daemon 入口(main)装配、`serve` 层消费的脚本部件包。
+/// daemon 启动时装配的脚本 VM、宿主和通信通道。
 ///
 /// `vm` 为 `None` 表示无用户脚本(入口文件缺失 / 求值失败已降级),此时只有
 /// 泵在跑；创建或修复 daemon.lua 后可经热重载启用脚本。

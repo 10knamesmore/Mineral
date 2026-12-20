@@ -151,7 +151,9 @@ pub enum CtlCommand {
         mode: Option<ModeArg>,
     },
 
-    /// seek to a position (SS, MM:SS, H:MM:SS or <n>s|m|h; `+`/`-` prefix for relative)
+    #[command(
+        about = "seek to a position (SS, MM:SS, H:MM:SS or <n>s|m|h; `+`/`-` prefix for relative)"
+    )]
     Seek {
         /// target position
         #[arg(allow_hyphen_values = true)]

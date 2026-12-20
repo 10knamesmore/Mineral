@@ -219,7 +219,7 @@ function Log.info(msg) end
 function Log.warn(msg) end
 
 ---来源名，未加载的来源跳过
----@alias mineral.SourceName "netease"|"bilibili"|"local"|"mineral"|string
+---@alias mineral.SourceName "am"|"netease"|"bilibili"|"local"|"mineral"|string
 
 ---搜索目标类型
 ---@alias mineral.SearchKind "song"|"album"|"artist"|"playlist"|"user"

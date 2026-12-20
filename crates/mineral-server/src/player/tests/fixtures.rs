@@ -263,7 +263,8 @@ pub(super) fn core_with_events_stats_playback(
     stats: crate::StatsRecorder,
 ) -> color_eyre::Result<PlayerCore> {
     // fixture 从唯一默认配置源派生 server 切片。
-    let cfg = crate::config::ServerConfig::from_config(&crate::config::DaemonConfig::defaults()?);
+    let base = crate::config::DaemonBase::defaults()?;
+    let cfg = crate::config::ServerConfig::from_config(base.config());
     let stores = channels
         .iter()
         .map(|channel| -> Arc<dyn NamespaceStore> { Arc::new(persist.scope(channel.source())) })
@@ -321,7 +322,7 @@ pub(super) fn core_with_events_stats_playback(
         props: crate::props::PropsWatch::default(),
         ui_state: Mutex::new(crate::props::TerminalStates::default()),
         // 真实默认树:覆盖类测试要经它过落型校验,空树会把一切覆盖判坏。
-        config_host: crate::config::ConfigHost::new(crate::config::default_daemon_tree()?, false)?,
+        config_host: crate::config::ConfigHost::new(base, false),
         state: Mutex::new(State::empty()),
         last_seen_finished_seq: AtomicU64::new(0),
         envelope_inflight: Mutex::new(rustc_hash::FxHashSet::default()),

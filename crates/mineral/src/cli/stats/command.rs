@@ -4,13 +4,14 @@
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
-use crate::error::{Error, Result};
 use clap::Subcommand;
 use mineral_stats::{ReportOptions, StatsStore};
 
 use super::assemble::{self, TopCategory};
 use super::render;
 use super::window::{self, By, Format, Window, WindowDefault};
+use crate::cli::config::load_daemon;
+use crate::error::{Error, Result};
 
 /// analytics data query (read offline)
 #[derive(Debug, Subcommand)]
@@ -159,7 +160,7 @@ fn now_ms() -> Result<i64> {
 /// # Return:
 ///   装配好的查询期口径
 async fn report_options(top_override: Option<u32>) -> Result<ReportOptions> {
-    let (config, _warnings) = crate::subcommands::config::load_daemon().await?;
+    let config = load_daemon().await?;
     let report = config.stats().report();
     let min_listen_ms = i64::try_from(*report.min_listen_secs())
         .map_err(|source| Error::NumberOverflow {
@@ -267,7 +268,7 @@ async fn status(format: Format) -> Result<()> {
         return Ok(());
     }
     // 离线加载 daemon 采集策略，不执行 setup。
-    let (config, _warnings) = crate::subcommands::config::load_daemon().await?;
+    let config = load_daemon().await?;
     let level = match config.stats().level() {
         mineral_server::config::StatsLevel::Off => "off",
         mineral_server::config::StatsLevel::Core => "core",

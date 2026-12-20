@@ -10,7 +10,4 @@ mod macos;
 pub(crate) use macos::run_daemon;
 
 #[cfg(not(target_os = "macos"))]
-mod linux;
-
-#[cfg(not(target_os = "macos"))]
-pub(crate) use linux::run_daemon;
+pub(crate) use crate::daemon::run as run_daemon;

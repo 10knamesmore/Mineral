@@ -4,6 +4,5 @@ mod command;
 mod init;
 mod load;
 
-pub(crate) use load::daemon as load_daemon;
-
 pub use command::{ConfigCommand, run};
+pub(super) use load::{load_daemon, report_warnings};

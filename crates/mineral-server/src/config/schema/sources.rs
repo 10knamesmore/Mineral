@@ -84,10 +84,10 @@ pub struct AppleMusicSection {
     #[lua_type("integer")]
     developer_token_cache_ttl_days: NonZeroU32,
 
-    /// 歌词翻译的语言标签，对应 Apple 的 l[lyrics]
+    /// 歌词翻译的语言标签，对应 Apple 的 `l[lyrics]`
     lyrics_translation_language: Option<String>,
 
-    /// 歌词音译的语言与文字标签，对应 Apple 的 l[script]
+    /// 歌词音译的语言与文字标签，对应 Apple 的 `l[script]`
     lyrics_romanization_script: Option<String>,
 
     /// 专辑详情持久缓存

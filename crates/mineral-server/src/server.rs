@@ -13,7 +13,7 @@ use mineral_task::Scheduler;
 use tokio::net::UnixListener;
 use tokio::sync::{Notify, broadcast};
 
-use crate::config::ServerConfig;
+use crate::config::{DaemonBase, ServerConfig};
 use crate::ipc::{ConnectionCounters, SessionServices};
 use crate::media_cache::MediaCache;
 use crate::pcm_relay::PcmRelay;
@@ -65,18 +65,17 @@ impl Server {
     ///   - `sources`: Catalog channels and playback providers. Empty sets are valid.
     ///   - `audio_mode`: 音频后端选择(env / config resolve 后的最终值);无设备时 `Auto` 降级而非失败。
     ///   - `persist`: 持久化句柄,透传给 `PlayerCore::spawn`(收藏 / 歌曲元数据等经它落库)。
-    ///   - `config`: daemon 配置切片(引擎参数 / 音质 / 缓存容量 / 各间隔)。
-    ///   - `config_tree`: 已校验的 daemon 私有配置底树，供 session 覆盖与重载使用。
+    ///   - `base`: 宿主已校验的配置和底树，供启动和 session 覆盖使用。
     ///   - `script`: 脚本线程投递句柄(daemon 启用脚本时传 `Some`,其余 `None`)。
     pub async fn spawn(
         sources: SourceBackends,
         audio_mode: AudioMode,
         persist: ServerStore,
-        config: ServerConfig,
-        config_tree: serde_json::Value,
+        base: DaemonBase,
         script: Option<mineral_script::ScriptSender>,
         stats: crate::StatsRecorder,
     ) -> Result<Self, crate::Error> {
+        let config = ServerConfig::from_config(base.config());
         let channels = &sources.channels;
         mineral_log::debug!(target: "server", channels = channels.len(), "spawning server components");
         let stores = channels
@@ -107,10 +106,10 @@ impl Server {
             },
             crate::player::SpawnConfig {
                 slices: &config,
-                tree: config_tree,
+                base,
             },
             crate::player::Sinks { notify, stats },
-        )?;
+        );
         // 读回上次会话:恢复播放模式(其余字段仅打日志,不自动恢复队列/进度)。
         // 同步 await:保证在 serve / 首次 PlayerSync 之前生效,client 一连上看到的就是恢复后的模式。
         let session_restored = restore_last_session(&player).await;

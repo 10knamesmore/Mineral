@@ -207,7 +207,7 @@ struct Envelope<'a> {
 #[cfg(test)]
 mod tests {
     use super::{Payload, Report};
-    use crate::subcommands::ctl::outcome::{FailureReason, SkipReason, State, state_from_outcome};
+    use crate::cli::ctl::outcome::{FailureReason, SkipReason, State, state_from_outcome};
     use mineral_client::operation::{Outcome, SubmitError, UnknownReason};
     use mineral_protocol::FailureKind;
 
