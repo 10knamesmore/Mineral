@@ -116,6 +116,7 @@ pub(super) async fn run_downloads(
     drop(playlists);
     state.preparing_playlists = 0;
     stop_all(&mut state);
+    runtime.tagging.stop_collecting();
     state.finish_wave_if_idle();
     snapshots.send_replace(state.snapshot());
     while !state.active.is_empty() {
@@ -181,6 +182,7 @@ async fn run_attempt(
                 &DownloadEnv {
                     music_dir,
                     hooks: &runtime.hooks,
+                    tagging: &runtime.tagging,
                 },
                 &attempt.song,
                 attempt.quality,

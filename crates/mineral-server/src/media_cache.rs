@@ -10,8 +10,11 @@ use std::path::PathBuf;
 use crate::persistence::ServerStore;
 use mineral_model::{AudioFormat, BitRate, Song, SongId};
 use mineral_persist::CacheIndex;
+use tokio::sync::Mutex;
 
+use crate::download::CaptureHarvest;
 use crate::playback_instance::PlaybackInstanceId;
+use crate::tagging::TaggingQueue;
 
 /// 单段文件名 / 目录名的最大字节数(留余量,远低于 255 上限)。
 const SEGMENT_MAX_BYTES: usize = 200;
@@ -23,6 +26,9 @@ pub(crate) struct MediaCache {
 
     /// 缓存根目录;`None` = 禁用。capture 临时文件落到其下 `tmp/`(与最终库路径同分区 → harvest 走 rename)。
     root: Option<PathBuf>,
+
+    /// 并行打标时仍按收割顺序提交，避免旧 capture 迟到覆盖同键的新文件。
+    commit_order: Mutex<()>,
 }
 
 impl MediaCache {
@@ -49,6 +55,7 @@ impl MediaCache {
         Ok(Self {
             index,
             root: Some(dir),
+            commit_order: Mutex::new(()),
         })
     }
 
@@ -57,6 +64,7 @@ impl MediaCache {
         Self {
             index: CacheIndex::disabled(),
             root: None,
+            commit_order: Mutex::new(()),
         }
     }
 
@@ -92,7 +100,25 @@ impl MediaCache {
         self.index.get(&cache_key(song_id, quality))
     }
 
-    /// 把一首**已自然播完**的歌的音频文件收编进缓存(move 入库,可读库路径)。
+    /// 在独占的 capture 上打标，再以最终大小入库并执行驱逐。
+    pub(crate) async fn store_capture(
+        &self,
+        capture: &CaptureHarvest,
+        tagging: &TaggingQueue,
+    ) -> Result<Vec<mineral_persist::Evicted>, mineral_persist::Error> {
+        let tagged = tagging.enqueue(capture.song.clone(), capture.path.clone());
+        let _turn = self.commit_order.lock().await;
+        let _ = tagged.await;
+        self.put_played(
+            &capture.song,
+            capture.quality,
+            capture.format.as_ref(),
+            &capture.path,
+        )
+        .await
+    }
+
+    /// 把一首已收割的歌的音频文件移入缓存。
     ///
     /// # Params:
     ///   - `song`: 刚播完的歌(取来源 / 专辑 / 标题组库路径)

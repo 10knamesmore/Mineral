@@ -10,7 +10,7 @@ use super::lifecycle::DownloadRuntime;
 use super::scheduler::AdmittedAttempt;
 use super::state::ManagerState;
 
-/// Terminal result and its notification, tagging, and statistics effects.
+/// Terminal result and its notification and statistics effects.
 pub(super) enum CompletionEffect {
     /// Final export committed.
     Downloaded {
@@ -108,9 +108,6 @@ pub(super) fn finish_attempt(
             hooked,
         } => {
             runtime.notify.download_completed(&attempt.song);
-            runtime
-                .tagging
-                .enqueue(attempt.song.clone(), path.clone(), quality);
             record_download(
                 &runtime.stats,
                 &attempt.song,

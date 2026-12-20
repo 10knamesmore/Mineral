@@ -41,10 +41,7 @@ pub(crate) async fn harvest_capture(player: &PlayerCore, cap: CaptureHarvest) {
     let (outcome, bytes) = match std::fs::metadata(&cap.path) {
         Ok(metadata) if metadata.len() > 0 => {
             let bytes = i64::try_from(metadata.len()).ok();
-            match cache
-                .put_played(&cap.song, cap.quality, cap.format.as_ref(), &cap.path)
-                .await
-            {
+            match cache.store_capture(&cap, player.tagging()).await {
                 Err(error) => {
                     mineral_log::warn!(target: "player", error = mineral_log::chain(&error), "音频入缓存失败");
                     (mineral_stats::CacheHarvestOutcome::Discarded, bytes)
@@ -66,10 +63,7 @@ pub(crate) async fn harvest_capture(player: &PlayerCore, cap: CaptureHarvest) {
                             "playback capture cached"
                         );
                         // 当前曲会在计算完成时收到包络；已切走或仍在预排时先落库供之后重放。
-                        player.ensure_envelope(cap.song.id.clone(), path.clone());
-                        player
-                            .tagging()
-                            .enqueue(cap.song.clone(), path, cap.quality);
+                        player.ensure_envelope(cap.song.id.clone(), path);
                     }
                     (mineral_stats::CacheHarvestOutcome::Cached, bytes)
                 }

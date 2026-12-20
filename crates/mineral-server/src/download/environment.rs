@@ -2,6 +2,9 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::hook_bridge::HookGate;
+use crate::tagging::TaggingQueue;
+
 /// 解析下载环境:永久导出根目录。不可用时为 `None`(下载整体降级为「不可用」,
 /// 只 warn 不阻断启动)。
 ///
@@ -27,13 +30,14 @@ pub(crate) fn open_env(config_dir: Option<&Path>) -> Option<PathBuf> {
     }
 }
 
-/// 下载环境:导出根目录 + 脚本拦截门
-/// (`process_target` 从 [`crate::player::PlayerCore`] 取齐,单测各自注入)。
+/// 写入、打标和发布永久导出的依赖。
 #[derive(Clone, Copy)]
 pub(crate) struct DownloadEnv<'a> {
     /// 永久导出根目录(如 `~/Music/mineral`)。
     pub(crate) music_dir: &'a Path,
 
     /// 脚本拦截门(`before_download`;无脚本恒放行)。
-    pub(crate) hooks: &'a crate::hook_bridge::HookGate,
+    pub(crate) hooks: &'a HookGate,
+
+    pub(crate) tagging: &'a TaggingQueue,
 }

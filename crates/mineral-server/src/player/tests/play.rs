@@ -18,6 +18,7 @@ use super::fixtures::{core_with_events_stats, core_with_events_stats_playback, t
 use super::waiting::wait_until;
 use crate::download::download_song;
 use crate::media_cache::MediaCache;
+use crate::tagging::TaggingQueue;
 
 /// 从起播到自然结束，recorder 将一次完整播放和收听时长写入 stats.db。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -595,6 +596,7 @@ async fn downloads_then_plays_from_download() -> color_eyre::Result<()> {
         &crate::download::DownloadEnv {
             music_dir: &music_dir,
             hooks: &crate::hook_bridge::HookGate::disabled(),
+            tagging: &TaggingQueue::default(),
         },
         &s,
         BitRate::Lossless,

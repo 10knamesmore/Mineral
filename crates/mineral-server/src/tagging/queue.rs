@@ -1,6 +1,4 @@
-//! 接收落盘歌曲的打标任务，由调度任务独占去重、排队和完成处理。
-//!
-//! 投递不等待采集和写盘；关闭开关时投递恒为 no-op。完成后移除去重标记，允许重投。
+//! 调度私有临时文件的打标任务；文件所有者等待写入结束后再发布。
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -9,47 +7,33 @@ use std::sync::Arc;
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
 use mineral_channel_core::MusicChannel;
-use mineral_model::{BitRate, Song, SongId};
-use rustc_hash::FxHashSet;
+use mineral_model::Song;
+use rustc_hash::FxHashMap;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 
 use super::assemble;
 use super::worker::process;
-use crate::media_cache::cache_key;
 
 /// 一条打标任务(落盘文件 + 其歌曲)。
 pub(super) struct TagJob {
     /// 待打标的歌曲(元数据已就绪)。
     pub(super) song: Song,
 
-    /// 落盘文件(导出或缓存库路径)。
+    /// 本次下载或播放实例独占的文件。
     pub(super) path: PathBuf,
-
-    /// 入库音质(去重键维度之一)。
-    pub(super) quality: BitRate,
 }
 
-impl TagJob {
-    /// 歌曲 id(去重键 / 日志用)。
-    pub(super) fn song_id(&self) -> &SongId {
-        &self.song.id
-    }
-
-    /// 路径参与去重，同曲同音质的导出文件与缓存文件分别打标。
-    fn key(&self) -> String {
-        format!(
-            "{}:{}",
-            cache_key(&self.song.id, self.quality),
-            self.path.display()
-        )
-    }
-}
+type Submission = (TagJob, oneshot::Sender<()>);
 
 /// 打标队列投递句柄。开关关闭时是 null-object:`enqueue` 恒 no-op。
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct TaggingQueue {
     /// `None` = 打标关闭(配置 `download.tagging = false`)。
-    tx: Option<UnboundedSender<TagJob>>,
+    tx: Option<UnboundedSender<Submission>>,
+
+    shutdown: CancellationToken,
 }
 
 impl TaggingQueue {
@@ -70,72 +54,86 @@ impl TaggingQueue {
         workers: usize,
     ) -> Self {
         if !enabled {
-            return Self { tx: None };
+            return Self::default();
         }
         let (tx, rx) = unbounded_channel();
+        let shutdown = CancellationToken::new();
         tokio::spawn(run_tagging(
             rx,
             channels.to_vec(),
             http.cloned(),
             workers.max(1),
+            shutdown.clone(),
         ));
-        Self { tx: Some(tx) }
+        Self {
+            tx: Some(tx),
+            shutdown,
+        }
     }
 
-    /// 投递后立即返回；调度任务接收时，丢弃同曲、同音质、同路径的未完成重复任务。
-    /// 前一次完成后才接收到的请求会重新打标。关闭开关或接收端退出时忽略投递。
-    pub(crate) fn enqueue(&self, song: Song, path: PathBuf, quality: BitRate) {
+    /// 关停时取消元数据采集；已启动的文件写入仍须等到回执。
+    pub(crate) fn stop_collecting(&self) {
+        self.shutdown.cancel();
+    }
+
+    /// 回执只表示本次打标不再占用文件；失败或关闭打标时仍可发布原文件。
+    pub(crate) fn enqueue(&self, song: Song, path: PathBuf) -> oneshot::Receiver<()> {
+        let (finished, done) = oneshot::channel();
         if let Some(tx) = &self.tx {
-            let _ = tx.send(TagJob {
-                song,
-                path,
-                quality,
-            });
+            let _ = tx.send((TagJob { song, path }, finished));
         }
+        done
     }
 }
 
 /// 独占等待队列与未完成键；所有投递句柄释放后，处理完剩余任务再退出。
 async fn run_tagging(
-    mut rx: UnboundedReceiver<TagJob>,
+    mut rx: UnboundedReceiver<Submission>,
     channels: Vec<Arc<dyn MusicChannel>>,
     http: Option<reqwest::Client>,
     concurrency: usize,
+    shutdown: CancellationToken,
 ) {
     let album_cache = assemble::AlbumCache::default();
     let channels = channels.as_slice();
     let http = http.as_ref();
     let album_cache = &album_cache;
+    let shutdown = &shutdown;
     let mut pending = VecDeque::new();
-    let mut unfinished = FxHashSet::default();
+    let mut waiters = FxHashMap::<PathBuf, Vec<oneshot::Sender<()>>>::default();
     let mut running = FuturesUnordered::new();
     let mut receiving = true;
 
     while receiving || !pending.is_empty() || !running.is_empty() {
         while running.len() < concurrency {
-            let Some((key, job)) = pending.pop_front() else {
+            let Some(job) = pending.pop_front() else {
                 break;
             };
             running.push(async move {
-                process(&job, channels, http, album_cache).await;
-                key
+                process(&job, channels, http, album_cache, shutdown).await;
+                job.path
             });
         }
 
         tokio::select! {
             job = rx.recv(), if receiving => {
                 match job {
-                    Some(job) => {
-                        let key = job.key();
-                        if unfinished.insert(key.clone()) {
-                            pending.push_back((key, job));
+                    Some((job, finished)) => {
+                        let replies = waiters.entry(job.path.clone()).or_default();
+                        if replies.is_empty() {
+                            pending.push_back(job);
                         }
+                        replies.push(finished);
                     }
                     None => receiving = false,
                 }
             }
-            Some(key) = running.next(), if !running.is_empty() => {
-                unfinished.remove(&key);
+            Some(path) = running.next(), if !running.is_empty() => {
+                if let Some(replies) = waiters.remove(&path) {
+                    for reply in replies {
+                        let _ = reply.send(());
+                    }
+                }
             }
         }
     }
