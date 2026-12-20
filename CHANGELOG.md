@@ -1,4 +1,9 @@
 # Changelog
+## [0.6.2] — 2026-12-20
+
+### Bug Fixes
+
+- Migrate retired linuxapi requests to weapi ([`453dc82`](https://github.com/10knamesmore/Mineral/commit/453dc82470b26d6d3345156d344fc481e0d829ed))
 ## [0.6.1] — 2026-11-13
 
 ### Features
