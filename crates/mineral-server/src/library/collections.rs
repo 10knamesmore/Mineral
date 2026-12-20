@@ -52,7 +52,7 @@ impl Library {
         self.sync_all_favorites(generation);
     }
 
-    pub(crate) fn reload_mineral_playlists(&self) {
+    pub(super) fn reload_mineral_playlists(&self) {
         if let Some(channel) = self.reads().channel_for(SourceKind::MINERAL) {
             let catalog = self.inner.catalog.lock();
             self.spawn_playlists(channel, CachePolicy::Reload, &catalog.playlists_generation);
@@ -152,7 +152,7 @@ impl Library {
     }
 
     /// 串行重建，防止较早的收藏状态晚到，覆盖后续更改。
-    pub(crate) async fn refresh_aggregate_favorites(&self) {
+    pub(super) async fn refresh_aggregate_favorites(&self) {
         let Some(channel) = self.reads().channel_for(SourceKind::MINERAL) else {
             return;
         };

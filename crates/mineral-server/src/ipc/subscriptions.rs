@@ -5,7 +5,7 @@ use std::sync::Arc;
 use futures_util::{Stream, StreamExt};
 use mineral_channel_core::{Error, Result as ChannelResult};
 use mineral_common::revision::Revision;
-use mineral_model::{CollectionCategory, RefreshScope, SourceKind};
+use mineral_model::{RefreshScope, SourceKind};
 use mineral_protocol::{
     AdvanceSubscription, Event, LibraryEvent, ReadKind, SessionMessage, SubscribeRequest,
     SubscriptionDemand, SubscriptionId, SubscriptionTopic, UpdateEnvelope, UpdatePayload,
@@ -195,20 +195,10 @@ impl Subscriptions {
 
     /// 等待本连接的旧读取退出，避免旧结果在刷新回执之后进入出口。
     pub(super) async fn invalidate(&mut self, scope: &RefreshScope) {
-        let affected = self.pumps.extract_if(|_, pump| match (&pump.topic, scope) {
-            (
-                SubscriptionTopic::Playlist(_),
-                RefreshScope::Collections(CollectionCategory::Playlists),
-            )
-            | (
-                SubscriptionTopic::Album(_),
-                RefreshScope::Collections(CollectionCategory::Albums),
-            ) => true,
-            (SubscriptionTopic::Playlist(id), RefreshScope::Playlist(target)) => id == target,
-            (SubscriptionTopic::Album(id), RefreshScope::Album(target)) => id == target,
-            _ => false,
-        });
-        for (_, pump) in affected {
+        for (_, pump) in self
+            .pumps
+            .extract_if(|_, pump| pump.topic.affected_by(scope))
+        {
             pump.handle.abort();
             let _ = pump.handle.await;
         }

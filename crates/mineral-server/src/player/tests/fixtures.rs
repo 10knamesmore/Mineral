@@ -1,6 +1,6 @@
 //! 不启动后台播放循环的测试组装器，按测试需要注入存储、事件、脚本和播放后端。
 //!
-//! 配置取自应用默认树，音频引擎使用空输出；测试自行推进任务收割与状态检查。
+//! 配置取自应用默认树，音频引擎使用空输出。
 
 use std::path::Path;
 use std::sync::Arc;
@@ -16,9 +16,8 @@ use parking_lot::Mutex;
 use super::backends::{RecordingChannel, test_playback_registry};
 use crate::config::{ConfigHost, DaemonBase, ServerConfig};
 use crate::download::{DownloadManager, DownloadRuntime};
-use crate::favorites::Backfill;
 use crate::hook_bridge::HookGate;
-use crate::library::Library;
+use crate::library::{Backfill, Library};
 use crate::media_cache::MediaCache;
 use crate::player::{Inner, PlayerCore};
 use crate::reads::SourceReads;

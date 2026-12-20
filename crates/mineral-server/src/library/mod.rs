@@ -2,5 +2,9 @@
 
 mod catalog;
 mod collections;
+mod favorites;
+mod playlists;
 
 pub(crate) use catalog::Library;
+pub(crate) use favorites::{Backfill, FavoriteError};
+pub(crate) use playlists::Error as PlaylistError;

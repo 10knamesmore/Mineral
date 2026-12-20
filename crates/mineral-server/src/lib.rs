@@ -1,14 +1,12 @@
-//! 承载 Mineral 的后台播放、取数、任务调度与 client 接入。
+//! Mineral daemon 的播放、曲库、下载和客户端会话。
 //!
 //! [`Server`] 持有音频引擎、来源和事件发布器，通过 [`Server::serve`] 接受 Unix socket 连接。
 
 mod client;
-mod complete_playlist;
 pub mod config;
 mod download;
 mod envelope;
 mod error;
-mod favorites;
 mod gapless;
 mod hook_bridge;
 mod ipc;
@@ -21,7 +19,6 @@ mod persistence;
 mod playback;
 mod playback_instance;
 mod player;
-mod playlists;
 mod props;
 mod publisher;
 mod queue;

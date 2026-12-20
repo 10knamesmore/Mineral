@@ -13,7 +13,9 @@
 //!   「未提交」与「发送后结果未知」由 client 侧表达,不伪造为业务默认值。
 
 use mineral_common::revision::Revision;
-use mineral_model::{AlbumId, ArtistId, AudioSnapshot, PlaylistId, SearchKind, Song, SourceKind};
+use mineral_model::{
+    AlbumId, ArtistId, AudioSnapshot, PlaylistId, RefreshScope, SearchKind, Song, SourceKind,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -112,6 +114,17 @@ pub enum SubscriptionTopic {
 
     /// 订阅指定类别的共享事件。
     Events(Subscription),
+}
+
+impl SubscriptionTopic {
+    /// 刷新只终止受影响的详情订阅。目录订阅继续接收新快照。
+    pub fn affected_by(&self, scope: &RefreshScope) -> bool {
+        match self {
+            Self::Playlist(id) => scope.affects_playlist(id),
+            Self::Album(id) => scope.affects_album(id),
+            _ => false,
+        }
+    }
 }
 
 /// 一次订阅推进需要读取到的位置，不暴露来源的页码或游标。

@@ -75,7 +75,7 @@ async fn service_names_dispatch_stably_across_reload_and_disappear_on_detach()
     );
     let client = ClientHandle::new(core.clone(), Arc::clone(&config), 1);
     assert_eq!(
-        client.replay_frames(&[Subscription::ServiceInfo]).await,
+        client.replay_frames(Subscription::ServiceInfo).await,
         vec![Event::ServiceInfoChanged { info }]
     );
 

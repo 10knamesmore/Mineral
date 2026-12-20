@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use std::time::Instant;
 
 use mineral_common::revision::Revision;
-use mineral_model::{AudioSnapshot, CollectionCategory, RefreshScope};
+use mineral_model::{AudioSnapshot, RefreshScope};
 use mineral_protocol::{
     DownloadDetailUpdate, DownloadId, DownloadStatus, DownloadSummary, Event, LibraryEvent,
     PlayCursor, PlayMode, PlaybackOrigin, PlayerSync, PlayerVersions, ReadActivity, ReadIntent,
@@ -502,24 +502,13 @@ impl Mirror {
         state.events.retain(
             |buffered| !matches!(&buffered.event, Event::Library(event) if event.affected_by(scope)),
         );
-        let affected = |topic: &SubscriptionTopic| match (topic, scope) {
-            (
-                SubscriptionTopic::Playlist(_),
-                RefreshScope::Collections(CollectionCategory::Playlists),
-            )
-            | (
-                SubscriptionTopic::Album(_),
-                RefreshScope::Collections(CollectionCategory::Albums),
-            ) => true,
-            (SubscriptionTopic::Playlist(id), RefreshScope::Playlist(target)) => id == target,
-            (SubscriptionTopic::Album(id), RefreshScope::Album(target)) => id == target,
-            _ => false,
-        };
-        state.ready_details.retain(|topic| !affected(topic));
-        state.details.retain(|topic, _| !affected(topic));
+        state
+            .ready_details
+            .retain(|topic| !topic.affected_by(scope));
+        state.details.retain(|topic, _| !topic.affected_by(scope));
         state
             .subscriptions
-            .extract_if(|_, subscription| affected(&subscription.topic))
+            .extract_if(|_, subscription| subscription.topic.affected_by(scope))
             .map(|(id, _)| id)
             .collect()
     }

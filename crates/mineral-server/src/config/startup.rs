@@ -21,7 +21,7 @@ pub struct ServerConfig {
     /// 音频本体缓存容量上限(字节)。
     audio_cache_capacity: u64,
 
-    /// 每 channel 任务 worker 数。
+    /// 每个来源同时执行的曲库和歌词读取上限。
     channel_workers_per: usize,
 
     /// 下载段(音质 + 目录)。

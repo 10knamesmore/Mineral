@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mineral_model::{Album, Playlist, PlaylistId, SourceKind};
-use mineral_protocol::LibraryEvent;
+use mineral_protocol::{Event, LibraryEvent};
 use mineral_script::{
     CurateOutcome, CuratedEntry, PlaylistBrief, QueryId, ResolveValue, ScriptSender,
 };
@@ -14,31 +14,31 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
+use super::favorites::{Backfill, FavoriteImports};
 use crate::StatsRecorder;
-use crate::favorites::{Backfill, FavoriteImports};
 use crate::notify::Notifier;
 use crate::persistence::ServerStore;
 use crate::reads::SourceReads;
 
 #[derive(Clone)]
 pub(crate) struct Library {
-    pub(crate) inner: Arc<Inner>,
+    pub(super) inner: Arc<Inner>,
 }
 
-pub(crate) struct Inner {
+pub(super) struct Inner {
     reads: SourceReads,
 
-    pub(crate) persist: ServerStore,
+    pub(super) persist: ServerStore,
 
-    pub(crate) notify: Notifier,
+    pub(super) notify: Notifier,
 
-    pub(crate) stats: StatsRecorder,
+    pub(super) stats: StatsRecorder,
 
-    pub(crate) backfill: Backfill,
+    pub(super) backfill: Backfill,
 
     hook_timeout: Duration,
 
-    pub(crate) favorites_lock: AsyncMutex<FavoriteImports>,
+    pub(super) favorites_lock: AsyncMutex<FavoriteImports>,
 
     /// 启动、收藏变更和自建歌单写入都可能重读同一份 Mineral 目录。
     pub(super) aggregate_rebuild: AsyncMutex<()>,
@@ -144,13 +144,32 @@ impl Library {
             .map(|channel| channel.source())
     }
 
-    pub(crate) fn cached_snapshot(&self) -> Option<Vec<Playlist>> {
-        self.inner.catalog.lock().snapshot.clone()
-    }
-
-    pub(crate) fn cached_saved_albums(&self) -> Option<Vec<Album>> {
-        let catalog = self.inner.catalog.lock();
-        (!catalog.saved_albums.is_empty()).then(|| self.merged_albums(&catalog))
+    /// 在同一份目录快照上重放歌单和专辑，释放目录锁后从本地读取收藏。
+    pub(crate) async fn replay(&self) -> Vec<Event> {
+        let mut events = Vec::new();
+        {
+            let catalog = self.inner.catalog.lock();
+            if !catalog.saved_albums.is_empty() {
+                events.push(Event::Library(Box::new(
+                    LibraryEvent::SavedAlbumsSnapshot {
+                        albums: self.merged_albums(&catalog),
+                    },
+                )));
+            }
+            if let Some(playlists) = &catalog.snapshot {
+                events.push(Event::Library(Box::new(LibraryEvent::LibrarySnapshot {
+                    playlists: playlists.clone(),
+                })));
+            }
+        }
+        for source in self.sources() {
+            if let Some(ids) = self.load_favorited_ids(source).await {
+                events.push(Event::Library(Box::new(
+                    LibraryEvent::LikedSongIdsFetched { source, ids },
+                )));
+            }
+        }
+        events
     }
 
     pub(super) fn merged_albums(&self, catalog: &Catalog) -> Vec<Album> {

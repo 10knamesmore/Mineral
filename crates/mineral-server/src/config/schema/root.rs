@@ -62,7 +62,7 @@ pub struct DaemonConfig {
     /// 下载测速刷新周期，毫秒
     download_speed_tick_ms: u64,
 
-    /// 各 channel 任务并发数，至少 1
+    /// 每个来源同时执行的曲库和歌词读取上限，至少 1
     #[lua_type("integer")]
     channel_workers_per: NonZeroUsize,
 

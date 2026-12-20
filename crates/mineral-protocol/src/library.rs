@@ -2,8 +2,8 @@
 
 use mineral_channel_core::PlaylistDetail;
 use mineral_model::{
-    Album, AlbumId, Artist, ArtistId, CollectionCategory, Playlist, PlaylistId, RefreshScope,
-    SearchKind, Song, SongId, SourceKind,
+    Album, AlbumId, Artist, ArtistId, Playlist, PlaylistId, RefreshScope, SearchKind, Song, SongId,
+    SourceKind,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
@@ -145,14 +145,10 @@ impl LibraryEvent {
     pub fn affected_by(&self, scope: &RefreshScope) -> bool {
         match self {
             Self::PlaylistDetailFetched { id, .. } | Self::PlaylistDetailFailed { id } => {
-                matches!(
-                    scope,
-                    RefreshScope::Collections(CollectionCategory::Playlists)
-                ) || matches!(scope, RefreshScope::Playlist(target) if id == target)
+                scope.affects_playlist(id)
             }
             Self::AlbumDetailFetched { id, .. } | Self::AlbumDetailFailed { id } => {
-                matches!(scope, RefreshScope::Collections(CollectionCategory::Albums))
-                    || matches!(scope, RefreshScope::Album(target) if id == target)
+                scope.affects_album(id)
             }
             _ => false,
         }

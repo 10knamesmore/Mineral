@@ -97,7 +97,7 @@ async fn service_info_request_matches_subscription_replay() -> color_eyre::Resul
     assert!(info.queue_transforms.is_empty());
     assert!(!info.play_counts.enabled);
     assert_eq!(
-        client.replay_frames(&[Subscription::ServiceInfo]).await,
+        client.replay_frames(Subscription::ServiceInfo).await,
         vec![Event::ServiceInfoChanged { info }]
     );
     Ok(())

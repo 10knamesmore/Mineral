@@ -25,6 +25,20 @@ pub enum RefreshScope {
     Album(AlbumId),
 }
 
+impl RefreshScope {
+    /// A playlist list refresh invalidates every playlist detail, including those still loading.
+    pub fn affects_playlist(&self, id: &PlaylistId) -> bool {
+        matches!(self, Self::Collections(CollectionCategory::Playlists))
+            || matches!(self, Self::Playlist(target) if target == id)
+    }
+
+    /// An album list refresh also invalidates album details opened from search.
+    pub fn affects_album(&self, id: &AlbumId) -> bool {
+        matches!(self, Self::Collections(CollectionCategory::Albums))
+            || matches!(self, Self::Album(target) if target == id)
+    }
+}
+
 /// Controls reads, independently of playlist completeness.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CachePolicy {

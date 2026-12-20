@@ -15,7 +15,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio_util::sync::CancellationToken;
 
-use crate::library::Library;
+use super::Library;
 use crate::persistence::Error as StoreError;
 
 /// Failure to persist an authoritative local favorite transition.
@@ -57,7 +57,7 @@ impl Backfill {
 /// 拉取期间先收藏再取消的歌，在前后两份快照里都不存在。
 /// 每次拉取只接收自己开始之后的取消，结束时随接收端一起丢弃。
 #[derive(Default)]
-pub(crate) struct FavoriteImports {
+pub(super) struct FavoriteImports {
     pending: Vec<UnboundedSender<SongId>>,
 }
 
@@ -169,7 +169,7 @@ impl Library {
     }
 
     /// daemon 启动和用户刷新歌单目录时，从各来源导入收藏。
-    pub(crate) fn sync_all_favorites(&self, generation: &CancellationToken) {
+    pub(super) fn sync_all_favorites(&self, generation: &CancellationToken) {
         for channel in self.reads().channels() {
             let library = self.clone();
             let channel = Arc::clone(channel);
@@ -363,7 +363,7 @@ impl Library {
     }
 
     /// 读取失败时跳过本次发布，保留客户端上一次确认的收藏。
-    async fn load_favorited_ids(&self, source: SourceKind) -> Option<FxHashSet<SongId>> {
+    pub(super) async fn load_favorited_ids(&self, source: SourceKind) -> Option<FxHashSet<SongId>> {
         match self.inner.persist.scope(source).loved_ids().await {
             Ok(ids) => Some(ids),
             Err(e) => {
@@ -382,18 +382,6 @@ impl Library {
         self.inner
             .notify
             .library_event(LibraryEvent::LikedSongIdsFetched { source, ids });
-    }
-
-    /// 订阅重放时从本地读取各注册来源的收藏。
-    pub(crate) async fn favorited_ids_by_source(&self) -> Vec<(SourceKind, FxHashSet<SongId>)> {
-        let mut out = Vec::with_capacity(self.reads().channels().len());
-        for channel in self.reads().channels() {
-            let source = channel.source();
-            if let Some(ids) = self.load_favorited_ids(source).await {
-                out.push((source, ids));
-            }
-        }
-        out
     }
 
     /// 调用方持有收藏锁，确保读取和发布之间没有另一笔收藏写入。

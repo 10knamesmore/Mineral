@@ -14,10 +14,9 @@ use tokio::sync::{Notify, broadcast};
 
 use crate::config::{ConfigHost, DaemonBase, ServerConfig};
 use crate::download::{DownloadManager, DownloadRuntime};
-use crate::favorites::Backfill;
 use crate::hook_bridge::HookGate;
 use crate::ipc::{ConnectionCounters, Details, SessionServices};
-use crate::library::Library;
+use crate::library::{Backfill, Library};
 use crate::media_cache::MediaCache;
 use crate::pcm_relay::PcmRelay;
 use crate::player::PlayerCore;
@@ -43,9 +42,8 @@ impl SourceBackends {
     }
 }
 
-/// 后台 server。`spawn` 启动播放、调度和 PCM 发布，预加载曲库。
+/// 后台服务。`spawn` 启动时加载曲库，后续连接直接订阅已有快照。
 pub struct Server {
-    /// PlayerCore — 业务状态 + 自治 auto-next + events 中继。
     player: PlayerCore,
 
     downloads: DownloadManager,
@@ -73,7 +71,7 @@ impl Server {
     /// # Params:
     ///   - `sources`: Catalog channels and playback providers. Empty sets are valid.
     ///   - `audio_mode`: 音频后端选择(env / config resolve 后的最终值);无设备时 `Auto` 降级而非失败。
-    ///   - `persist`: 持久化句柄,透传给 `PlayerCore::spawn`(收藏 / 歌曲元数据等经它落库)。
+    ///   - `persist`: 曲库、媒体缓存和播放会话共用的存储。
     ///   - `base`: 宿主已校验的配置和底树，供启动和 session 覆盖使用。
     ///   - `script`: 脚本线程投递句柄(daemon 启用脚本时传 `Some`,其余 `None`)。
     pub async fn spawn(

@@ -5,8 +5,8 @@
 
 use mineral_channel_core::{ArtistSectionKind, ArtistSections};
 use mineral_model::{
-    Album, AlbumId, Artist, ArtistId, CollectionCategory, MediaUrl, Playlist, PlaylistEntry,
-    PlaylistId, RefreshScope, SearchKind, Song, SourceKind,
+    Album, AlbumId, Artist, ArtistId, MediaUrl, Playlist, PlaylistEntry, PlaylistId, RefreshScope,
+    SearchKind, Song, SourceKind,
 };
 use mineral_protocol::{QueueContextWire, SearchPayload};
 
@@ -33,12 +33,10 @@ pub enum DetailFetch {
 
 impl DetailFetch {
     pub(crate) fn affected_by(&self, scope: &RefreshScope) -> bool {
-        match (scope, self) {
-            (RefreshScope::Collections(CollectionCategory::Playlists), Self::PlaylistDetail(_))
-            | (RefreshScope::Collections(CollectionCategory::Albums), Self::AlbumDetail(_)) => true,
-            (RefreshScope::Playlist(parent), Self::PlaylistDetail(id)) => parent == id,
-            (RefreshScope::Album(parent), Self::AlbumDetail(id)) => parent == id,
-            _ => false,
+        match self {
+            Self::PlaylistDetail(id) => scope.affects_playlist(id),
+            Self::AlbumDetail(id) => scope.affects_album(id),
+            Self::Artist(_) => false,
         }
     }
 

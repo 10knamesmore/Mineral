@@ -6,16 +6,17 @@ use mineral_audio::Error as AudioError;
 use mineral_channel_core::ChannelCaps;
 use mineral_common::revision::Revision;
 use mineral_model::{
-    OutputDevice, OutputTarget, RefreshScope, SearchKind, Song, SongId, SourceKind,
+    OutputDevice, OutputTarget, PlaylistId, RefreshScope, SearchKind, Song, SongId, SourceKind,
 };
 use mineral_protocol::{
-    Event, LibraryEvent, PlayMode, PlayQueueError, PlayerSync, PlayerVersions, QueueContextWire,
+    Event, PlayMode, PlayQueueError, PlayerSync, PlayerVersions, PlaylistOp, QueueContextWire,
     QueueEditOutcome, QueueOp, SearchPayload, SongStatsWire, Subscription,
 };
 use tokio::sync::watch;
 
 use super::wire::{edited_song_id, queue_context_from_wire, stats_queue_op};
 use crate::config::ConfigHost;
+use crate::library::{FavoriteError, PlaylistError};
 use crate::player::PlayerCore;
 use crate::reads::SourceReads;
 
@@ -35,8 +36,8 @@ impl ClientHandle {
     /// 在有序请求路径保存或管理歌单。
     pub(crate) async fn playlist_operation(
         &self,
-        op: mineral_protocol::PlaylistOp,
-    ) -> Result<Option<mineral_model::PlaylistId>, crate::playlists::Error> {
+        op: PlaylistOp,
+    ) -> Result<Option<PlaylistId>, PlaylistError> {
         self.player
             .library()
             .playlist_operation(op, || self.player.with_state(|state| state.queue_songs()))
@@ -68,10 +69,7 @@ impl ClientHandle {
     ///
     /// # Return:
     ///   切换后的新 loved 状态。
-    pub(crate) async fn toggle_love_async(
-        &self,
-        song: &Song,
-    ) -> Result<bool, crate::favorites::FavoriteError> {
+    pub(crate) async fn toggle_love_async(&self, song: &Song) -> Result<bool, FavoriteError> {
         // 埋点在 toggle_favorite 单点(client / 脚本入口同享),此处只穿透 actor。
         self.player
             .library()
@@ -213,42 +211,15 @@ impl ClientHandle {
         self.config.service_info()
     }
 
-    /// 按握手订阅集组装重放帧:各订阅类别的当前状态快照,先于实时流下发,
-    /// 新 client 无须等待下一次变更即拿到完整现状。
-    ///
-    /// # Params:
-    ///   - `subscriptions`: 握手声明的订阅集
-    ///
-    /// # Return:
-    ///   重放帧序列(无需重放的类别不产帧)。
-    pub(crate) async fn replay_frames(
-        &self,
-        subscriptions: &[mineral_protocol::Subscription],
-    ) -> Vec<Event> {
-        let mut frames = Vec::new();
-        if subscriptions.contains(&Subscription::ServiceInfo) {
-            frames.push(Event::ServiceInfoChanged {
+    /// 新订阅和积压恢复都从当前快照开始，不触发远端刷新。
+    pub(crate) async fn replay_frames(&self, category: Subscription) -> Vec<Event> {
+        match category {
+            Subscription::ServiceInfo => vec![Event::ServiceInfoChanged {
                 info: self.service_info(),
-            });
+            }],
+            Subscription::Library => self.player.library().replay().await,
+            _ => Vec::new(),
         }
-        if subscriptions.contains(&Subscription::Library) {
-            if let Some(albums) = self.player.library().cached_saved_albums() {
-                frames.push(Event::Library(Box::new(
-                    LibraryEvent::SavedAlbumsSnapshot { albums },
-                )));
-            }
-            if let Some(playlists) = self.player.library().cached_snapshot() {
-                frames.push(Event::Library(Box::new(LibraryEvent::LibrarySnapshot {
-                    playlists,
-                })));
-            }
-            for (source, ids) in self.player.library().favorited_ids_by_source().await {
-                frames.push(Event::Library(Box::new(
-                    LibraryEvent::LikedSongIdsFetched { source, ids },
-                )));
-            }
-        }
-        frames
     }
 
     /// 本连接断开的收尾(serve 层连接收尾调):移除其终端上报(全部离线时

@@ -4,7 +4,7 @@ use mineral_channel_core::finish_playlist;
 use mineral_model::{CachePolicy, Playlist, PlaylistId, SourceKind};
 use mineral_protocol::{ReadIntent, ReadKind};
 
-use crate::reads::SourceReads;
+use super::SourceReads;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Error {

@@ -9,7 +9,7 @@ use mineral_model::SourceKind;
 use mineral_protocol::{ReadActivity, ReadIntent, ReadKind};
 use mineral_stats::{Actor, BehaviorEvent, FetchKind, FetchOutcome, FetchTrigger, StatsEvent};
 use rustc_hash::FxHashMap;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 
 use super::collection::DetailCache;
 use crate::StatsRecorder;
@@ -80,6 +80,20 @@ impl SourceReads {
         intent: ReadIntent,
         operation: impl Future<Output = Result<T>>,
     ) -> Result<T> {
+        self.run_with_promotion(source, kind, target, intent, None, operation)
+            .await
+    }
+
+    /// 提级仅改变排队顺序。已开始的读取继续执行，只记录一次耗时和结果。
+    pub(crate) async fn run_with_promotion<T>(
+        &self,
+        source: SourceKind,
+        kind: ReadKind,
+        target: Option<String>,
+        intent: ReadIntent,
+        foreground: Option<&Notify>,
+        operation: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
         let slots = self.inner.limits.get(&source).ok_or(Error::NotSupported)?;
         let mut read = ActiveRead {
             owner: &self.inner,
@@ -95,7 +109,17 @@ impl SourceReads {
             counts.queued += 1;
             *counts.by_kind.entry(kind).or_default() += 1;
         });
-        read.permit = Some(slots.acquire(intent).await?);
+        read.permit = Some(match foreground {
+            Some(signal) if intent == ReadIntent::Prefetch => tokio::select! {
+                biased;
+                () = signal.notified() => {
+                    read.intent = ReadIntent::Foreground;
+                    slots.acquire(read.intent).await?
+                }
+                permit = slots.acquire(intent) => permit?,
+            },
+            _ => slots.acquire(intent).await?,
+        });
         self.inner.activity.send_modify(|counts| {
             counts.queued -= 1;
             counts.running += 1;

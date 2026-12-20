@@ -7,7 +7,7 @@ use mineral_stats::{
     Actor, BehaviorEvent, OpOutcome, PlaylistError, PlaylistOpKind, PlaylistRef, StatsEvent,
 };
 
-use crate::library::Library;
+use super::Library;
 use crate::persistence::Error as StoreError;
 
 /// 歌单请求的业务失败。

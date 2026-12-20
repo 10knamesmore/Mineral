@@ -166,8 +166,7 @@ pub(super) async fn pump_downloads_detail(
     }
 }
 
-/// 事件类别泵:订阅即重放当前可重放快照(配置 / 窗口标题 / 任务库);之后按类别
-/// 过滤广播;Lagged 时再补发一次当前快照。
+/// 按类别转发广播。订阅开始和广播积压时补发服务能力或曲库快照。
 pub(super) async fn pump_events(
     mut rx: broadcast::Receiver<mineral_protocol::Event>,
     category: mineral_protocol::Subscription,
@@ -176,7 +175,7 @@ pub(super) async fn pump_events(
     out: mpsc::Sender<SessionMessage>,
 ) {
     let mut version = Revision::default();
-    let replay = client.replay_frames(&[category]).await;
+    let replay = client.replay_frames(category).await;
     if send_events(replay, id, &mut version, &out).await.is_err() {
         return;
     }
@@ -197,7 +196,7 @@ pub(super) async fn pump_events(
                     skipped,
                     "事件积压,尝试补发当前快照"
                 );
-                let replay = client.replay_frames(&[category]).await;
+                let replay = client.replay_frames(category).await;
                 if send_events(replay, id, &mut version, &out).await.is_err() {
                     return;
                 }

@@ -5,11 +5,11 @@ use std::sync::Arc;
 
 use futures_util::TryStreamExt;
 use mineral_channel_core::{Error, Result};
-use mineral_model::{AlbumId, ArtistId, CollectionCategory, RefreshScope};
+use mineral_model::{AlbumId, ArtistId, RefreshScope};
 use mineral_protocol::{LibraryEvent, ReadIntent, ReadKind};
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
-use tokio::sync::{Notify, oneshot, watch};
+use tokio::sync::{Notify, watch};
 use tokio::task::AbortHandle;
 
 use super::subscriptions::LibrarySubscription;
@@ -103,13 +103,11 @@ impl Details {
 
         let (updates, receiver) = watch::channel(Snapshots::default());
         let foreground = Arc::new(Notify::new());
-        if intent == ReadIntent::Foreground {
-            foreground.notify_one();
-        }
         let task = tokio::spawn(Arc::clone(self).read(
             reads,
             detail.clone(),
             updates.clone(),
+            intent,
             Arc::clone(&foreground),
         ));
         active.insert(
@@ -128,9 +126,21 @@ impl Details {
         reads: SourceReads,
         detail: Detail,
         updates: watch::Sender<Snapshots>,
+        intent: ReadIntent,
         foreground: Arc<Notify>,
     ) {
-        let mut operation = pin!(detail.read(&reads, &updates, &foreground));
+        let (source, kind, target) = match &detail {
+            Detail::Album(id) => (id.namespace(), ReadKind::AlbumDetail, id.qualified()),
+            Detail::Artist(id) => (id.namespace(), ReadKind::ArtistDetail, id.qualified()),
+        };
+        let mut operation = pin!(reads.run_with_promotion(
+            source,
+            kind,
+            Some(target),
+            intent,
+            Some(&foreground),
+            detail.fetch(&reads, &updates),
+        ));
         loop {
             let result = tokio::select! {
                 biased;
@@ -165,11 +175,7 @@ impl Details {
 
     pub(super) fn invalidate(&self, scope: &RefreshScope) {
         self.active.lock().retain(|detail, read| {
-            let affected = match (detail, scope) {
-                (Detail::Album(_), RefreshScope::Collections(CollectionCategory::Albums)) => true,
-                (Detail::Album(id), RefreshScope::Album(target)) => id == target,
-                _ => false,
-            };
+            let affected = matches!(detail, Detail::Album(id) if scope.affects_album(id));
             if affected {
                 read.task.abort();
             }
@@ -179,48 +185,6 @@ impl Details {
 }
 
 impl Detail {
-    async fn read(
-        &self,
-        reads: &SourceReads,
-        updates: &watch::Sender<Snapshots>,
-        foreground: &Notify,
-    ) -> Result<LibraryEvent> {
-        let (source, kind, target) = match self {
-            Self::Album(id) => (id.namespace(), ReadKind::AlbumDetail, id.qualified()),
-            Self::Artist(id) => (id.namespace(), ReadKind::ArtistDetail, id.qualified()),
-        };
-        let mut operation = pin!(self.fetch(reads, updates));
-        {
-            // 来源开始执行后保留已取得的名额。只有仍在排队的预取需要改排前台。
-            let (started, running) = oneshot::channel();
-            let mut prefetch = pin!(reads.run(
-                source,
-                kind,
-                Some(target.clone()),
-                ReadIntent::Prefetch,
-                async {
-                    let _ = started.send(());
-                    operation.as_mut().await
-                },
-            ));
-            tokio::select! {
-                biased;
-                _ = running => return prefetch.await,
-                () = foreground.notified() => {}
-                result = prefetch.as_mut() => return result,
-            }
-        }
-        reads
-            .run(
-                source,
-                kind,
-                Some(target),
-                ReadIntent::Foreground,
-                operation,
-            )
-            .await
-    }
-
     async fn fetch(
         &self,
         reads: &SourceReads,

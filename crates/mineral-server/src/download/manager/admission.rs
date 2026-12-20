@@ -7,8 +7,8 @@ use mineral_protocol::{
 use uuid::Uuid;
 
 use super::state::{DownloadKey, ManagerState, SongDownload};
-use crate::complete_playlist::Error as ExpansionError;
 use crate::notify::Notifier;
+use crate::reads::ExpansionError;
 
 /// Admits the fetched songs using the config in effect when expansion completes.
 pub(super) fn apply_playlist(
