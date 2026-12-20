@@ -4,7 +4,7 @@ use mlua::Lua;
 
 use super::callbacks::resolve_query;
 use super::transforms::{curate_source_keys, run_curate, run_queue_transform};
-use crate::host::ScriptHost;
+use crate::host::{QueueVersion, ScriptHost};
 use crate::message::ScriptMsg;
 use crate::watchdog::WatchdogConfig;
 
@@ -45,15 +45,19 @@ pub(crate) fn run_loop(
             ScriptMsg::QueueTransform {
                 name,
                 queue,
+                queue_version,
                 current,
                 selected,
                 reply,
             } => {
+                lua.set_app_data(QueueVersion(queue_version));
                 let _ = reply.send(run_queue_transform(
                     lua, watchdog, &name, &queue, current, selected,
                 ));
             }
             ScriptMsg::Stop => break,
         }
+        // VM 串行执行回调。queue.set 只继承本次回调读取的版本。
+        lua.remove_app_data::<QueueVersion>();
     }
 }

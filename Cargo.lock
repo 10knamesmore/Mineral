@@ -3568,6 +3568,7 @@ version = "0.6.1"
 dependencies = [
  "color-eyre",
  "derive-getters",
+ "mineral-common",
  "mineral-config",
  "mineral-log",
  "mineral-model",

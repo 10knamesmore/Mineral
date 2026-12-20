@@ -6,7 +6,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use mlua::Lua;
+use mineral_common::revision::Revision;
+use mlua::{Lua, RegistryKey};
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use tokio::sync::mpsc::{UnboundedSender, error::SendError};
@@ -21,23 +22,33 @@ type HookRegistry = FxHashMap<HookKind, Vec<Arc<mlua::RegistryKey>>>;
 /// 进程内不复用查询 ID，避免重载前的迟到结果命中新 VM 的回调。
 static NEXT_QUERY_ID: AtomicU64 = AtomicU64::new(0);
 
+/// 队列回调和它发起的异步查询沿用同一份队列快照，直到下一次 queue.list。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct QueueVersion(pub(crate) Revision);
+
+#[derive(Debug)]
+pub(crate) struct PendingQuery {
+    pub(crate) callback: RegistryKey,
+    pub(crate) queue_version: Option<QueueVersion>,
+}
+
 /// 音乐查询的在途回调；结果到达时取出即删，只执行一次。
 #[derive(Debug, Default)]
 pub(crate) struct PendingQueries {
     /// 在途查询:id → Lua 回调。
-    map: FxHashMap<u64, Arc<mlua::RegistryKey>>,
+    map: FxHashMap<u64, PendingQuery>,
 }
 
 impl PendingQueries {
     /// 挂入一个回调,返回回投句柄。
-    pub(crate) fn insert(&mut self, callback: Arc<mlua::RegistryKey>) -> crate::QueryId {
+    pub(crate) fn insert(&mut self, callback: PendingQuery) -> crate::QueryId {
         let id = NEXT_QUERY_ID.fetch_add(1, Ordering::Relaxed);
         self.map.insert(id, callback);
         crate::QueryId(id)
     }
 
     /// 取出并移除一个回调；重复或未知查询返回 `None`。
-    pub(crate) fn take(&mut self, query: crate::QueryId) -> Option<Arc<mlua::RegistryKey>> {
+    pub(crate) fn take(&mut self, query: crate::QueryId) -> Option<PendingQuery> {
         self.map.remove(&query.0)
     }
 }
@@ -119,8 +130,11 @@ impl ScriptHost {
         lua: &Lua,
         callback: mlua::Function,
     ) -> mlua::Result<crate::QueryId> {
-        let key = Arc::new(lua.create_registry_value(callback)?);
-        Ok(self.pending.lock().insert(key))
+        let query = PendingQuery {
+            callback: lua.create_registry_value(callback)?,
+            queue_version: lua.app_data_ref::<QueueVersion>().map(|v| *v),
+        };
+        Ok(self.pending.lock().insert(query))
     }
 }
 

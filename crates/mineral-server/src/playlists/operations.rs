@@ -64,7 +64,7 @@ impl PlayerCore {
         };
         // 在任何 await 之前取得快照，后续队列修改不影响本次保存。
         let songs = matches!(&op, PlaylistOp::SaveQueue { .. })
-            .then(|| self.inner.state.lock().queue.clone());
+            .then(|| self.inner.state.lock().queue_songs());
         let result = match op {
             PlaylistOp::SaveQueue { name } => {
                 let name = checked_name(&name)?;

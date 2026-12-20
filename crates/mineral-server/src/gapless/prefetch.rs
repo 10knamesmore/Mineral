@@ -7,6 +7,7 @@ use mineral_playback::{DirectMedia, OpenedMedia};
 use mineral_protocol::PlaybackOrigin;
 
 use super::Queued;
+use crate::playback::start_prefetch;
 use crate::playback_instance::PlaybackSlot;
 use crate::player::PlayerCore;
 use crate::queue::next_in_queue;
@@ -75,9 +76,12 @@ fn prefetch_window_open(
 
 /// Starts one independent provider/local prefetch attempt inside the gapless window.
 pub(crate) fn check_prefetch(player: &PlayerCore) {
+    let mut st = player.inner.state.lock();
+    if st.current_slot.is_none() || st.prefetch.slot().is_some() {
+        return;
+    }
     let snap = player.audio_snapshot();
-    let metadata_duration_ms =
-        player.with_state(|st| st.current_song.as_ref().and_then(|s| s.duration_ms));
+    let metadata_duration_ms = st.current_song.as_ref().and_then(|s| s.duration_ms);
     if !prefetch_window_open(
         snap.duration_ms,
         metadata_duration_ms,
@@ -86,30 +90,14 @@ pub(crate) fn check_prefetch(player: &PlayerCore) {
     ) {
         return;
     }
-    let next = player.with_state(|st| {
-        st.current_song.as_ref()?;
-        if st.prefetch.is_armed() {
-            return None;
-        }
-        let next = next_in_queue(st);
-        if let Some(n) = next.as_ref()
-            && st
-                .prefetch
-                .song_id()
-                .is_some_and(|song_id| *song_id == n.id)
-        {
-            return None;
-        }
-        next
-    });
-    let Some(next) = next else {
+    let Some(next) = next_in_queue(&st) else {
         return;
     };
-    let slot = PlaybackSlot::new(next.id.clone());
-    player.with_state(|st| {
-        st.prefetch.replace_opening(slot.clone());
-    });
-    crate::playback::start_prefetch(player, next, slot);
+    let song = next.song.clone();
+    let slot = PlaybackSlot::new(song.id.clone());
+    st.prefetch.replace_opening(slot.clone());
+    drop(st);
+    start_prefetch(player, song, slot);
 }
 
 /// Arms already-opened next media and records its promotion facts.

@@ -131,23 +131,17 @@ impl ClientHandle {
         let QueueOp::ApplyTransform { name, selected } = op else {
             return self.queue_edit(&op);
         };
-        let (queue, current) = self
+        let (queue, current, version) = self
             .player
-            .with_state(|st| (st.queue.clone(), st.cursor.anchor()));
+            .with_state(|st| (st.queue_songs(), st.cursor.anchor(), st.queue_version));
         let after = queue.len();
         match self
             .player
-            .queue_transform(name.clone(), queue, current, selected)
+            .queue_transform(name.clone(), queue, version, current, selected)
             .await
         {
             Ok(ids) => {
-                let outcome = self.player.queue_reorder(&ids);
-                if matches!(outcome, QueueEditOutcome::Stale) {
-                    mineral_log::warn!(target: "script", name, "queue transform returned a song outside the queue");
-                    self.player
-                        .notify()
-                        .failure(mineral_protocol::FailureNotice::QueueTransformInvalidSong);
-                }
+                let outcome = self.player.queue_reorder(Some(version), &ids);
                 if matches!(outcome, QueueEditOutcome::Applied { .. }) {
                     self.record_behavior(mineral_stats::BehaviorEvent::QueueOp {
                         op: mineral_stats::QueueOp::Transform,
@@ -333,14 +327,7 @@ impl ClientHandle {
 
     /// 直接播放一首歌。
     pub(crate) fn play_song(&self, song: &Song) {
-        // 直接改播会顶掉在播曲:先按 skip 结算它(next/prev/EOF 各有自己的结算,唯独这
-        // 条显式点播路径需要在此结算,否则被打断曲的 plays 行丢失)。
-        self.player.settle_interrupted();
-        self.player.play_song(
-            song,
-            mineral_stats::PlayOrigin::Explicit,
-            mineral_stats::Actor::User,
-        );
+        self.player.play_song(song);
     }
 
     /// 原子替换 queue 并起播 request-local target occurrence。
@@ -359,15 +346,8 @@ impl ClientHandle {
         context: QueueContextWire,
     ) -> Result<(), PlayQueueError> {
         let count = i64::try_from(songs.len()).unwrap_or(i64::MAX);
-        let song = self
-            .player
-            .replace_queue(songs, target, queue_context_from_wire(context))?;
-        self.player.settle_interrupted();
-        self.player.play_song(
-            &song,
-            mineral_stats::PlayOrigin::Explicit,
-            mineral_stats::Actor::User,
-        );
+        self.player
+            .play_queue(songs, target, queue_context_from_wire(context))?;
         self.record_behavior(mineral_stats::BehaviorEvent::QueueOp {
             op: mineral_stats::QueueOp::Set,
             song: None,

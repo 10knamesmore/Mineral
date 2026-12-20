@@ -9,12 +9,15 @@ use mineral_playback::DirectMedia;
 use mineral_protocol::{
     AdvanceKind, CurrentSync, PlayCursor, PlayMode, PlaybackOrigin, PlayerSync, PlayerVersions,
 };
+use mineral_stats::QueueContext;
 use tokio::sync::watch;
+use tokio::task::JoinHandle;
 
 use crate::gapless::PrefetchState;
 use crate::playback_instance::{PlaybackInstanceId, PlaybackSlot};
+use crate::queue::{self, Entry, Queue, next_in_queue};
 
-/// 播放状态变更发布器:queue / current 版本每次推进都唤醒订阅者。
+/// 播放状态变更发布器:一次操作的队列、游标和当前曲一起发布。
 ///
 /// 只发布单调 generation。每个订阅者被唤醒后按自己的已知版本读取状态,
 /// 仅克隆版本不一致的重段。
@@ -42,10 +45,10 @@ impl StatePublisher {
 /// 变回附着,但它自始至终没有断过声。
 pub(crate) struct QueueSnapshot {
     /// 编辑前的队列。
-    pub(crate) queue: Vec<Song>,
+    pub(crate) queue: Queue,
 
     /// 编辑前的 shuffle 原序。
-    pub(crate) original_queue: Option<Vec<Song>>,
+    pub(crate) original_queue: Option<Queue>,
 
     /// 编辑前的游标。
     pub(crate) cursor: PlayCursor,
@@ -65,26 +68,21 @@ pub(crate) struct State {
     /// Optional direct capability associated with the current opened media.
     pub(crate) direct_media: Option<DirectMedia>,
 
-    /// 当前在播音频的来源(下载 / 缓存 / 远端);切歌时由 `play_song` 写入。
+    /// 已提交音频的来源；媒体打开前未知。
     pub(crate) play_origin: Option<PlaybackOrigin>,
 
     /// 当前队列的语境(来自搜索 / 歌单 / 专辑 / 艺人 / 手动;atomic `play_queue` 时写入)。
     /// 埋点 provenance:随该队列每个起播继承进 plays 的 context 列。
-    pub(crate) queue_context: mineral_stats::QueueContext,
-
-    /// 插队散曲的 per-song 语境覆盖(`qualified id → QueueContext`;insert_next / append
-    /// 时按曲落一条)。起播该曲时优先取覆盖值再移除,使插队曲记自身来源而非继承队列级
-    /// context——不污染歌单归属。
-    pub(crate) context_overrides: rustc_hash::FxHashMap<String, mineral_stats::QueueContext>,
+    pub(crate) queue_context: QueueContext,
 
     /// 当前队列(顺序模式 = 原序;shuffle 模式 = 洗过)。
-    pub(crate) queue: Vec<Song>,
+    pub(crate) queue: Queue,
 
     /// 当前歌在 `queue` 中的位置(悬空态见 [`PlayCursor::Detached`])。
     pub(crate) cursor: PlayCursor,
 
     /// shuffle 切换前的原始顺序,关 shuffle 时还原用;非 shuffle 模式下为 `None`。
-    pub(crate) original_queue: Option<Vec<Song>>,
+    pub(crate) original_queue: Option<Queue>,
 
     /// 上一次队列编辑前的快照,供撤销。单级:撤销后即清空,不支持连撤与重做。
     pub(crate) queue_undo: Option<QueueSnapshot>,
@@ -93,7 +91,7 @@ pub(crate) struct State {
     pub(crate) play_mode: PlayMode,
 
     /// 当前曲的进入档位, 恒指向 `current_song`
-    pub(crate) advance: Option<(SongId, AdvanceKind)>,
+    pub(crate) advance: Option<AdvanceKind>,
 
     /// 当前歌的歌词(从 LyricsReady 写入)。
     pub(crate) current_lyrics: Option<mineral_model::Lyrics>,
@@ -119,6 +117,9 @@ pub(crate) struct State {
 
     /// 变更发布器(单测的 `State::empty` 为 `None`)。
     pub(crate) publisher: Option<Arc<StatePublisher>>,
+
+    /// 最后提交的会话保存。后一次保存等待它完成，顺序与状态修改一致。
+    pub(crate) session_save: Option<JoinHandle<()>>,
 }
 
 impl State {
@@ -131,8 +132,7 @@ impl State {
             direct_media: None,
             play_origin: None,
             advance: None,
-            queue_context: mineral_stats::QueueContext::Unknown,
-            context_overrides: rustc_hash::FxHashMap::default(),
+            queue_context: QueueContext::Unknown,
             queue: Vec::new(),
             cursor: PlayCursor::default(),
             queue_undo: None,
@@ -145,7 +145,24 @@ impl State {
             queue_version: Revision::default(),
             current_version: Revision::default(),
             publisher: None,
+            session_save: None,
         }
+    }
+
+    pub(crate) fn queue_songs(&self) -> Vec<Song> {
+        queue::songs(&self.queue)
+    }
+
+    pub(crate) fn current_entry(&self) -> Option<&Arc<Entry>> {
+        self.cursor.queue_index().and_then(|i| self.queue.get(i))
+    }
+
+    /// 单曲点播也允许播放队列外的歌，此时保留游标，不消费该位置的插播来源。
+    pub(crate) fn take_play_context(&self, id: &SongId) -> QueueContext {
+        self.current_entry()
+            .filter(|entry| entry.song.id == *id)
+            .and_then(|entry| entry.take_context())
+            .map_or_else(|| self.queue_context.clone(), |context| (*context).clone())
     }
 
     /// 作废 gapless 预取簿记三件套(预排曲 / 预拉标记 / 否决集),让 `check_prefetch`
@@ -156,27 +173,16 @@ impl State {
         self.prefetch_vetoed.clear();
     }
 
-    /// Cancels active prefetch work and returns armed facts for capture cleanup.
-    pub(crate) fn take_prefetch(&mut self) -> Option<crate::gapless::Queued> {
+    /// 编辑后清除旧下标上的否决记录。只有下一条目发生变化时才撤销预排，
+    /// 这样删掉正在播放的条目仍能无缝接续。
+    pub(crate) fn revalidate_prefetch_after_edit(&mut self, previous: Option<&Arc<Entry>>) -> bool {
         self.prefetch_vetoed.clear();
-        self.prefetch.invalidate()
-    }
-
-    /// 队列结构编辑后的预取维护——**精确**作废,不照抄 [`Self::invalidate_prefetch`]。
-    ///
-    /// 否决集存的是下标,重排后必然陈旧,无条件清。但已排的下一曲只在「下一首真的换了」
-    /// 时才作废:删在播曲这类编辑并不改变下一首,连带作废反而打断 gapless——而且已 append
-    /// 进 sink 的预排撤不掉,会先响半秒过期曲再被切走。
-    ///
-    /// # Return:
-    ///   预排是否被作废(为真时调用方需同步取消引擎侧待建预排)。
-    pub(crate) fn revalidate_prefetch_after_edit(&mut self) -> bool {
-        self.prefetch_vetoed.clear();
-        let armed = self.prefetch.song_id().cloned();
-        let Some(armed) = armed else {
+        if self.prefetch.slot().is_none() {
             return false;
-        };
-        if crate::queue::next_in_queue(self).is_some_and(|next| next.id == armed) {
+        }
+        if let (Some(previous), Some(next)) = (previous, next_in_queue(self))
+            && Arc::ptr_eq(previous, next)
+        {
             return false;
         }
         drop(self.prefetch.invalidate());
@@ -193,7 +199,7 @@ impl State {
     /// # Return:
     ///   组装好的 [`PlayerSync`]。
     pub(crate) fn sync(&self, known: PlayerVersions) -> PlayerSync {
-        let queue = (known.queue != Some(self.queue_version)).then(|| self.queue.clone());
+        let queue = (known.queue != Some(self.queue_version)).then(|| self.queue_songs());
         let current = (known.current != Some(self.current_version)).then(|| CurrentSync {
             current_song: self.current_song.clone(),
             direct_media: self.direct_media.clone(),
@@ -209,7 +215,7 @@ impl State {
                         .is_some_and(|song| song.id == slot.song_id)
                 })
                 .and_then(|slot| slot.envelope.clone()),
-            advance: self.advance.as_ref().map(|(_, kind)| *kind),
+            advance: self.advance,
         });
         PlayerSync {
             versions: PlayerVersions {
@@ -224,10 +230,9 @@ impl State {
         }
     }
 
-    /// queue / original_queue 发生变更后调用,推进版本号让 client 下次同步收到重段。
+    /// 推进队列版本。调用方在编辑、模式切换或点播完成时统一发布。
     pub(crate) fn bump_queue(&mut self) {
         self.queue_version = self.queue_version.next();
-        self.notify_subscribers();
     }
 
     /// current_song / resolved / lyrics 发生变更后调用,推进版本号。
@@ -279,11 +284,12 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use super::State;
+    use crate::queue::entries;
 
     /// 造一个有 queue + current 的 State，修订仍为初始值。
     fn populated() -> State {
         let mut st = State::empty();
-        st.queue = vec![song("a"), song("b")];
+        st.queue = entries([song("a"), song("b")]);
         st.cursor = PlayCursor::InQueue(1);
         st.current_song = Some(song("b"));
         st.play_mode = PlayMode::RepeatAll;

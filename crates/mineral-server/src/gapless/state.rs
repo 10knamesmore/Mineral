@@ -62,11 +62,6 @@ impl PrefetchState {
         }
     }
 
-    /// Returns the song targeted by the active attempt.
-    pub(crate) fn song_id(&self) -> Option<&SongId> {
-        self.slot().map(|slot| &slot.song_id)
-    }
-
     /// Returns mutable armed media facts.
     #[cfg(test)]
     pub(crate) fn queued_mut(&mut self) -> Option<&mut Queued> {

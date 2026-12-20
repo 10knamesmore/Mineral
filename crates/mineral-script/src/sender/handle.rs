@@ -3,6 +3,8 @@
 //!
 //! 消息类型本体在 [`crate::message`];本模块只管「怎么发、怎么等」。
 
+use mineral_common::revision::Revision;
+
 use crate::message::{CurateOutcome, PlaylistBrief, QueryId, ResolveValue, ScriptMsg};
 
 /// daemon 侧持有的脚本投递句柄(fire-and-forget),带**热重载间接层**:
@@ -225,6 +227,7 @@ impl ScriptSender {
     /// # Params:
     ///   - `name`: daemon 配置中的唯一操作名
     ///   - `queue`: 当前队列(有序)
+    ///   - `queue_version`: 本次快照的队列版本
     ///   - `current`: 在播条目下标(0-based)
     ///   - `selected`: 光标下标(0-based),无则 `None`
     ///
@@ -235,6 +238,7 @@ impl ScriptSender {
         &self,
         name: String,
         queue: Vec<mineral_model::Song>,
+        queue_version: Revision,
         current: usize,
         selected: Option<usize>,
     ) -> tokio::sync::oneshot::Receiver<crate::Result<Vec<mineral_model::SongId>>> {
@@ -242,6 +246,7 @@ impl ScriptSender {
         if let Err(failed) = self.try_send(ScriptMsg::QueueTransform {
             name,
             queue,
+            queue_version,
             current,
             selected,
             reply,

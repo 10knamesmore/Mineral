@@ -8,39 +8,29 @@ use mineral_test::song;
 use pretty_assertions::assert_eq;
 
 use super::fixtures::{core_with_persist, test_core};
-use super::waiting::drain_spawned;
+use crate::queue::entries;
 
 /// volume_pct(u8 0..=100)→ f64 0.0..=1.0:80 → 0.8。
 #[tokio::test]
 async fn snapshot_session_converts_volume() -> color_eyre::Result<()> {
     let core = test_core()?;
     core.audio().set_volume(80);
-    let snap = core.snapshot_session();
+    let snap = core.with_state(|st| core.snapshot_session(st));
     assert!((snap.volume - 0.8).abs() < 1e-9, "80% 应映射到 0.8");
     Ok(())
 }
 
-/// 设入队列 + 当前歌 + 模式后,组装的 [`SessionSnapshot`] 落盘再 load 读回内容一致。
-///
-/// 注:直接 `snapshot_session()` + `session().save()` 落盘(而非依赖 background
-/// fire-and-forget 的多次并发 save —— 它们写同一单例行无确定顺序),断言数据正确。
+/// 切换模式再点播整队，等待保存后读回当前曲、队列和模式。
 #[tokio::test]
 async fn save_then_load_roundtrips_queue_and_current() -> color_eyre::Result<()> {
     let dir = tempfile::tempdir()?;
     let persist = ServerStore::open(&dir.path().join("t.db")).await?;
-    let core = core_with_persist(persist.clone())?;
+    let core = core_with_persist(persist)?;
 
     core.cycle_play_mode(mineral_stats::Actor::User); // Sequential → Shuffle
     let queue = vec![song("a"), song("b"), song("c")];
-    core.replace_queue(queue, 0, mineral_stats::QueueContext::Unknown)?;
-    core.play_song(
-        &song("a"),
-        mineral_stats::PlayOrigin::Explicit,
-        mineral_stats::Actor::User,
-    );
-    // 组装快照并同步落盘(确定性,不依赖 spawn 顺序)。
-    let assembled = core.snapshot_session();
-    persist.session().save(&assembled).await?;
+    core.play_queue(queue, 0, mineral_stats::QueueContext::Unknown)?;
+    core.flush_session().await;
 
     let snap = core
         .load_session()
@@ -63,7 +53,7 @@ async fn restore_play_mode_sets_flag_without_shuffle_side_effects() -> color_eyr
 
     // 模拟上一次会话:Shuffle 模式落盘。
     core.cycle_play_mode(mineral_stats::Actor::User); // Sequential → Shuffle
-    persist.session().save(&core.snapshot_session()).await?;
+    core.flush_session().await;
 
     // 模拟下一次启动:新 core 读回会话,解析模式名并恢复。
     let fresh = core_with_persist(persist)?;
@@ -93,12 +83,12 @@ async fn periodic_save_skips_empty_state_preserving_last_session() -> color_eyre
     let persist = ServerStore::open(&dir.path().join("t.db")).await?;
     // 上次会话:真实队列同步落盘。
     let core = core_with_persist(persist.clone())?;
-    core.replace_queue(
+    core.play_queue(
         vec![song("a"), song("b")],
         0,
         mineral_stats::QueueContext::Unknown,
     )?;
-    persist.session().save(&core.snapshot_session()).await?;
+    core.flush_session().await;
 
     // 模拟新启动:空态 core,把节流窗口拨到已过期再触发周期检查。
     let fresh = core_with_persist(persist)?;
@@ -106,7 +96,7 @@ async fn periodic_save_skips_empty_state_preserving_last_session() -> color_eyre
         *fresh.inner.last_session_save.lock() = past;
     }
     fresh.check_session_save();
-    drain_spawned().await;
+    fresh.flush_session().await;
 
     let snap = fresh
         .load_session()
@@ -127,7 +117,7 @@ async fn batch_enqueue_saves_only_accepted_changes() -> color_eyre::Result<()> {
         vec![song("a"), song("b"), song("a")],
         mineral_stats::QueueContext::Unknown,
     ));
-    drain_spawned().await;
+    core.flush_session().await;
 
     let saved = core
         .load_session()
@@ -136,9 +126,7 @@ async fn batch_enqueue_saves_only_accepted_changes() -> color_eyre::Result<()> {
     assert_eq!(saved.queue, vec![song("a").id, song("b").id, song("a").id]);
 
     core.with_state(|st| {
-        st.queue = (0..crate::queue::QUEUE_CAP - 1)
-            .map(|i| song(&i.to_string()))
-            .collect();
+        st.queue = entries((0..crate::queue::QUEUE_CAP - 1).map(|i| song(&i.to_string())));
     });
     for enqueue in [
         crate::player::PlayerCore::queue_append,
@@ -155,7 +143,7 @@ async fn batch_enqueue_saves_only_accepted_changes() -> color_eyre::Result<()> {
             mineral_stats::QueueContext::Manual
         ));
     }
-    drain_spawned().await;
+    core.flush_session().await;
 
     let after = core
         .load_session()

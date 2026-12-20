@@ -2,6 +2,7 @@
 //!
 //! Lua 值只存在于 API 与回调边界；线程之间传递结构化音乐模型和回执。
 
+use mineral_common::revision::Revision;
 use mineral_model::{BitRate, PlaylistEntry, Song, SongId};
 use mineral_protocol::PlayMode;
 use tokio::sync::{mpsc, oneshot};
@@ -63,14 +64,17 @@ pub enum ScriptCmd {
         value: mineral_protocol::StoreValue,
     },
 
-    /// 读当前播放队列;结果以 [`ResolveValue::Songs`] 回投 `query`。
+    /// 读当前播放队列;结果以 [`ResolveValue::Queue`] 回投 `query`。
     QueueList {
         /// 结果回投句柄。
         query: QueryId,
     },
 
-    /// 整表重排队列。id 必须来自当前队列，出现次数不限；混入外来 id 则整体被拒。
+    /// 整表重排队列。只接受队列内的歌曲，允许重复。
     QueueSet {
+        /// 执行队列回调时读取的版本；独立命令没有读取快照。
+        queue_version: Option<Revision>,
+
         /// 新的队列顺序。
         ids: Vec<SongId>,
     },
@@ -150,8 +154,11 @@ pub enum ResolveValue {
     /// per-song 持久值(`store.get`)。
     Store(mineral_protocol::StoreValue),
 
-    /// 无 collection membership 的歌曲列表(`queue.list`)。
-    Songs(Vec<Song>),
+    /// `queue.list` 读取的歌曲和对应的队列版本。
+    Queue {
+        songs: Vec<Song>,
+        queue_version: Revision,
+    },
 
     /// 搜索流的一批歌曲，供 Lua next 的回调消费。
     SearchBatch {
@@ -294,6 +301,9 @@ pub(crate) enum ScriptMsg {
 
         /// 当前有序队列。
         queue: Vec<Song>,
+
+        /// 供变换回调中发出的 `queue.set` 核对快照。
+        queue_version: Revision,
 
         /// 在播条目的 0-based 下标。
         current: usize,

@@ -209,6 +209,7 @@ fn report_config_warnings(
 mod tests {
     use std::sync::Arc;
 
+    use mineral_common::revision::Revision;
     use mineral_script::{BeforeStreamCtx, HookDecision, HookMode, WatchdogConfig};
     use mineral_test::song;
     use parking_lot::Mutex;
@@ -336,7 +337,13 @@ mod tests {
         async fn transform(&self) -> color_eyre::Result<Vec<mineral_model::SongId>> {
             Ok(self
                 .sender
-                .queue_transform("pick".to_owned(), vec![song("a"), song("b")], 0, None)
+                .queue_transform(
+                    "pick".to_owned(),
+                    vec![song("a"), song("b")],
+                    Revision::default(),
+                    0,
+                    None,
+                )
                 .await??)
         }
     }

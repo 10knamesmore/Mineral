@@ -80,7 +80,9 @@ mineral.queue = {}
 ---@param on_songs fun(songs: mineral.Song[]|nil, err: string|nil): nil
 function mineral.queue.list(on_songs) end
 
---- 按 id 重排或删减现有队列,允许重复现有 id;外来 id 使整次重排被拒。
+--- 按 id 重排或删减队列。同一 id 按原出现次序匹配，多出的项成为独立副本。
+--- 外来 id 或超过 9999 项时整次拒绝。在 queue.list 或具名变换回调及其发起的
+--- 异步查询中调用时，如果队列已变更，daemon 会保留新队列。
 ---@param songs mineral.Song[]
 function mineral.queue.set(songs) end
 

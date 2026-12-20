@@ -15,6 +15,7 @@ use super::fixtures::{core_with_events, core_with_events_stats, test_core};
 use crate::client::ClientHandle;
 use crate::media_cache::MediaCache;
 use crate::player::PlayerCore;
+use crate::queue::songs;
 
 /// 造一个带 event hub 接收端的 core(配置宿主 / 属性下发断言用)。
 fn core_with_hub() -> color_eyre::Result<(
@@ -324,13 +325,12 @@ fn terminal_states_last_wins_and_fallback() {
 #[tokio::test]
 async fn queue_insert_next_and_append_keep_current() -> color_eyre::Result<()> {
     let core = test_core()?;
-    core.replace_queue(
+    core.play_queue(
         vec![song("a"), song("b")],
         0,
         mineral_stats::QueueContext::Unknown,
     )?;
     let version = core.with_state(|st| {
-        st.current_song = Some(song("a"));
         st.prefetch_vetoed = vec![1];
         st.queue_version
     });
@@ -348,7 +348,7 @@ async fn queue_insert_next_and_append_keep_current() -> color_eyre::Result<()> {
     ));
     core.with_state(|st| {
         assert_eq!(
-            st.queue,
+            st.queue_songs(),
             vec![
                 song("a"),
                 song("c"),
@@ -364,9 +364,12 @@ async fn queue_insert_next_and_append_keep_current() -> color_eyre::Result<()> {
         assert_eq!(st.current_song, Some(song("a")));
         assert_eq!(st.queue_version, version.next().next());
         assert_eq!(st.queue_context, mineral_stats::QueueContext::Unknown);
-        for id in ["c", "c2", "d", "d2"] {
+        for index in [1, 2, 3, 5, 6, 7] {
             assert_eq!(
-                st.context_overrides.get(&song(id).id.qualified()),
+                st.queue
+                    .get(index)
+                    .and_then(|entry| entry.take_context())
+                    .as_deref(),
                 Some(&mineral_stats::QueueContext::Manual)
             );
         }
@@ -382,17 +385,17 @@ async fn queue_insert_next_and_append_keep_current() -> color_eyre::Result<()> {
     ));
     core.with_state(|st| {
         assert_eq!(
-            st.queue.get(1..4),
+            st.queue_songs().get(1..4),
             Some([song("e"), song("e2"), song("e")].as_slice())
         );
         assert_eq!(
-            st.queue.get(st.queue.len() - 3..),
+            st.queue_songs().get(st.queue.len() - 3..),
             Some([song("f"), song("f2"), song("f")].as_slice())
         );
         assert_eq!(st.cursor, mineral_protocol::PlayCursor::InQueue(0));
         assert_eq!(st.current_song, Some(song("a")));
         assert_eq!(
-            st.original_queue,
+            st.original_queue.as_deref().map(songs),
             Some(vec![
                 song("a"),
                 song("e"),
@@ -414,7 +417,7 @@ async fn queue_insert_next_and_append_keep_current() -> color_eyre::Result<()> {
     core.set_play_mode(PlayMode::Sequential, mineral_stats::Actor::User);
     core.with_state(|st| {
         assert_eq!(
-            st.queue.get(1..4),
+            st.queue_songs().get(1..4),
             Some([song("e"), song("e2"), song("e")].as_slice())
         );
         assert_eq!(st.cursor, mineral_protocol::PlayCursor::InQueue(0));
@@ -450,11 +453,7 @@ async fn config_reapply_hot_swaps_stats_level() -> color_eyre::Result<()> {
     )]);
     assert!(!service_update(&mut events_rx)?.play_counts.enabled);
     let gated = song("gated");
-    core.play_song(
-        &gated,
-        mineral_stats::PlayOrigin::Explicit,
-        mineral_stats::Actor::User,
-    );
+    core.play_song(&gated);
     core.record_play_end(StatsFinishReason::Eof, 30_000);
     // 撤覆盖 → 回 base(full)→ 播 B 记。
     core.apply_config_overrides(vec![override_op("stats.level", None)]);
@@ -463,11 +462,7 @@ async fn config_reapply_hot_swaps_stats_level() -> color_eyre::Result<()> {
         matches!(enabled, mineral_protocol::Event::ServiceInfoChanged { info } if info.play_counts.enabled)
     );
     let kept = song("kept");
-    core.play_song(
-        &kept,
-        mineral_stats::PlayOrigin::Explicit,
-        mineral_stats::Actor::User,
-    );
+    core.play_song(&kept);
     core.record_play_end(StatsFinishReason::Eof, 60_000);
     // poll 到 B 落库(带超时)。
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);

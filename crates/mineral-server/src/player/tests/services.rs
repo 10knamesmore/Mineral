@@ -95,11 +95,10 @@ async fn service_names_dispatch_stably_across_reload_and_disappear_on_detach()
             info: core.service_info()
         }
     );
-    core.replace_queue(
+    assert!(core.queue_append(
         vec![song("a"), song("b")],
-        0,
         mineral_stats::QueueContext::Unknown,
-    )?;
+    ));
     assert_eq!(
         client
             .queue_edit_async(QueueOp::ApplyTransform {
@@ -112,7 +111,7 @@ async fn service_names_dispatch_stably_across_reload_and_disappear_on_detach()
         }
     );
     assert_eq!(
-        core.with_state(|state| state.queue.clone()),
+        core.with_state(|state| state.queue_songs()),
         vec![song("b")]
     );
 

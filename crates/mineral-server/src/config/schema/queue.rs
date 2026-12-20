@@ -13,13 +13,13 @@ pub struct QueueConfig {
     transforms: Vec<QueueTransform>,
 }
 
-/// 队列变换；函数报错或超时不改队列
+/// 队列变换；函数报错、超时或执行期间队列已变更时，丢弃变换结果
 #[config_section]
 #[lua_optional_by_serde]
 #[lua_extra_field(
     "transform",
     "fun(queue: mineral.Song[], ctx: mineral.QueueCtx): mineral.Song[]",
-    "变换函数,收有序队列与位置上下文,返回新的有序队列"
+    "返回至多 9999 项，只能使用原队列的歌曲 ID。同一 ID 依次匹配原条目，超出原次数时创建副本"
 )]
 pub struct QueueTransform {
     /// 唯一的人类可读名称，同时作为操作标识与菜单名称

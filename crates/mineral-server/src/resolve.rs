@@ -10,9 +10,11 @@
 //! 同样可见。路径不含 SongId,因此相同 source、quality、album 与清洗后 title 的歌曲会命中
 //! 同一个文件;下载侧也按该路径是否存在执行幂等跳过。
 
+use std::fs::File;
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
-use lofty::file::AudioFile;
+use lofty::file::{AudioFile, FileType};
 use lofty::probe::Probe;
 use mineral_model::{AudioFormat, BitRate, PlaybackMediaInfo, Song, SourceKind};
 use mineral_playback::DirectMedia;
@@ -139,70 +141,21 @@ pub(crate) fn local_media(song: &Song, path: &Path) -> DirectMedia {
     DirectMedia::local(info, path.to_path_buf())
 }
 
-/// 按**文件内容**(经 lofty)读出 `(格式, 码率kbps)`——全程不碰扩展名。
-///
-/// 先用 [`detect_file_type`] 按 magic bytes 判容器类型,再以该类型解析属性取 bitrate 与位深。
-/// 任一步失败回退 `(None, None, None)`。
-///
-/// # Params:
-///   - `path`: 本地文件绝对路径
-///
-/// # Return:
-///   `(格式, 码率kbps, 位深bit)`;识别失败各项为 `None`。
+/// 同一个 Probe 先跳过可能的 ID3 标签识别容器，再读码率和位深。
+/// 用 reader 构造，避免识别失败时回退到缓存文件扩展名。
 fn probe_format_props(path: &Path) -> (Option<AudioFormat>, Option<u32>, Option<u8>) {
-    let Some(ft) = detect_file_type(path) else {
+    let Ok(file) = File::open(path) else {
         return (None, None, None);
     };
-    let (kbps, bit_depth) = read_audio_props(path, ft);
-    (file_type_to_format(ft), kbps, bit_depth)
-}
-
-/// 按**文件内容**判容器类型,走 lofty 的 [`Probe`](先读 ID3 标签再认底层帧)。
-///
-/// 两个关键选择:
-///
-/// - **不用** [`lofty::file::FileType::from_buffer`]:它一旦见到 `ID3` 前缀就返回 `None`
-///   (无论给多少字节),而 NetEase exhigh 等 FFmpeg 转码的 mp3 恰是「ID3 标签 + MPEG 帧」结构,
-///   会被它整片漏判。[`Probe::guess_file_type`] 会跳过标签再认帧,带标签的文件也判得对。
-/// - 走 [`Probe::new`](reader)而非 [`Probe::open`](path):后者在内容认不出时**回退文件扩展名**,
-///   违背「只认内容、不信扩展名」(缓存文件名本就按 format 推,信扩展名会循环依赖);前者无路径、
-///   纯按内容判,认不出即 `None`。
-///
-/// # Params:
-///   - `path`: 本地文件绝对路径
-///
-/// # Return:
-///   识别出的类型,打开 / 读取 / 识别失败为 `None`。
-fn detect_file_type(path: &Path) -> Option<lofty::file::FileType> {
-    let file = std::fs::File::open(path).ok()?;
-    Probe::new(std::io::BufReader::new(file))
-        .guess_file_type()
-        .ok()?
-        .file_type()
-}
-
-/// 以**已知类型**(不经扩展名猜测)一次解析出音频 `(码率kbps, 位深bit)`。
-///
-/// 单次 lofty `read()` 同时取两者:位深仅无损容器(FLAC / WAV / APE 等)有值,有损为 `None`。
-///
-/// # Params:
-///   - `path`: 本地文件绝对路径
-///   - `ft`: 已由内容判出的容器类型
-///
-/// # Return:
-///   `(码率kbps, 位深bit)`;各自解析失败 / lofty 未提供为 `None`。
-fn read_audio_props(path: &Path, ft: lofty::file::FileType) -> (Option<u32>, Option<u8>) {
-    let Ok(file) = std::fs::File::open(path) else {
-        return (None, None);
+    let Ok(probe) = Probe::new(BufReader::new(file)).guess_file_type() else {
+        return (None, None, None);
     };
-    let Ok(tagged) = Probe::new(std::io::BufReader::new(file))
-        .set_file_type(ft)
-        .read()
-    else {
-        return (None, None);
+    let format = probe.file_type().and_then(file_type_to_format);
+    let Ok(tagged) = probe.read() else {
+        return (format, None, None);
     };
     let props = tagged.properties();
-    (props.audio_bitrate(), props.bit_depth())
+    (format, props.audio_bitrate(), props.bit_depth())
 }
 
 /// 「文件大小 / 时长」估算码率(bps),作 lofty 取不到 bitrate 时的兜底。
@@ -228,8 +181,7 @@ fn est_bitrate_bps(size: Option<u64>, duration_ms: Option<u64>) -> Option<u32> {
 ///
 /// # Return:
 ///   对应的 [`AudioFormat`];未覆盖类型 `None`。
-fn file_type_to_format(ft: lofty::file::FileType) -> Option<AudioFormat> {
-    use lofty::file::FileType;
+fn file_type_to_format(ft: FileType) -> Option<AudioFormat> {
     match ft {
         FileType::Mpeg => Some(AudioFormat::Mp3),
         FileType::Flac => Some(AudioFormat::Flac),

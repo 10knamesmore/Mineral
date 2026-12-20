@@ -15,7 +15,7 @@ pub(crate) enum Advance {
     /// 引擎已无缝轮转(仍在出声)且有已预排曲:扶正记账,不重播。
     Adopt,
 
-    /// 曲终但未无缝(队尾静音 / 未预排):走 `play_song` 兜底(有间隙)。
+    /// 曲终但未无缝(队尾静音 / 未预排):重新起播下一首。
     Fallback,
 }
 
@@ -57,15 +57,13 @@ pub(crate) fn adopt_queued(st: &mut State) -> Option<SongId> {
     if let Some(current) = st.current_slot.take() {
         current.cancel();
     }
-    // 游标此刻仍指旧当前曲(或其接续点);预排曲就是当时 next_index 算出的那一首(队列一变
-    // 即作废预排),故按下标推进,**不**按 queued.song 身份 first-match——重复曲会把下标
-    // 吸附到首个副本。轮转到队列内的曲即离开悬空态。
+    // 编辑只在接续条目未变时保留预排。重新计算它的位置即可，重复歌曲也不会跳回首个副本。
     if let Some(idx) = next_index(st) {
         st.cursor = PlayCursor::InQueue(idx);
     }
     // 无缝接续也是一次「下一首」推进:落账进入档位,与 [`crate::queue::advance_next`]
     // 同一条语义(client 全屏切歌转场据此定向)。
-    st.advance = Some((queued.song.id.clone(), AdvanceKind::Next));
+    st.advance = Some(AdvanceKind::Next);
     st.current_song = Some(queued.song);
     st.current_slot = Some(slot);
     st.media_info = Some(queued.media_info);
@@ -88,6 +86,7 @@ mod tests {
     use super::{Advance, adopt_queued, decide_advance};
     use crate::gapless::Queued;
     use crate::playback_instance::PlaybackSlot;
+    use crate::queue::entries;
     use crate::state::State;
 
     /// decide_advance:无曲终 → None;无缝(仍出声 + 有预排)→ Adopt;否则 → Fallback。
@@ -127,7 +126,7 @@ mod tests {
     #[test]
     fn adopt_rotates_queued_into_current() {
         let mut st = State::empty();
-        st.queue = vec![song("a"), song("b")];
+        st.queue = entries([song("a"), song("b")]);
         st.cursor = PlayCursor::InQueue(0);
         st.current_song = Some(song("a"));
         st.current_slot = Some(PlaybackSlot::new(song("a").id));
@@ -160,7 +159,7 @@ mod tests {
         assert_eq!(st.play_origin, Some(PlaybackOrigin::Remote));
         assert_eq!(
             st.advance,
-            Some((song("b").id, AdvanceKind::Next)),
+            Some(AdvanceKind::Next),
             "无缝接续也是一次下一首推进(client 转场据此定向)"
         );
         assert!(!st.prefetch.is_armed(), "armed prefetch 应被取走");

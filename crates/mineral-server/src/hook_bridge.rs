@@ -8,7 +8,10 @@ use mineral_script::{
     BeforeDownloadCtx, BeforeStreamCtx, HookDecision, HookMode, RewriteSpec, ScriptSender,
 };
 
+use crate::playback_instance::PlaybackSlot;
 use crate::player::PlayerCore;
+use crate::queue::next_index;
+use crate::state::State;
 
 /// Playability presented to the before-stream hook.
 pub(crate) enum StreamAvailability<'a> {
@@ -192,23 +195,31 @@ pub(crate) fn rewrite_prepared(
     Some(DirectPreparedPlayback::boxed(media))
 }
 
-/// Applies a hook Skip decision after the caller has revalidated instance ownership.
+/// Check instance ownership and apply Skip under the same state lock.
 ///
 /// # Params:
 ///   - `player`: Playback owner.
-///   - `song_id`: Skipped song identity.
+///   - `slot`: Playback attempt the hook examined.
 ///   - `mode`: Immediate or prefetch commit point.
 ///   - `reason`: Human-readable script reason.
-pub(crate) fn apply_skip(player: &PlayerCore, song_id: &SongId, mode: HookMode, reason: &str) {
+pub(crate) fn apply_skip(player: &PlayerCore, slot: &PlaybackSlot, mode: HookMode, reason: &str) {
+    let mut st = player.inner.state.lock();
+    let active = match mode {
+        HookMode::Immediate => st.current_slot.as_ref(),
+        HookMode::Prefetch => st.prefetch.slot(),
+    };
+    if !active.is_some_and(|active| active.matches(slot.instance_id, &slot.song_id)) {
+        return;
+    }
     match mode {
         HookMode::Immediate => {
             player.notify().toast(
                 mineral_protocol::ToastKind::Warn,
                 format!("脚本跳过播放:{reason}"),
             );
-            player.next_song(mineral_stats::Actor::Script);
+            player.skip_to_next(&mut st, mineral_stats::Actor::Script);
         }
-        HookMode::Prefetch => veto_prefetch(player, song_id, reason),
+        HookMode::Prefetch => veto_prefetch(player, &mut st, &slot.song_id, reason),
     }
 }
 
@@ -255,18 +266,11 @@ fn record_hook_fire(player: &PlayerCore, song: &SongId, mode: HookMode, decision
 }
 
 /// Vetoes the still-pending next queue occurrence and cancels its slot.
-fn veto_prefetch(player: &PlayerCore, song_id: &SongId, reason: &str) {
-    player.with_state(|state| {
-        if let Some(index) = crate::queue::next_index(state)
-            && state
-                .queue
-                .get(index)
-                .is_some_and(|song| song.id == *song_id)
-        {
-            state.prefetch_vetoed.push(index);
-        }
-        drop(state.prefetch.invalidate());
-    });
+fn veto_prefetch(player: &PlayerCore, state: &mut State, song_id: &SongId, reason: &str) {
+    if let Some(index) = next_index(state) {
+        state.prefetch_vetoed.push(index);
+    }
+    drop(state.prefetch.invalidate());
     crate::gapless::record_prefetch(
         player,
         song_id.clone(),

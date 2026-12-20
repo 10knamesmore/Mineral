@@ -1,8 +1,14 @@
 //! 队列结构编辑:删除 / 重排 / 批量清理 / 整表重排 / 撤销。
 
-use mineral_model::SongId;
-use mineral_protocol::{PlayCursor, QueueAnchor, QueueEditOutcome, QueueOp, QueuePos};
+use std::collections::VecDeque;
+use std::mem;
+use std::sync::Arc;
 
+use mineral_model::SongId;
+use mineral_protocol::{PlayCursor, QueueEditOutcome, QueueOp, QueuePos};
+use rustc_hash::FxHashMap;
+
+use super::{Entry, QUEUE_CAP, Queue};
 use crate::state::{QueueSnapshot, State};
 
 /// 执行一次队列编辑。
@@ -17,64 +23,48 @@ use crate::state::{QueueSnapshot, State};
 /// # Return:
 ///   本次编辑的结果。
 pub(crate) fn apply(st: &mut State, op: &QueueOp) -> QueueEditOutcome {
-    if matches!(op, QueueOp::Undo) {
-        return undo(st);
-    }
-    // 每个操作都表达成「保留哪些原下标、以什么顺序」。游标跟随由此自动落地:重排后当前曲
-    // 的新位置 = 它的原下标在这个序列里的位置,不必逐 op 手算。
-    let Some(order) = plan(st, op) else {
-        return QueueEditOutcome::Stale;
+    let at = match op {
+        QueueOp::Undo => return undo(st),
+        QueueOp::ApplyTransform { .. } => return QueueEditOutcome::NoOp,
+        QueueOp::Remove(at)
+        | QueueOp::Move { at, .. }
+        | QueueOp::ClearAbove(at)
+        | QueueOp::ClearBelow(at) => at,
     };
-    commit(st, &order)
-}
-
-/// 把一个操作翻译成保留下来的原下标序列。定位过期返回 `None`。
-fn plan(st: &State, op: &QueueOp) -> Option<Vec<usize>> {
-    let len = st.queue.len();
-    let identity = || (0..len).collect::<Vec<_>>();
-    match op {
-        QueueOp::Remove(at) => {
-            let target = resolve(st, at)?;
-            Some((0..len).filter(|&i| i != target).collect())
-        }
-        QueueOp::Move { at, to } => {
-            let target = resolve(st, at)?;
-            let mut order = identity();
-            let dest = destination(st, target, *to)?;
-            order.remove(target);
-            order.insert(dest.min(order.len()), target);
-            Some(order)
-        }
-        QueueOp::ClearAbove(at) => {
-            let target = resolve(st, at)?;
-            Some((target..len).collect())
-        }
-        QueueOp::ClearBelow(at) => {
-            let target = resolve(st, at)?;
-            Some((0..=target).collect())
-        }
-        // 变换要跨线程跑脚本,新序由调用方经 apply_order 落地。
-        QueueOp::ApplyTransform { .. } | QueueOp::Undo => Some(identity()),
-    }
-}
-
-/// 校验定位并取出下标:下标处不是所报的那首歌即判定 client 视图已过期。
-fn resolve(st: &State, at: &QueueAnchor) -> Option<usize> {
-    st.queue
+    if st
+        .queue
         .get(at.index)
-        .filter(|s| s.id == at.song_id)
-        .map(|_| at.index)
+        .is_none_or(|entry| entry.song.id != at.song_id)
+    {
+        return QueueEditOutcome::Stale;
+    }
+    let mut queue = st.queue.clone();
+    match op {
+        QueueOp::Remove(_) => {
+            queue.remove(at.index);
+        }
+        QueueOp::Move { to, .. } => {
+            let entry = queue.remove(at.index);
+            queue.insert(destination(st, at.index, *to), entry);
+        }
+        QueueOp::ClearAbove(_) => {
+            queue.drain(..at.index);
+        }
+        QueueOp::ClearBelow(_) => queue.truncate(at.index + 1),
+        QueueOp::Undo | QueueOp::ApplyTransform { .. } => return QueueEditOutcome::NoOp,
+    }
+    commit(st, queue, Vec::new())
 }
 
 /// 重排的目标下标。端点不环绕:首项上移 / 末项下移返回原位(commit 据此判 NoOp)。
 ///
-/// 返回值语义统一为「plan 里 `order.remove(target)` **之后**的插入位」:Up/Down/Top/Bottom
+/// 返回值语义统一为「`remove(target)` **之后**的插入位」:Up/Down/Top/Bottom
 /// 本就落在这个空间,直接返回。AfterCurrent 例外——`after_current_pos` 给的是**原始下标
 /// 空间**的绝对点(`cur+1`),当被移动项在它之前(`target < 绝对点`)时,remove 会把绝对点
 /// 之后的下标全左移一位,插入位要跟着 −1,否则「紧随当前曲」会落到再后一格、中间空一格。
-fn destination(st: &State, target: usize, to: QueuePos) -> Option<usize> {
-    let last = st.queue.len().checked_sub(1)?;
-    Some(match to {
+fn destination(st: &State, target: usize, to: QueuePos) -> usize {
+    let last = st.queue.len() - 1;
+    match to {
         QueuePos::Up => target.saturating_sub(1),
         QueuePos::Down => (target + 1).min(last),
         QueuePos::Top => 0,
@@ -83,77 +73,60 @@ fn destination(st: &State, target: usize, to: QueuePos) -> Option<usize> {
             let abs = super::nav::after_current_pos(st);
             if target < abs { abs - 1 } else { abs }
         }
-    })
+    }
 }
 
-/// 落地一个原下标序列:重建队列、跟随游标、同步原序、记撤销快照、推版本。
-fn commit(st: &mut State, order: &[usize]) -> QueueEditOutcome {
-    if order.len() == st.queue.len() && order.iter().enumerate().all(|(at, &i)| at == i) {
+fn commit(st: &mut State, queue: Queue, copies: Queue) -> QueueEditOutcome {
+    if queue.len() == st.queue.len() && queue.iter().zip(&st.queue).all(|(a, b)| Arc::ptr_eq(a, b))
+    {
         return QueueEditOutcome::NoOp;
     }
-    let before = snapshot(st);
-    let rebuilt = order
-        .iter()
-        .filter_map(|&i| st.queue.get(i).cloned())
-        .collect::<Vec<_>>();
-    st.cursor = follow_cursor(st.cursor, order, rebuilt.len());
-    st.queue = rebuilt;
-    sync_original(st);
+    let positions = positions(&queue);
+    let before = QueueSnapshot {
+        cursor: st.cursor,
+        queue: mem::replace(&mut st.queue, queue),
+        original_queue: st.original_queue.clone(),
+    };
+    st.cursor = follow_cursor(&before.queue, st.cursor, &positions);
     st.queue_undo = Some(before);
+    // 洗牌视图内的移动不改变原序；删除同步到原序，脚本新增的副本接在原序末尾。
+    if let Some(original) = &mut st.original_queue {
+        original.retain(|entry| positions.contains_key(&Arc::as_ptr(entry)));
+        original.extend(copies);
+    }
     st.bump_queue();
     QueueEditOutcome::Applied {
         queue_version: st.queue_version,
     }
 }
 
-/// 重排后游标的落点。
-///
-/// 当前曲若仍在保留序列里就跟着它走;被删掉则转悬空,接续点取「原下标之后第一个仍留存的
-/// 条目」的新位置——没有这样的条目就落新队列长度,即播完即停。
-fn follow_cursor(cursor: PlayCursor, order: &[usize], new_len: usize) -> PlayCursor {
-    let survivor_after = |from: usize| {
-        order
-            .iter()
-            .enumerate()
-            .filter(|&(_, &original)| original >= from)
-            .min_by_key(|&(_, &original)| original)
-            .map_or(new_len, |(at, _)| at)
-    };
-    match cursor {
-        PlayCursor::InQueue(cur) => order.iter().position(|&i| i == cur).map_or(
-            PlayCursor::Detached {
-                resume_at: survivor_after(cur + 1),
-            },
-            PlayCursor::InQueue,
-        ),
-        PlayCursor::Detached { resume_at } => PlayCursor::Detached {
-            resume_at: survivor_after(resume_at),
-        },
-    }
-}
-
-/// 同步 shuffle 原序:摘掉新队列里已彻底不存在的歌。
-///
-/// 只同步删除,**不**同步重排与复制——原序快照的职责只是「退出 shuffle 时还原原始顺序」,
-/// 它需要保证不复活已删的歌;把洗牌视图内的手动重排回写进去,反倒让这份快照失去意义。
-fn sync_original(st: &mut State) {
-    let Some(orig) = st.original_queue.as_mut() else {
-        return;
-    };
-    let live = st
-        .queue
+/// 两份队列仍持有条目，只在编辑期间用 Arc 地址索引新位置。
+fn positions(queue: &[Arc<Entry>]) -> FxHashMap<*const Entry, usize> {
+    queue
         .iter()
-        .map(|s| s.id.clone())
-        .collect::<rustc_hash::FxHashSet<_>>();
-    orig.retain(|s| live.contains(&s.id));
+        .enumerate()
+        .map(|(at, entry)| (Arc::as_ptr(entry), at))
+        .collect()
 }
 
-/// 拍一张编辑前的队列全貌。
-fn snapshot(st: &State) -> QueueSnapshot {
-    QueueSnapshot {
-        queue: st.queue.clone(),
-        original_queue: st.original_queue.clone(),
-        cursor: st.cursor,
+/// 当前条目被删时保持播放，从原顺序中仍然存活的第一个后继接续。
+fn follow_cursor(
+    old: &[Arc<Entry>],
+    cursor: PlayCursor,
+    positions: &FxHashMap<*const Entry, usize>,
+) -> PlayCursor {
+    let locate = |entry: &Arc<Entry>| positions.get(&Arc::as_ptr(entry)).copied();
+    if let PlayCursor::InQueue(at) = cursor
+        && let Some(index) = old.get(at).and_then(locate)
+    {
+        return PlayCursor::InQueue(index);
+    }
+    PlayCursor::Detached {
+        resume_at: old
+            .iter()
+            .skip(cursor.anchor())
+            .find_map(locate)
+            .unwrap_or(positions.len()),
     }
 }
 
@@ -162,9 +135,14 @@ fn undo(st: &mut State) -> QueueEditOutcome {
     let Some(before) = st.queue_undo.take() else {
         return QueueEditOutcome::NoOp;
     };
+    // 编辑后若已经切歌，跟随当前条目。仍在悬空播放时，恢复删除前的接续关系。
+    st.cursor = if st.cursor.is_attached() {
+        follow_cursor(&st.queue, st.cursor, &positions(&before.queue))
+    } else {
+        before.cursor
+    };
     st.queue = before.queue;
     st.original_queue = before.original_queue;
-    st.cursor = before.cursor;
     st.bump_queue();
     QueueEditOutcome::Applied {
         queue_version: st.queue_version,
@@ -180,11 +158,21 @@ fn undo(st: &mut State) -> QueueEditOutcome {
 /// # Return:
 ///   本次编辑的结果;含未知 id 时整体拒绝,返回 [`QueueEditOutcome::Stale`]。
 pub(crate) fn apply_order(st: &mut State, ids: &[SongId]) -> QueueEditOutcome {
-    // 只认 id、从原队列取回权威实体:脚本手里的 song 表是有损投影(艺人 / 专辑只有名字),
-    // 让它直接构造 Song 会造出半残实体。同一 id 出现多次即复制该条目,零额外成本。
-    let mut order = Vec::with_capacity(ids.len());
+    if ids.len() > QUEUE_CAP {
+        return QueueEditOutcome::Stale;
+    }
+    // Lua 只传回歌曲 ID。同曲按出现次序取回完整条目，超出原有次数才创建副本。
+    let mut occurrences = FxHashMap::default();
+    for entry in &st.queue {
+        let (_, remaining) = occurrences
+            .entry(&entry.song.id)
+            .or_insert_with(|| (entry, VecDeque::new()));
+        remaining.push_back(entry);
+    }
+    let mut queue = Vec::with_capacity(ids.len());
+    let mut copies = Vec::new();
     for id in ids {
-        let Some(at) = st.queue.iter().position(|s| s.id == *id) else {
+        let Some((first, remaining)) = occurrences.get_mut(id) else {
             mineral_log::warn!(
                 target: "player",
                 id = id.qualified(),
@@ -192,9 +180,15 @@ pub(crate) fn apply_order(st: &mut State, ids: &[SongId]) -> QueueEditOutcome {
             );
             return QueueEditOutcome::Stale;
         };
-        order.push(at);
+        if let Some(entry) = remaining.pop_front() {
+            queue.push(entry.clone());
+        } else {
+            let copy = first.duplicate();
+            copies.push(copy.clone());
+            queue.push(copy);
+        }
     }
-    commit(st, &order)
+    commit(st, queue, copies)
 }
 
 #[cfg(test)]
@@ -206,20 +200,21 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use super::{apply, apply_order};
+    use crate::queue::entries;
     use crate::state::State;
 
     /// 造队列 a/b/c/d,当前曲附着在 `sel`。
     fn state(sel: usize) -> State {
         let mut st = State::empty();
-        st.queue = vec![song("a"), song("b"), song("c"), song("d")];
+        st.queue = entries([song("a"), song("b"), song("c"), song("d")]);
         st.cursor = PlayCursor::InQueue(sel);
-        st.current_song = st.queue.get(sel).cloned();
+        st.current_song = st.current_entry().map(|entry| entry.song.clone());
         st
     }
 
     /// 取队列各歌 id(原序)。
     fn ids(st: &State) -> Vec<&str> {
-        st.queue.iter().map(|s| s.id.as_str()).collect()
+        st.queue.iter().map(|s| s.song.id.as_str()).collect()
     }
 
     /// 造一个指向 `index` 处那首歌的定位。
@@ -227,7 +222,7 @@ mod tests {
         let id = st
             .queue
             .get(index)
-            .map(|s| s.id.clone())
+            .map(|s| s.song.id.clone())
             .unwrap_or_else(|| song("missing").id);
         QueueAnchor::new(index, id)
     }
@@ -535,10 +530,12 @@ mod tests {
     fn removal_syncs_original_queue() {
         let mut st = state(0);
         st.play_mode = PlayMode::Shuffle;
-        st.queue = vec![song("c"), song("a"), song("d"), song("b")];
+        st.original_queue = Some(st.queue.clone());
+        st.queue.swap(0, 2);
+        st.queue.swap(1, 2);
+        st.queue.swap(2, 3);
         st.cursor = PlayCursor::InQueue(0);
         st.current_song = Some(song("c"));
-        st.original_queue = Some(vec![song("a"), song("b"), song("c"), song("d")]);
 
         let at = anchor(&st, 3); // 洗牌视图里的 b
         assert_eq!(
@@ -550,7 +547,7 @@ mod tests {
         assert_eq!(
             st.original_queue
                 .as_ref()
-                .map(|q| q.iter().map(|s| s.id.as_str()).collect::<Vec<_>>()),
+                .map(|q| q.iter().map(|s| s.song.id.as_str()).collect::<Vec<_>>()),
             Some(vec!["a", "c", "d"]),
             "b 应一并从原序里摘掉"
         );
@@ -561,10 +558,12 @@ mod tests {
     fn reorder_does_not_pollute_original_queue() {
         let mut st = state(0);
         st.play_mode = PlayMode::Shuffle;
-        st.queue = vec![song("c"), song("a"), song("d"), song("b")];
+        st.original_queue = Some(st.queue.clone());
+        st.queue.swap(0, 2);
+        st.queue.swap(1, 2);
+        st.queue.swap(2, 3);
         st.cursor = PlayCursor::InQueue(0);
         st.current_song = Some(song("c"));
-        st.original_queue = Some(vec![song("a"), song("b"), song("c"), song("d")]);
 
         let at = anchor(&st, 3);
         assert_eq!(
@@ -582,7 +581,7 @@ mod tests {
         assert_eq!(
             st.original_queue
                 .as_ref()
-                .map(|q| q.iter().map(|s| s.id.as_str()).collect::<Vec<_>>()),
+                .map(|q| q.iter().map(|s| s.song.id.as_str()).collect::<Vec<_>>()),
             Some(vec!["a", "b", "c", "d"]),
             "原序不受洗牌视图内重排影响"
         );
@@ -630,7 +629,7 @@ mod tests {
     #[test]
     fn apply_order_identity_is_noop() {
         let mut st = state(0);
-        let order: Vec<_> = st.queue.iter().map(|s| s.id.clone()).collect();
+        let order: Vec<_> = st.queue.iter().map(|s| s.song.id.clone()).collect();
         assert_eq!(apply_order(&mut st, &order), QueueEditOutcome::NoOp);
     }
 }

@@ -173,6 +173,7 @@ impl Server {
         if let Err(error) = self.player.shutdown_downloads().await {
             mineral_log::error!(target: "download", error = mineral_log::chain(&error), "download manager exited without confirming writer shutdown");
         }
+        self.player.flush_session().await;
         drop(self);
     }
 

@@ -15,6 +15,7 @@ use super::waiting::wait_until;
 use crate::media_cache::MediaCache;
 use crate::playback_instance::PlaybackSlot;
 use crate::player::PlayerCore;
+use crate::queue::entries;
 
 /// 把一首真实 WAV 写入歌曲元数据派生的下载路径。
 fn put_wav_download(root: &Path, s: &Song) -> color_eyre::Result<()> {
@@ -46,11 +47,7 @@ async fn wait_envelope(core: &PlayerCore) -> color_eyre::Result<(SongId, Envelop
 
 /// Starts explicit playback through the production song entry point.
 fn play(core: &PlayerCore, target: &Song) {
-    core.play_song(
-        target,
-        mineral_stats::PlayOrigin::Explicit,
-        mineral_stats::Actor::User,
-    );
+    core.play_song(target);
 }
 
 /// Builds the expected envelope for a silent replacement using configured point count.
@@ -76,11 +73,7 @@ async fn local_hit_computes_and_pushes_envelope() -> color_eyre::Result<()> {
         &root,
     )?;
 
-    core.play_song(
-        &s,
-        mineral_stats::PlayOrigin::Explicit,
-        mineral_stats::Actor::User,
-    );
+    core.play_song(&s);
     let (id, envelope) = wait_envelope(&core).await?;
     assert_eq!(id, s.id);
     assert_eq!(
@@ -127,11 +120,7 @@ async fn db_hit_pushes_cached_envelope_without_recompute() -> color_eyre::Result
         &root,
     )?;
 
-    core.play_song(
-        &s,
-        mineral_stats::PlayOrigin::Explicit,
-        mineral_stats::Actor::User,
-    );
+    core.play_song(&s);
     let (id, envelope) = wait_envelope(&core).await?;
     assert_eq!(id, s.id);
     assert_eq!(envelope, fingerprint, "db 命中应直推缓存数据,不重算");
@@ -354,7 +343,7 @@ async fn prefetched_replacement_envelope_follows_gapless_instance() -> color_eyr
         .ok_or_else(|| color_eyre::eyre::eyre!("missing original slot"))?;
     let next_slot = PlaybackSlot::new(target.id.clone());
     core.with_state(|state| {
-        state.queue = vec![target.clone(), target.clone()];
+        state.queue = entries([target.clone(), target.clone()]);
         state.cursor = mineral_protocol::PlayCursor::InQueue(0);
         state.prefetch.replace_opening(next_slot.clone());
     });

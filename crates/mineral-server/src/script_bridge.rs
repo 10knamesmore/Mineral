@@ -370,30 +370,12 @@ fn apply_cmd(player: &PlayerCore, cmd: ScriptCmd) {
         }
         ScriptCmd::SetVolume(pct) => player.set_playback_volume(pct, mineral_stats::Actor::Script),
         ScriptCmd::SetMode(mode) => player.set_play_mode(mode, mineral_stats::Actor::Script),
-        ScriptCmd::Play(id) => {
-            let song = player.with_state(|st| st.queue.iter().find(|s| s.id == id).cloned());
-            match song {
-                Some(song) => {
-                    // 直接改播:先结算被顶掉的在播曲(与 client PlaySong 同规矩)。
-                    player.settle_interrupted();
-                    player.play_song(
-                        &song,
-                        mineral_stats::PlayOrigin::Script,
-                        mineral_stats::Actor::Script,
-                    );
-                }
-                // Play 只解析当前队列中的完整 Song;队列外 id 不拉详情并明确告警。
-                None => mineral_log::warn!(
-                    target: "script",
-                    song_id = id.qualified(),
-                    "play: 不在当前队列,忽略"
-                ),
-            }
-        }
+        ScriptCmd::Play(id) => player.play_script_song(&id),
         ScriptCmd::Download(id) => {
             let song = player.with_state(|st| {
                 st.queue
                     .iter()
+                    .map(|entry| &entry.song)
                     .find(|s| s.id == id)
                     .or(st.current_song.as_ref())
                     .filter(|s| s.id == id)
@@ -412,13 +394,16 @@ fn apply_cmd(player: &PlayerCore, cmd: ScriptCmd) {
         }
         ScriptCmd::QueueList { query } => {
             // 内存快照,同步取;经 resolve 回投保持与其他查询一致的回调路径。
-            let songs = player.with_state(|st| st.queue.clone());
-            resolve_ok(player, query, ResolveValue::Songs(songs));
+            let snapshot = player.with_state(|st| ResolveValue::Queue {
+                songs: st.queue_songs(),
+                queue_version: st.queue_version,
+            });
+            resolve_ok(player, query, snapshot);
         }
-        ScriptCmd::QueueSet { ids } => {
+        ScriptCmd::QueueSet { ids, queue_version } => {
             let before = player.with_state(|st| st.queue.len());
             if matches!(
-                player.queue_reorder(&ids),
+                player.queue_reorder(queue_version, &ids),
                 mineral_protocol::QueueEditOutcome::Applied { .. }
             ) {
                 let after = player.with_state(|st| st.queue.len());

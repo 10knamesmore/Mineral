@@ -9,14 +9,11 @@ use pretty_assertions::assert_eq;
 use super::fixtures::{core_with_script, core_with_script_playback, core_with_script_stats};
 use super::waiting::wait_until;
 use crate::player::PlayerCore;
+use crate::queue::entries;
 
 /// Starts an explicit test playback.
 fn play(core: &PlayerCore, target: &Song) {
-    core.play_song(
-        target,
-        mineral_stats::PlayOrigin::Explicit,
-        mineral_stats::Actor::User,
-    );
+    core.play_song(target);
 }
 
 /// A playable plan without direct media remains playable in the hook context.
@@ -107,7 +104,7 @@ async fn immediate_skip_advances_to_next() -> color_eyre::Result<()> {
             "#,
     )?;
     core.with_state(|state| {
-        state.queue = vec![song("a"), song("b")];
+        state.queue = entries([song("a"), song("b")]);
         state.cursor = mineral_protocol::PlayCursor::InQueue(0);
     });
     play(&core, &song("a"));
@@ -175,7 +172,7 @@ async fn prefetch_continue_arms_opened_media() -> color_eyre::Result<()> {
     let next = song("b");
     let slot = crate::playback_instance::PlaybackSlot::new(next.id.clone());
     core.with_state(|state| {
-        state.queue = vec![song("a"), next.clone()];
+        state.queue = entries([song("a"), next.clone()]);
         state.cursor = mineral_protocol::PlayCursor::InQueue(0);
         state.current_song = Some(song("a"));
         state.prefetch.replace_opening(slot.clone());
@@ -217,7 +214,7 @@ async fn prefetch_skip_vetoes_predicted_occurrence() -> color_eyre::Result<()> {
     let next = song("b");
     let slot = crate::playback_instance::PlaybackSlot::new(next.id.clone());
     core.with_state(|state| {
-        state.queue = vec![song("a"), next.clone(), song("c")];
+        state.queue = entries([song("a"), next.clone(), song("c")]);
         state.cursor = mineral_protocol::PlayCursor::InQueue(0);
         state.current_song = Some(song("a"));
         state.prefetch.replace_opening(slot.clone());
@@ -290,7 +287,7 @@ async fn prefetch_rewrite_records_rewritten_then_armed() -> color_eyre::Result<(
     let next = song("b");
     let slot = crate::playback_instance::PlaybackSlot::new(next.id.clone());
     core.with_state(|state| {
-        state.queue = vec![song("a"), next.clone()];
+        state.queue = entries([song("a"), next.clone()]);
         state.cursor = mineral_protocol::PlayCursor::InQueue(0);
         state.current_song = Some(song("a"));
         state.prefetch.replace_opening(slot.clone());

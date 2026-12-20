@@ -3,6 +3,7 @@
 //! 生命周期事件(曲终 / 下载完成)与属性变更都从这里出去 —— 业务代码只调
 //! [`Notifier`] 的具名方法,不直接摸 broadcast / channel。
 
+use mineral_common::revision::Revision;
 use mineral_model::Song;
 use mineral_protocol::{Event, FinishReason, PropName, PropValue, TextSpan};
 use mineral_script::ScriptSender;
@@ -142,16 +143,17 @@ impl PlayerCore {
     /// 停止播放并通知(`Stop` 是 best-effort:当前曲存在才发,不保证与
     /// audio 实际停止严格同步)。client 的 `stop` 与 MPRIS 的 Stop 都走这里。
     pub(crate) fn stop_playback(&self) {
-        let current = self.with_state(|st| st.current_song.clone());
+        let mut st = self.inner.state.lock();
         let position = self.inner.audio.snapshot().position_ms;
-        self.inner.audio.stop();
-        if let Some(song) = current {
-            self.inner.notify.track_finished(&song, FinishReason::Stop);
+        self.stop_audio(&mut st);
+        if let Some(song) = &st.current_song {
+            self.inner.notify.track_finished(song, FinishReason::Stop);
             // 立即结算被停的在播行，防止下次起播覆盖它。
             let listen = i64::try_from(position).unwrap_or(i64::MAX);
             self.inner
                 .stats
                 .play_ended(mineral_stats::FinishReason::Stop, listen);
+            st.bump_current();
         }
     }
 
@@ -170,6 +172,7 @@ impl PlayerCore {
     /// # Params:
     ///   - `name`: daemon 注册的稳定变换名称
     ///   - `queue`: 当前队列(有序)
+    ///   - `queue_version`: 该队列的版本
     ///   - `current`: 在播条目下标(0-based)
     ///   - `selected`: 光标下标(0-based),无则 `None`
     ///
@@ -179,6 +182,7 @@ impl PlayerCore {
         &self,
         name: String,
         queue: Vec<mineral_model::Song>,
+        queue_version: Revision,
         current: usize,
         selected: Option<usize>,
     ) -> Result<Vec<mineral_model::SongId>, ScriptError> {
@@ -189,7 +193,7 @@ impl PlayerCore {
             return Err(ScriptError::Disabled);
         }
         script
-            .queue_transform(name, queue, current, selected)
+            .queue_transform(name, queue, queue_version, current, selected)
             .await
             .map_err(|_recv| ScriptError::ThreadExited)?
             .map_err(ScriptError::Callback)

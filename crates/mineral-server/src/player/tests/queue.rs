@@ -1,7 +1,9 @@
 //! queue 导航 · shuffle · play_mode · version bump · skip 通知。
 
+use std::sync::Arc;
+
 use color_eyre::eyre::eyre;
-use mineral_model::{Lyrics, Song, SongId, SourceKind};
+use mineral_model::{Lyrics, SongId, SourceKind};
 use mineral_protocol::{AdvanceKind, Event, FinishReason, PlayCursor, PlayMode, PlayerVersions};
 use mineral_test::song;
 use pretty_assertions::assert_eq;
@@ -9,17 +11,17 @@ use pretty_assertions::assert_eq;
 use super::fixtures::test_core;
 use super::waiting::drain_spawned;
 use crate::queue::{
-    advance_next, advance_prev, apply_play_mode, enter_shuffle, exit_shuffle, next_in_queue,
-    prev_index,
+    Entry, advance_next, advance_prev, apply_play_mode, enter_shuffle, entries, exit_shuffle,
+    next_in_queue, prev_index, songs,
 };
 use crate::state::State;
 
 /// 造一个含队列的 State:queue=ids、游标附着在 sel、current=queue[sel]、mode。
 fn state_with(ids: &[&str], sel: usize, mode: PlayMode) -> State {
     let mut st = State::empty();
-    st.queue = ids.iter().map(|&i| song(i)).collect();
+    st.queue = entries(ids.iter().map(|&i| song(i)));
     st.cursor = PlayCursor::InQueue(sel);
-    st.current_song = st.queue.get(sel).cloned();
+    st.current_song = st.current_entry().map(|entry| entry.song.clone());
     st.play_mode = mode;
     st
 }
@@ -30,12 +32,12 @@ fn sel_of(st: &State) -> usize {
 }
 
 /// 取队列各歌 id(原序)。
-fn ids(songs: &[Song]) -> Vec<&str> {
-    songs.iter().map(|s| s.id.as_str()).collect()
+fn ids(songs: &[Arc<Entry>]) -> Vec<&str> {
+    songs.iter().map(|s| s.song.id.as_str()).collect()
 }
 
 /// 取队列各歌 id 并排序(用于「内容集合不变」断言,不看顺序)。
-fn ids_sorted(songs: &[Song]) -> Vec<&str> {
+fn ids_sorted(songs: &[Arc<Entry>]) -> Vec<&str> {
     let mut v = ids(songs);
     v.sort_unstable();
     v
@@ -124,7 +126,7 @@ fn out_of_bounds_sel_is_clamped() {
 fn enter_shuffle_keeps_all_and_pins_current() {
     let mut st = state_with(&["a", "b", "c", "d"], 2, PlayMode::Sequential); // current=c
     enter_shuffle(&mut st);
-    assert_eq!(st.queue.first().map(|s| s.id.as_str()), Some("c"));
+    assert_eq!(st.queue.first().map(|s| s.song.id.as_str()), Some("c"));
     assert_eq!(st.cursor, PlayCursor::InQueue(0));
     assert_eq!(ids_sorted(&st.queue), vec!["a", "b", "c", "d"]);
     assert_eq!(
@@ -146,10 +148,12 @@ fn enter_shuffle_empty_is_noop() {
 #[test]
 fn exit_shuffle_restores_order_and_relocates_sel() {
     let mut st = state_with(&["a", "b", "c", "d"], 0, PlayMode::Shuffle);
-    st.queue = vec![song("c"), song("a"), song("d"), song("b")];
+    st.original_queue = Some(st.queue.clone());
+    st.queue.swap(0, 2);
+    st.queue.swap(1, 2);
+    st.queue.swap(2, 3);
     st.cursor = PlayCursor::InQueue(0);
     st.current_song = Some(song("c"));
-    st.original_queue = Some(vec![song("a"), song("b"), song("c"), song("d")]);
     exit_shuffle(&mut st);
     assert_eq!(ids(&st.queue), vec!["a", "b", "c", "d"]);
     assert_eq!(st.cursor, PlayCursor::InQueue(2)); // c 在原序的下标
@@ -213,12 +217,12 @@ fn mode_change_without_queue_mutation_does_not_bump() {
     assert_eq!(st.queue_version, v0);
 }
 
-/// replace_queue(两种模式)必须推进 queue_version。
+/// 整队点播在两种模式下都推进一次 queue_version。
 #[tokio::test]
-async fn replace_queue_bumps_queue_version() -> color_eyre::Result<()> {
+async fn play_queue_bumps_queue_version() -> color_eyre::Result<()> {
     let core = test_core()?;
     let v0 = core.sync(PlayerVersions::default()).versions.queue;
-    core.replace_queue(
+    core.play_queue(
         vec![song("a"), song("b")],
         0,
         mineral_stats::QueueContext::Unknown,
@@ -227,12 +231,12 @@ async fn replace_queue_bumps_queue_version() -> color_eyre::Result<()> {
     assert_eq!(
         v1,
         Some(v0.ok_or_else(|| eyre!("缺少队列修订"))?.next()),
-        "顺序模式 replace_queue 应 bump"
+        "顺序模式 play_queue 应 bump"
     );
 
     core.set_play_mode(PlayMode::Shuffle, mineral_stats::Actor::User); // 进 Shuffle 本身也 bump 一次
     let v2 = core.sync(PlayerVersions::default()).versions.queue;
-    core.replace_queue(
+    core.play_queue(
         vec![song("c"), song("d")],
         0,
         mineral_stats::QueueContext::Unknown,
@@ -241,26 +245,26 @@ async fn replace_queue_bumps_queue_version() -> color_eyre::Result<()> {
     assert_eq!(
         v3,
         Some(v2.ok_or_else(|| eyre!("缺少队列修订"))?.next()),
-        "Shuffle 模式 replace_queue 应 bump"
+        "Shuffle 模式 play_queue 应 bump"
     );
     Ok(())
 }
 
 /// 超长 atomic replace 整体拒绝，不 truncate，也不修改已有 queue。
 #[tokio::test]
-async fn replace_queue_rejects_over_cap_atomically() -> color_eyre::Result<()> {
+async fn play_queue_rejects_over_cap_atomically() -> color_eyre::Result<()> {
     let core = test_core()?;
     let cap = crate::queue::QUEUE_CAP;
     let over = (0..(cap + 5))
         .map(|i| song(&i.to_string()))
         .collect::<Vec<_>>();
-    core.replace_queue(
+    core.play_queue(
         vec![song("existing")],
         0,
         mineral_stats::QueueContext::Unknown,
     )?;
     let error = core
-        .replace_queue(over, 0, mineral_stats::QueueContext::Manual)
+        .play_queue(over, 0, mineral_stats::QueueContext::Manual)
         .err()
         .ok_or_else(|| color_eyre::eyre::eyre!("超 cap 应拒绝"))?;
     assert_eq!(
@@ -271,7 +275,7 @@ async fn replace_queue_rejects_over_cap_atomically() -> color_eyre::Result<()> {
         state
             .queue
             .iter()
-            .map(|song| song.id.value().to_owned())
+            .map(|entry| entry.song.id.value().to_owned())
             .collect::<Vec<String>>()
     });
     assert_eq!(ids, vec!["existing".to_owned()], "非法请求后原 queue 不变");
@@ -293,16 +297,19 @@ async fn enqueue_rejects_batches_without_changing_playback_state() -> color_eyre
             let original = (mode == PlayMode::Shuffle).then(|| queue.clone());
             let prefetch = crate::playback_instance::PlaybackSlot::new(song("1").id);
             let versions = core.with_state(|st| {
-                st.queue = queue.clone();
-                st.original_queue = original.clone();
+                st.queue = entries(queue.clone());
+                st.queue.splice(
+                    ..1,
+                    [Entry::new(
+                        song("0"),
+                        Some(Arc::new(mineral_stats::QueueContext::Manual)),
+                    )],
+                );
+                st.original_queue = original.as_ref().map(|_| st.queue.clone());
                 st.play_mode = mode;
                 st.current_song = Some(song("0"));
                 st.cursor = PlayCursor::InQueue(0);
                 st.queue_context = mineral_stats::QueueContext::Manual;
-                st.context_overrides.insert(
-                    song("0").id.qualified(),
-                    mineral_stats::QueueContext::Manual,
-                );
                 st.prefetch.replace_opening(prefetch.clone());
                 st.prefetch_vetoed = vec![2];
                 (st.queue_version, st.current_version)
@@ -310,14 +317,9 @@ async fn enqueue_rejects_batches_without_changing_playback_state() -> color_eyre
             for batch in [vec![song("0"), song("overflow")], Vec::new()] {
                 assert!(!enqueue(&core, batch, mineral_stats::QueueContext::Unknown));
                 core.with_state(|st| {
-                    assert_eq!(st.queue, queue);
-                    assert_eq!(st.original_queue, original);
+                    assert_eq!(st.queue_songs(), queue);
+                    assert_eq!(st.original_queue.as_deref().map(songs), original);
                     assert_eq!(st.queue_context, mineral_stats::QueueContext::Manual);
-                    assert_eq!(st.context_overrides.len(), 1);
-                    assert_eq!(
-                        st.context_overrides.get(&song("0").id.qualified()),
-                        Some(&mineral_stats::QueueContext::Manual)
-                    );
                     assert_eq!(st.cursor, PlayCursor::InQueue(0));
                     assert_eq!(st.current_song, Some(song("0")));
                     assert_eq!(st.play_mode, mode);
@@ -330,6 +332,11 @@ async fn enqueue_rejects_batches_without_changing_playback_state() -> color_eyre
                     assert!(!prefetch.cancellation.is_cancelled());
                 });
             }
+            assert_eq!(
+                core.with_state(|st| st.current_entry().and_then(|e| e.take_context()))
+                    .as_deref(),
+                Some(&mineral_stats::QueueContext::Manual)
+            );
         }
     }
     Ok(())
@@ -337,25 +344,25 @@ async fn enqueue_rejects_batches_without_changing_playback_state() -> color_eyre
 
 /// Empty 与越界 target 均 structured reject，且不会改已有 queue/context/cursor。
 #[tokio::test]
-async fn replace_queue_rejects_empty_and_invalid_target_atomically() -> color_eyre::Result<()> {
+async fn play_queue_rejects_empty_and_invalid_target_atomically() -> color_eyre::Result<()> {
     let core = test_core()?;
-    core.replace_queue(
+    core.play_queue(
         vec![song("existing")],
         0,
         mineral_stats::QueueContext::Manual,
     )?;
     assert_eq!(
-        core.replace_queue(Vec::new(), 0, mineral_stats::QueueContext::Unknown),
+        core.play_queue(Vec::new(), 0, mineral_stats::QueueContext::Unknown),
         Err(mineral_protocol::PlayQueueError::Empty)
     );
     assert_eq!(
-        core.replace_queue(vec![song("new")], 1, mineral_stats::QueueContext::Unknown,),
+        core.play_queue(vec![song("new")], 1, mineral_stats::QueueContext::Unknown,),
         Err(mineral_protocol::PlayQueueError::TargetOutOfBounds { target: 1, len: 1 })
     );
     core.with_state(|state| {
         assert_eq!(state.cursor, PlayCursor::InQueue(0));
         assert_eq!(
-            state.queue.first().map(|song| song.id.value()),
+            state.queue.first().map(|entry| entry.song.id.value()),
             Some("existing")
         );
         assert!(matches!(
@@ -368,19 +375,21 @@ async fn replace_queue_rejects_empty_and_invalid_target_atomically() -> color_ey
 
 /// Duplicate SongId 仍按 request-local target occurrence 起播，不吸附到 first match。
 #[tokio::test]
-async fn replace_queue_selects_exact_duplicate_occurrence() -> color_eyre::Result<()> {
+async fn play_queue_selects_exact_duplicate_occurrence() -> color_eyre::Result<()> {
     let core = test_core()?;
     let mut first = song("duplicate");
     first.name = "first".to_owned();
     let mut second = song("duplicate");
     second.name = "second".to_owned();
-    let selected =
-        core.replace_queue(vec![first, second], 1, mineral_stats::QueueContext::Unknown)?;
-    assert_eq!(selected.name, "second");
+    core.play_queue(vec![first, second], 1, mineral_stats::QueueContext::Unknown)?;
     core.with_state(|state| {
+        assert_eq!(
+            state.current_song.as_ref().map(|s| s.name.as_str()),
+            Some("second")
+        );
         assert_eq!(state.cursor, PlayCursor::InQueue(1));
         assert_eq!(
-            state.queue.get(1).map(|song| song.name.as_str()),
+            state.queue.get(1).map(|entry| entry.song.name.as_str()),
             Some("second")
         );
     });
@@ -389,20 +398,22 @@ async fn replace_queue_selects_exact_duplicate_occurrence() -> color_eyre::Resul
 
 /// Shuffle 先摘出 exact target occurrence，再洗其余项并把 target 放到 queue[0]。
 #[tokio::test]
-async fn replace_queue_shuffle_keeps_exact_target_occurrence() -> color_eyre::Result<()> {
+async fn play_queue_shuffle_keeps_exact_target_occurrence() -> color_eyre::Result<()> {
     let core = test_core()?;
     core.set_play_mode(PlayMode::Shuffle, mineral_stats::Actor::User);
     let mut first = song("duplicate");
     first.name = "first".to_owned();
     let mut second = song("duplicate");
     second.name = "second".to_owned();
-    let selected =
-        core.replace_queue(vec![first, second], 1, mineral_stats::QueueContext::Unknown)?;
-    assert_eq!(selected.name, "second");
+    core.play_queue(vec![first, second], 1, mineral_stats::QueueContext::Unknown)?;
     core.with_state(|state| {
+        assert_eq!(
+            state.current_song.as_ref().map(|s| s.name.as_str()),
+            Some("second")
+        );
         assert_eq!(state.cursor, PlayCursor::InQueue(0));
         assert_eq!(
-            state.queue.first().map(|song| song.name.as_str()),
+            state.queue.first().map(|entry| entry.song.name.as_str()),
             Some("second")
         );
         assert_eq!(
@@ -410,7 +421,7 @@ async fn replace_queue_shuffle_keeps_exact_target_occurrence() -> color_eyre::Re
                 .original_queue
                 .as_ref()
                 .and_then(|queue| queue.get(1))
-                .map(|song| song.name.as_str()),
+                .map(|entry| entry.song.name.as_str()),
             Some("second"),
             "original_queue 保留提交顺序"
         );
@@ -423,31 +434,22 @@ async fn replace_queue_shuffle_keeps_exact_target_occurrence() -> color_eyre::Re
 async fn play_song_bumps_current_version() -> color_eyre::Result<()> {
     let core = test_core()?;
     let v0 = core.sync(PlayerVersions::default()).versions.current;
-    core.play_song(
-        &song("a"),
-        mineral_stats::PlayOrigin::Explicit,
-        mineral_stats::Actor::User,
-    );
+    core.play_song(&song("a"));
     let v1 = core.sync(PlayerVersions::default()).versions.current;
     assert_eq!(v1, Some(v0.ok_or_else(|| eyre!("缺少当前曲修订"))?.next()));
     Ok(())
 }
 
-/// 回归:play_song 落地时,若游标已精确指向本曲(顺序推进入口预置好),
-/// 不得再按身份 first-match 回溯——否则重复曲会把下标拽回首个副本。
+/// 单曲点播命中游标上的歌曲时，保留当前条目。
 #[tokio::test]
 async fn play_song_keeps_preset_queue_sel_on_duplicate() -> color_eyre::Result<()> {
     let core = test_core()?;
     core.with_state(|st| {
-        st.queue = vec![song("a"), song("b"), song("a"), song("b")];
+        st.queue = entries([song("a"), song("b"), song("a"), song("b")]);
         st.cursor = PlayCursor::InQueue(2); // 第二个 a
         st.current_song = Some(song("a"));
     });
-    core.play_song(
-        &song("a"),
-        mineral_stats::PlayOrigin::Explicit,
-        mineral_stats::Actor::User,
-    );
+    core.play_song(&song("a"));
     core.with_state(|st| {
         assert_eq!(
             st.cursor,
@@ -463,15 +465,11 @@ async fn play_song_keeps_preset_queue_sel_on_duplicate() -> color_eyre::Result<(
 async fn play_song_locates_when_not_preset() -> color_eyre::Result<()> {
     let core = test_core()?;
     core.with_state(|st| {
-        st.queue = vec![song("a"), song("b")];
+        st.queue = entries([song("a"), song("b")]);
         st.cursor = PlayCursor::InQueue(0);
         st.current_song = Some(song("a"));
     });
-    core.play_song(
-        &song("b"),
-        mineral_stats::PlayOrigin::Explicit,
-        mineral_stats::Actor::User,
-    );
+    core.play_song(&song("b"));
     core.with_state(|st| {
         assert_eq!(
             st.cursor,
@@ -523,7 +521,7 @@ async fn sync_reports_advance_kind() -> color_eyre::Result<()> {
     let core = test_core()?;
     {
         let mut st = core.inner.state.lock();
-        st.queue = vec![song("a"), song("b"), song("c")];
+        st.queue = entries([song("a"), song("b"), song("c")]);
         st.cursor = PlayCursor::InQueue(1);
         st.current_song = Some(song("b"));
         st.play_mode = PlayMode::Sequential;
@@ -552,11 +550,7 @@ async fn sync_reports_advance_kind() -> color_eyre::Result<()> {
     );
 
     // 直接改播队列里的另一首:跳过顺序,记随机访问。
-    core.play_song(
-        &song("c"),
-        mineral_stats::PlayOrigin::Explicit,
-        mineral_stats::Actor::User,
-    );
+    core.play_song(&song("c"));
     drain_spawned().await;
     assert_eq!(
         core.with_state(advance_of),
@@ -573,7 +567,7 @@ async fn next_song_notifies_skip_for_old_song() -> color_eyre::Result<()> {
     let mut events = core.notify().subscribe();
     {
         let mut st = core.inner.state.lock();
-        st.queue = vec![song("a"), song("b")];
+        st.queue = entries([song("a"), song("b")]);
         st.cursor = PlayCursor::InQueue(0);
         st.current_song = Some(song("a"));
         st.play_mode = PlayMode::Sequential;
@@ -602,7 +596,7 @@ async fn next_song_at_end_keeps_current_without_notification() -> color_eyre::Re
     let events = core.notify().subscribe();
     {
         let mut st = core.inner.state.lock();
-        st.queue = vec![song("a"), song("b")];
+        st.queue = entries([song("a"), song("b")]);
         st.cursor = PlayCursor::InQueue(1);
         st.current_song = Some(song("b"));
         st.play_mode = PlayMode::Sequential;
@@ -624,7 +618,7 @@ async fn prev_below_threshold_notifies_skip() -> color_eyre::Result<()> {
     let mut events = core.notify().subscribe();
     {
         let mut st = core.inner.state.lock();
-        st.queue = vec![song("a"), song("b")];
+        st.queue = entries([song("a"), song("b")]);
         st.cursor = PlayCursor::InQueue(1);
         st.current_song = Some(song("b"));
         st.play_mode = PlayMode::Sequential;

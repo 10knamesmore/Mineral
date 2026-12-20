@@ -3,7 +3,8 @@
 use mineral_protocol::{Event, FailureNotice};
 use mlua::Lua;
 
-use crate::host::ScriptHost;
+use crate::host::{QueueVersion, ScriptHost};
+use crate::message::ResolveValue;
 use crate::projection::{briefs_table, direct_media_table, playlist_entry_table, song_table};
 use crate::watchdog::{WatchdogConfig, call_guarded};
 
@@ -16,14 +17,18 @@ pub(super) fn resolve_query(
     query: crate::QueryId,
     value: &crate::message::ResolveValue,
 ) {
-    use crate::message::ResolveValue;
-    let Some(key) = host.pending.lock().take(query) else {
+    let Some(pending) = host.pending.lock().take(query) else {
         return;
     };
+    if let ResolveValue::Queue { queue_version, .. } = value {
+        lua.set_app_data(QueueVersion(*queue_version));
+    } else if let Some(version) = pending.queue_version {
+        lua.set_app_data(version);
+    }
     let result = (|| -> mlua::Result<()> {
         let args: (mlua::Value, mlua::Value) = match value {
             ResolveValue::Store(v) => (crate::api::value::store_to_lua(lua, v)?, mlua::Value::Nil),
-            ResolveValue::Songs(songs) => {
+            ResolveValue::Queue { songs, .. } => {
                 let list = lua.create_table()?;
                 for (i, song) in songs.iter().enumerate() {
                     list.set(i.wrapping_add(1), song_table(lua, song)?)?;
@@ -63,7 +68,7 @@ pub(super) fn resolve_query(
                 mlua::Value::String(lua.create_string(mineral_log::chain(error.as_ref()))?),
             ),
         };
-        let func = lua.registry_value::<mlua::Function>(&key)?;
+        let func = lua.registry_value::<mlua::Function>(&pending.callback)?;
         call_guarded::<_, ()>(lua, watchdog, &func, args)
     })();
     if let Err(e) = result {

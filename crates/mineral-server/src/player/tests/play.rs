@@ -7,7 +7,7 @@ use crate::persistence::ServerStore;
 use mineral_channel_core::MusicChannel;
 use mineral_model::{AlbumId, AlbumRef, BitRate, PlaybackMediaInfo, Song, SongId, SourceKind};
 use mineral_playback::{PlaybackProvider, PlaybackRegistry};
-use mineral_protocol::{PlayCursor, PlaybackOrigin, PlayerVersions};
+use mineral_protocol::{Event, FinishReason, PlayCursor, PlaybackOrigin, PlayerVersions};
 use mineral_stats::FinishReason as StatsFinishReason;
 use mineral_test::mock::{UrlChannel, serve_once};
 use mineral_test::song;
@@ -18,6 +18,7 @@ use super::fixtures::{core_with_events_stats, core_with_events_stats_playback, t
 use super::waiting::wait_until;
 use crate::download::download_song;
 use crate::media_cache::MediaCache;
+use crate::queue::entries;
 
 /// 从起播到自然结束，recorder 将一次完整播放和收听时长写入 stats.db。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -37,11 +38,7 @@ async fn play_records_to_stats_db() -> color_eyre::Result<()> {
         recorder,
     )?;
     let target = song("rec1");
-    core.play_song(
-        &target,
-        mineral_stats::PlayOrigin::Explicit,
-        mineral_stats::Actor::User,
-    );
+    core.play_song(&target);
     core.record_play_end(StatsFinishReason::Eof, 60_000);
     // actor 异步落库,poll 到出现(带超时兜底)。
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -78,8 +75,8 @@ async fn insert_next_override_does_not_pollute_queue_context() -> color_eyre::Re
     )?;
     let queued = song("q1");
     let playlist = mineral_model::PlaylistId::new(SourceKind::NETEASE, "pl");
-    core.replace_queue(
-        vec![queued.clone()],
+    core.play_queue(
+        vec![queued],
         0,
         mineral_stats::QueueContext::Playlist {
             id: playlist.clone(),
@@ -87,20 +84,11 @@ async fn insert_next_override_does_not_pollute_queue_context() -> color_eyre::Re
         },
     )?;
     // 队列曲:继承队列级 Playlist context。
-    core.play_song(
-        &queued,
-        mineral_stats::PlayOrigin::Explicit,
-        mineral_stats::Actor::User,
-    );
     core.record_play_end(StatsFinishReason::Eof, 60_000);
     // 插队散曲带 Manual 覆盖:播它的行应记 manual 而非 playlist。
     let inserted = song("ins");
     assert!(core.queue_insert_next(vec![inserted.clone()], mineral_stats::QueueContext::Manual));
-    core.play_song(
-        &inserted,
-        mineral_stats::PlayOrigin::Explicit,
-        mineral_stats::Actor::User,
-    );
+    core.play_song(&inserted);
     core.record_play_end(StatsFinishReason::Eof, 30_000);
 
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -125,8 +113,7 @@ async fn insert_next_override_does_not_pollute_queue_context() -> color_eyre::Re
     Ok(())
 }
 
-/// 直接改播(client PlaySong / 脚本 Play 的规矩:settle_interrupted + play_song):被
-/// 打断的在播曲结算成 skip 行落库,不因 pending 被新起播覆盖而丢失。
+/// 直接点播时，被打断的在播曲结算成 skip 行落库。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_play_settles_interrupted_song() -> color_eyre::Result<()> {
     let dir = tempfile::tempdir()?;
@@ -144,23 +131,8 @@ async fn direct_play_settles_interrupted_song() -> color_eyre::Result<()> {
         recorder,
     )?;
     let (a, b) = (song("a"), song("b"));
-    core.replace_queue(
-        vec![a.clone(), b.clone()],
-        0,
-        mineral_stats::QueueContext::Unknown,
-    )?;
-    core.play_song(
-        &a,
-        mineral_stats::PlayOrigin::Explicit,
-        mineral_stats::Actor::User,
-    );
-    // 直接改播 b:先结算被打断的 a(skip),再起播——client PlaySong handler 的顺序。
-    core.settle_interrupted();
-    core.play_song(
-        &b,
-        mineral_stats::PlayOrigin::Explicit,
-        mineral_stats::Actor::User,
-    );
+    core.play_queue(vec![a, b.clone()], 0, mineral_stats::QueueContext::Unknown)?;
+    core.play_song(&b);
     core.record_play_end(StatsFinishReason::Eof, 60_000);
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while store.totals(0..i64::MAX).await?.plays < 2 {
@@ -175,25 +147,28 @@ async fn direct_play_settles_interrupted_song() -> color_eyre::Result<()> {
     Ok(())
 }
 
-/// per-song 语境覆盖的生命周期:取用即消费(同 id 二次起播回落队列语境);replace_queue 换
+/// 插播条目的语境取用即消费(同条目二次起播回落队列语境);play_queue 换
 /// 队列清空全部覆盖(未播插队曲的陈旧覆盖不得泄漏到新队列的同 id 起播)。
 #[tokio::test(flavor = "multi_thread")]
-async fn context_override_consumed_once_and_cleared_on_replace_queue() -> color_eyre::Result<()> {
+async fn context_override_consumed_once_and_cleared_on_play_queue() -> color_eyre::Result<()> {
     let core = test_core()?;
     let playlist_context = || mineral_stats::QueueContext::Playlist {
         id: mineral_model::PlaylistId::new(SourceKind::NETEASE, "pl"),
         name: None,
     };
-    core.replace_queue(vec![song("a")], 0, playlist_context())?;
+    core.play_queue(vec![song("a")], 0, playlist_context())?;
     // 整组歌曲各自获得一次语境覆盖，任一首起播不消费其他歌曲的覆盖。
     assert!(core.queue_insert_next(
         vec![song("x"), song("x2")],
         mineral_stats::QueueContext::Manual
     ));
-    for id in ["x", "x2"] {
+    for (at, id) in [(1, "x"), (2, "x2")] {
         assert!(
             matches!(
-                core.take_play_context(&song(id).id),
+                core.with_state(|st| {
+                    st.cursor = PlayCursor::InQueue(at);
+                    st.take_play_context(&song(id).id)
+                }),
                 mineral_stats::QueueContext::Manual
             ),
             "整组中的每首歌首次取用均命中覆盖"
@@ -201,20 +176,23 @@ async fn context_override_consumed_once_and_cleared_on_replace_queue() -> color_
     }
     assert!(
         matches!(
-            core.take_play_context(&song("x").id),
+            core.with_state(|st| {
+                st.cursor = PlayCursor::InQueue(1);
+                st.take_play_context(&song("x").id)
+            }),
             mineral_stats::QueueContext::Playlist { .. }
         ),
         "覆盖取用即消费,二次取回落队列语境"
     );
     // 未播就换队列:旧覆盖清空,同 id 在新队列起播不得继承陈旧 Manual。
     assert!(core.queue_insert_next(vec![song("y")], mineral_stats::QueueContext::Manual));
-    core.replace_queue(vec![song("y")], 0, playlist_context())?;
+    core.play_queue(vec![song("y")], 0, playlist_context())?;
     assert!(
         matches!(
-            core.take_play_context(&song("y").id),
+            core.with_state(|st| st.take_play_context(&song("y").id)),
             mineral_stats::QueueContext::Playlist { .. }
         ),
-        "replace_queue 清空旧覆盖,不泄漏陈旧语境"
+        "play_queue 清空旧覆盖,不泄漏陈旧语境"
     );
     Ok(())
 }
@@ -222,7 +200,6 @@ async fn context_override_consumed_once_and_cleared_on_replace_queue() -> color_
 /// Provider resolve failure enters the unplayable path and emits TrackFinished(Error).
 #[tokio::test(flavor = "multi_thread")]
 async fn play_stream_resolve_failure_notifies_error() -> color_eyre::Result<()> {
-    use mineral_protocol::{Event, FinishReason};
     let (events_tx, mut events_rx) = tokio::sync::broadcast::channel(/*capacity*/ 8);
     let channels: Vec<Arc<dyn MusicChannel>> = vec![Arc::new(RecordingChannel::default())];
     let playback = test_playback_registry(
@@ -242,11 +219,7 @@ async fn play_stream_resolve_failure_notifies_error() -> color_eyre::Result<()> 
         crate::StatsRecorder::disabled(),
     )?;
     let target = song("e1");
-    core.play_song(
-        &target,
-        mineral_stats::PlayOrigin::Explicit,
-        mineral_stats::Actor::User,
-    );
+    core.play_song(&target);
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
         match events_rx.try_recv() {
@@ -269,7 +242,6 @@ async fn play_stream_resolve_failure_notifies_error() -> color_eyre::Result<()> 
 /// A delayed provider failure cannot notify for an instance cancelled by a later play intent.
 #[tokio::test(flavor = "multi_thread")]
 async fn stale_url_failure_does_not_notify() -> color_eyre::Result<()> {
-    use mineral_protocol::Event;
     let (events_tx, mut events_rx) = tokio::sync::broadcast::channel(/*capacity*/ 8);
     let channels: Vec<Arc<dyn MusicChannel>> = vec![Arc::new(RecordingChannel::default())];
     let playback = test_playback_registry(
@@ -288,15 +260,14 @@ async fn stale_url_failure_does_not_notify() -> color_eyre::Result<()> {
         /*script*/ None,
         crate::StatsRecorder::disabled(),
     )?;
-    core.play_song(
-        &song("e1"),
-        mineral_stats::PlayOrigin::Explicit,
-        mineral_stats::Actor::User,
-    );
-    core.play_song(
-        &song("e2"),
-        mineral_stats::PlayOrigin::Explicit,
-        mineral_stats::Actor::User,
+    core.play_song(&song("e1"));
+    core.play_song(&song("e2"));
+    assert_eq!(
+        events_rx.try_recv()?,
+        Event::TrackFinished {
+            song_id: song("e1").id,
+            reason: FinishReason::Skip
+        }
     );
     tokio::time::sleep(Duration::from_millis(500)).await;
     while let Ok(event) = events_rx.try_recv() {
@@ -332,11 +303,7 @@ async fn url_resolution_error_records_to_stats_db() -> color_eyre::Result<()> {
         /*script*/ None,
         recorder,
     )?;
-    core.play_song(
-        &song("e1"),
-        mineral_stats::PlayOrigin::Explicit,
-        mineral_stats::Actor::User,
-    );
+    core.play_song(&song("e1"));
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
         if store.status().await?.events >= 1 {
@@ -378,7 +345,7 @@ async fn prefetch_resolve_failure_records_failed() -> color_eyre::Result<()> {
     let next = song("b");
     let slot = crate::playback_instance::PlaybackSlot::new(next.id.clone());
     core.with_state(|state| {
-        state.queue = vec![song("a"), next.clone()];
+        state.queue = entries([song("a"), next.clone()]);
         state.cursor = PlayCursor::InQueue(0);
         state.current_song = Some(song("a"));
         state.prefetch.replace_opening(slot.clone());
@@ -440,7 +407,7 @@ async fn play_song_clears_stale_queued() -> color_eyre::Result<()> {
     let core = test_core()?;
     {
         let mut st = core.inner.state.lock();
-        st.queue = vec![song("a"), song("b")];
+        st.queue = entries([song("a"), song("b")]);
         st.cursor = mineral_protocol::PlayCursor::InQueue(0);
         st.current_song = Some(song("a"));
         let slot = crate::playback_instance::PlaybackSlot::new(song("b").id);
@@ -461,11 +428,7 @@ async fn play_song_clears_stale_queued() -> color_eyre::Result<()> {
             },
         );
     }
-    core.play_song(
-        &song("a"),
-        mineral_stats::PlayOrigin::Explicit,
-        mineral_stats::Actor::User,
-    );
+    core.play_song(&song("a"));
     assert!(
         !core.inner.state.lock().prefetch.is_armed(),
         "手动切歌应清掉过期预排"
@@ -478,11 +441,7 @@ async fn play_song_clears_stale_queued() -> color_eyre::Result<()> {
 #[tokio::test]
 async fn play_song_without_local_marks_remote() -> color_eyre::Result<()> {
     let core = test_core()?;
-    core.play_song(
-        &song("a"),
-        mineral_stats::PlayOrigin::Explicit,
-        mineral_stats::Actor::User,
-    );
+    core.play_song(&song("a"));
     let opened = wait_until(|| {
         core.sync(PlayerVersions::default()).play_origin == Some(PlaybackOrigin::Remote)
     })
@@ -531,11 +490,7 @@ async fn local_hit_bypasses_failing_provider() -> color_eyre::Result<()> {
         /*script*/ None,
         crate::StatsRecorder::disabled(),
     )?;
-    core.play_song(
-        &target,
-        mineral_stats::PlayOrigin::Explicit,
-        mineral_stats::Actor::User,
-    );
+    core.play_song(&target);
     let opened = wait_until(|| {
         core.with_state(|state| {
             state.direct_media.as_ref().is_some_and(|media| {
@@ -629,11 +584,7 @@ async fn downloads_then_plays_from_download() -> color_eyre::Result<()> {
         /*script*/ None,
         crate::StatsRecorder::disabled(),
     )?;
-    core.play_song(
-        &s,
-        mineral_stats::PlayOrigin::Explicit,
-        mineral_stats::Actor::User,
-    );
+    core.play_song(&s);
 
     let opened = wait_until(|| {
         let sync = core.sync(PlayerVersions::default());
