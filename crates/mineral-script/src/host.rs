@@ -29,6 +29,7 @@ pub(crate) struct QueueVersion(pub(crate) Revision);
 #[derive(Debug)]
 pub(crate) struct PendingQuery {
     pub(crate) callback: RegistryKey,
+
     pub(crate) queue_version: Option<QueueVersion>,
 }
 

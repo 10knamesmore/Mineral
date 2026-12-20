@@ -20,6 +20,7 @@ use smallvec::SmallVec;
 #[derive(Clone)]
 pub(crate) enum RowOrder {
     All(usize),
+
     Ranked(Arc<[usize]>),
 }
 

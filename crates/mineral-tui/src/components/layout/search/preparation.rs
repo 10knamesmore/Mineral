@@ -9,6 +9,7 @@ use crate::runtime::state::{LibraryData, SearchPage};
 /// 搜索页结果区之外的布局选项；左侧结果区由准备入口的区域参数给出。
 pub(crate) struct SearchPreparation<'a> {
     pub(crate) library: &'a LibraryData,
+
     /// 本次布局是否显示右侧详情。
     pub(crate) detail_area: Option<Rect>,
 

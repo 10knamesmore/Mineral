@@ -63,6 +63,7 @@ pub(crate) struct ListExpansion {
 pub(crate) struct ListExpansionState<K> {
     /// 展开依赖准备阶段留下的窗口，即使本次帧计划没有执行绘制。
     pub(crate) filtered_frame: Option<FilteredListFrame<K>>,
+
     pub(crate) inputs: PaintCache,
 
     /// 没有展开时不持有旧画面。

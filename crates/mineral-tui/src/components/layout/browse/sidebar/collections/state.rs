@@ -33,7 +33,9 @@ pub(super) struct CollectionItems {
 
 pub(crate) struct CollectionRows<'a> {
     library: &'a LibraryData,
+
     group: CollectionGroup,
+
     order: RowOrder,
 }
 

@@ -157,6 +157,7 @@ pub enum ResolveValue {
     /// `queue.list` 读取的歌曲和对应的队列版本。
     Queue {
         songs: Vec<Song>,
+
         queue_version: Revision,
     },
 

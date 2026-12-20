@@ -20,7 +20,7 @@ pub(crate) use artist_albums::{ArtistAlbumListing, ArtistAlbums};
 pub(crate) use detail::{
     ArtistSection, DetailFetch, DetailFrame, DetailRows, DetailStack, EntityRef, TrackList,
 };
-use effects::{SearchCtx, SearchEffect};
+pub(super) use effects::{SearchCtx, SearchEffect};
 pub(crate) use page::{PromptSegment, SearchFocus, SearchPage};
-use results::KindResults;
+pub(super) use results::KindResults;
 pub(crate) use session::SearchSession;

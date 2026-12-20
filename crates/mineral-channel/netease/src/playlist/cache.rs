@@ -8,6 +8,7 @@ use crate::convert::playlist_entries_from_order;
 
 pub(super) struct CachedPlaylist {
     pub entry: PlaylistCacheEntry,
+
     pub songs: FxHashMap<SongId, Song>,
 }
 
