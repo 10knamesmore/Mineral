@@ -1,8 +1,10 @@
 //! 后端事实的本地镜像；不持有组件光标、动画或资源执行器。
 
-use super::{LibraryData, PlayerMirror};
+use super::LibraryData;
+use super::queue::Queue;
 use crate::runtime::playback::Playback;
 use mineral_model::SourceKind;
+use mineral_protocol::PlayerVersions;
 use rustc_hash::FxHashMap;
 
 /// 各界面可共享的领域模型；组件经独立输入借用所需部分。
@@ -10,11 +12,14 @@ pub(crate) struct AppModels {
     /// server 数据镜像/拉取缓存(歌单 / 曲目 / 歌词 + ♥/本地完整播放次数装饰)。
     pub(crate) library: LibraryData,
 
-    /// server 权威播放态镜像(在播歌 / 队列 / 洗牌备份 / 同步版本号)。
-    pub(crate) player: PlayerMirror,
+    /// 当前播放顺序和游标。
+    pub(crate) queue: Queue,
 
-    /// 播放状态机。
+    /// 当前曲目和播放状态。
     pub(crate) playback: Playback,
+
+    /// 已应用到界面的队列与当前曲版本，供增量同步和队列编辑确认使用。
+    pub(crate) versions: PlayerVersions,
 
     /// 后台 server scheduler 当前快照(每 tick 由 App 从 `Client::task_snapshot`
     /// 灌入)。**只含**:server 端 ChannelFetch lane(playlists / tracks /
@@ -42,8 +47,9 @@ impl AppModels {
     pub(crate) fn new() -> Self {
         Self {
             library: LibraryData::new(),
-            player: PlayerMirror::new(),
+            queue: Queue::default(),
             playback: Playback::new(),
+            versions: PlayerVersions::default(),
             tasks_snapshot: mineral_task::Snapshot {
                 running: 0,
                 by_kind: FxHashMap::default(),

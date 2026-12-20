@@ -147,7 +147,7 @@ impl App {
     /// 与全站复制同一套;queue 是 [`Self::current_list_selection`] resolver 之外的唯一接缝
     /// (浮层持私有光标,锚点只能由它自算后随动作带回)。
     pub(crate) fn open_queue_copy_menu(&mut self, idx: usize, anchor: Rect) {
-        let Some(song) = self.state.models.player.queue.get(idx).cloned() else {
+        let Some(song) = self.state.models.queue.songs.get(idx).cloned() else {
             return;
         };
         let items = self.copy_items(&EntityRef::Song(Box::new(song)));
@@ -168,7 +168,7 @@ impl App {
     /// 菜单分三段——本行操作 / 整队操作 / 脚本变换。**不放** "Play now" 与 "Favorite":
     /// 激活键与收藏键已经能做同样的事,进菜单只让列表变长而不增加能力。
     pub(crate) fn open_queue_action_menu(&mut self, idx: usize, anchor: Rect) {
-        let Some(song) = self.state.models.player.queue.get(idx).cloned() else {
+        let Some(song) = self.state.models.queue.songs.get(idx).cloned() else {
             return;
         };
         let at = QueueAnchor::new(idx, song.id.clone());

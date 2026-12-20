@@ -2,10 +2,9 @@
 
 use std::sync::Arc;
 
-use mineral_channel_core::ChannelCaps;
 use mineral_client::operation::SubmitError;
 use mineral_client::state::{DownloadsDetailMirror, PlaybackMirror, PlayerMirror};
-use mineral_model::{RefreshScope, Song, SongId, SourceKind};
+use mineral_model::{RefreshScope, Song, SongId};
 use mineral_protocol::{
     AdvanceSubscription, DownloadId, DownloadTarget, Event, QueueContextWire, QueueOp,
     SubscriptionId, SubscriptionTopic,
@@ -13,16 +12,6 @@ use mineral_protocol::{
 use mineral_task::{Priority, Snapshot, TaskKind};
 
 use super::completion::CompletionQueue;
-
-/// 启动自举数据(连接后一次拉齐,UI 构造期读取)。
-#[derive(Clone, Debug, Default)]
-pub(crate) struct BackendBootstrap {
-    /// 各源能力声明。
-    pub(crate) channel_caps: Vec<(SourceKind, ChannelCaps)>,
-
-    /// Daemon business capabilities, independent of client preferences.
-    pub(crate) service_info: mineral_protocol::ServiceInfo,
-}
 
 /// TUI 后端端口。
 pub(crate) trait Backend: Send + Sync {
@@ -38,9 +27,6 @@ pub(crate) trait Backend: Send + Sync {
 
     /// Selects a route and delivers the result through the completion queue.
     fn set_audio_output(&self, target: mineral_audio::OutputTarget);
-
-    /// 启动自举能力表。
-    fn bootstrap(&self) -> BackendBootstrap;
 
     /// 完成事件队列。
     fn completions(&self) -> &Arc<CompletionQueue>;

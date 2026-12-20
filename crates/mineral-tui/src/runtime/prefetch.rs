@@ -233,7 +233,7 @@ fn collect_cover_candidates(
     }
 
     // 在播曲与浏览选中解耦:全屏直接渲染在播曲,自动切歌也要让接下来几首封面就绪。沿
-    // `state.models.player.queue`(已应用 shuffle 的有效播放顺序)给在播曲 ± `playback_cover_radius`
+    // `state.models.queue.songs`(已应用 shuffle 的有效播放顺序)给在播曲 ± `playback_cover_radius`
     // 预取;在播曲自身即便不在队列(单首试听 / 队列刚换)也单独保一张。
     if let Some(track) = state.models.playback.track.as_ref() {
         push_if_new(song_cover(track), &mut out);
@@ -241,11 +241,11 @@ fn collect_cover_candidates(
     if let Some(pos) = state.queue_current_index() {
         for d in 1..=playback_radius {
             if let Some(idx) = pos.checked_sub(d)
-                && let Some(s) = state.models.player.queue.get(idx)
+                && let Some(s) = state.models.queue.songs.get(idx)
             {
                 push_if_new(song_cover(s), &mut out);
             }
-            if let Some(s) = state.models.player.queue.get(pos.saturating_add(d)) {
+            if let Some(s) = state.models.queue.songs.get(pos.saturating_add(d)) {
                 push_if_new(song_cover(s), &mut out);
             }
         }
@@ -275,7 +275,7 @@ fn request_playback_cover_decodes(state: &mut AppState) {
         state
             .queue_neighbor_indexes(ahead)
             .into_iter()
-            .filter_map(|idx| state.models.player.queue.get(idx))
+            .filter_map(|idx| state.models.queue.songs.get(idx))
             .filter_map(song_cover)
             .map(|(source, url)| (source, url.clone())),
     );
@@ -883,7 +883,7 @@ mod tests {
 
         let mut state = AppState::test_default()?;
         state.resources.images = ImageEngine::disabled_kitty(Arc::clone(&state.cfg));
-        state.models.player.queue = (0..8)
+        state.models.queue.songs = (0..8)
             .map(|index| {
                 let mut song = song_with_cover(index)?;
                 song.name = if index % 2 == 0 { "kept" } else { "other" }.to_owned();
@@ -893,8 +893,8 @@ mod tests {
                 Ok(song)
             })
             .collect::<color_eyre::Result<Vec<_>>>()?;
-        state.models.playback.track = state.models.player.queue.first().cloned();
-        state.models.player.cursor = mineral_protocol::PlayCursor::InQueue(0);
+        state.models.playback.track = state.models.queue.songs.first().cloned();
+        state.models.queue.cursor = mineral_protocol::PlayCursor::InQueue(0);
         let mut overlays = OverlayStack::new(1);
         overlays.push(crate::app::AppOverlay::queue(0));
         overlays.dispatch_key(
@@ -934,8 +934,8 @@ mod tests {
                 .map(|index| {
                     let song = state
                         .models
-                        .player
                         .queue
+                        .songs
                         .get(index)
                         .ok_or_else(|| color_eyre::eyre::eyre!("缺少队列曲目"))?;
                     Ok((
@@ -1153,7 +1153,7 @@ mod tests {
             .map(song_with_cover)
             .collect::<color_eyre::Result<Vec<Song>>>()?;
         state.models.playback.track = queue.get(5).cloned();
-        state.models.player.queue = queue;
+        state.models.queue.songs = queue;
 
         // 在播曲 idx 5,半径 3 → idx 2..=8 应全部入集。
         for i in 2..=8 {
@@ -1173,7 +1173,7 @@ mod tests {
     fn collects_playing_track_even_when_absent_from_queue() -> color_eyre::Result<()> {
         let mut state = AppState::test_default()?;
         state.ui.browse.view.switch_to(View::Collections);
-        state.models.player.queue = Vec::new();
+        state.models.queue.songs = Vec::new();
         state.models.playback.track = Some(song_with_cover(42)?);
 
         assert!(collected_has(&state, 42)?, "在播曲不在队列时仍应单独入集");
@@ -1217,7 +1217,7 @@ mod tests {
         // 队列第二首无封面:本 tick 唯一可能的解码目标就是在播曲封面自己。
         let mut no_cover = song_with_cover(1)?;
         no_cover.cover_url = None;
-        state.models.player.queue = vec![playing.clone(), no_cover];
+        state.models.queue.songs = vec![playing.clone(), no_cover];
         state.models.playback.track = Some(playing);
 
         super::tick(&mut state, &TestClient::default(), Vec::new());

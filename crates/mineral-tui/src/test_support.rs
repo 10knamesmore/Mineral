@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use mineral_channel_core::ChannelCaps;
+use mineral_client::connection::Bootstrap;
 use mineral_client::operation::{Outcome, SubmitError};
 use mineral_client::state::{PlaybackMirror, PlayerMirror};
 use mineral_common::revision::Revision;
@@ -16,8 +17,8 @@ use mineral_model::{
     SourceKind,
 };
 use mineral_protocol::{
-    AdvanceSubscription, DownloadSummary, Event, FailureKind, QueueContextWire, QueueEditOutcome,
-    QueueOp, SubscriptionId, SubscriptionTopic,
+    AdvanceSubscription, DownloadSummary, Event, FailureKind, PlayerSync, QueueContextWire,
+    QueueEditOutcome, QueueOp, SubscriptionId, SubscriptionTopic,
 };
 use mineral_task::{Priority, Snapshot, TaskKind};
 
@@ -26,7 +27,7 @@ use crate::config::TuiConfig;
 use crate::image::ImageEngine;
 use crate::render::anim::Toggle;
 use crate::render::theme::Theme;
-use crate::runtime::backend::{Backend, BackendBootstrap, Completion, CompletionQueue};
+use crate::runtime::backend::{Backend, Completion, CompletionQueue};
 use crate::runtime::state::{AppState, ArtistAlbums, LyricExtra, View};
 use crate::runtime::view_model::{CollectionTrackView, PlaylistView};
 use crate::terminal::ColorReplies;
@@ -159,7 +160,7 @@ pub(crate) fn state_with_tracks() -> color_eyre::Result<AppState> {
             plays: plays.get(i).copied(),
         })
         .collect();
-    s.models.player.current = tracks.first().cloned();
+    s.models.playback.track = tracks.first().cloned();
     s.models.library.tracks.insert(
         PlaylistId::new(SourceKind::NETEASE, "p1"),
         crate::runtime::state::CollectionTracks {
@@ -323,10 +324,6 @@ impl Backend for TestClient {
                     detail: "test backend has no audio stream".to_owned(),
                 },
             ));
-    }
-
-    fn bootstrap(&self) -> BackendBootstrap {
-        BackendBootstrap::default()
     }
 
     fn completions(&self) -> &Arc<CompletionQueue> {
@@ -571,6 +568,14 @@ impl Backend for TestClient {
     }
 }
 
+/// 通过客户端镜像向 App 提供一次播放状态更新。
+pub(crate) fn sync_player(app: &mut App, sync: PlayerSync) {
+    let mut client = TestClient::default();
+    client.player.apply(sync);
+    app.client = Arc::new(client);
+    app.sync_player();
+}
+
 /// 以默认配置构造接入 [`TestClient`] 的 [`App`],不启动图片 worker。
 fn test_app() -> color_eyre::Result<App> {
     test_app_with(Arc::new(TestClient::default()))
@@ -582,6 +587,7 @@ fn test_app_with(client: Arc<dyn Backend>) -> color_eyre::Result<App> {
     let images = ImageEngine::disabled(Arc::clone(&cfg));
     Ok(App::new(
         client,
+        Bootstrap::default(),
         images,
         /*launch_anchor*/ None,
         cfg,
@@ -594,8 +600,7 @@ fn test_app_with(client: Arc<dyn Backend>) -> color_eyre::Result<App> {
 fn fill_queue(app: &mut App, len: usize, current_idx: usize) {
     let queue = endserenading(len);
     app.state.models.playback.track = queue.get(current_idx).cloned();
-    app.state.models.player.current = queue.get(current_idx).cloned();
-    app.state.models.player.queue = queue;
+    app.state.models.queue.songs = queue;
 }
 
 /// 造一个接 [`TestClient`] 且不启动图片 worker 的 [`App`]:queue 填《EndSerenading》前 `len` 首,
@@ -866,10 +871,9 @@ fn seed_fullscreen(mut app: App) -> App {
         .library
         .lyrics
         .insert(track.id.clone(), qianzai_lyrics());
-    app.state.models.playback.track = Some(track.clone());
+    app.state.models.playback.track = Some(track);
     app.state.models.playback.position_ms = 62_000;
-    app.state.models.player.current = Some(track);
-    app.state.models.player.queue = endserenading(3);
+    app.state.models.queue.songs = endserenading(3);
     // 稳态全屏:一步推到满值(step=1000)。
     let mut fs = Toggle::new(1);
     fs.set(true);

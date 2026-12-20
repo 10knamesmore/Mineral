@@ -219,58 +219,38 @@ impl Assembler {
 
 /// 合并一组分片载荷。
 fn merge_parts(parts: Vec<Option<UpdatePayload>>) -> Result<UpdatePayload, AssemblyError> {
-    let mut parts = parts
+    let parts = parts
         .into_iter()
         .collect::<Option<Vec<_>>>()
         .ok_or(AssemblyError::MissingPart)?;
-    if parts.len() == 1 {
-        return parts.pop().ok_or(AssemblyError::EmptyPayload);
+    let mut parts = parts.into_iter();
+    let first = parts.next().ok_or(AssemblyError::EmptyPayload)?;
+    if parts.len() == 0 {
+        return Ok(first);
     }
-    let first = parts.first().cloned();
     match first {
-        Some(UpdatePayload::Player {
+        UpdatePayload::Player {
             mut sync,
             queue_parts,
-        }) => {
+        } => {
             if queue_parts == 0 {
                 return Err(AssemblyError::MissingQueueParts);
             }
-            let mut queue: Vec<mineral_model::Song> = Vec::new();
-            let mut original_queue = None;
-            let mut chunks: Vec<(
-                u32,
-                Vec<mineral_model::Song>,
-                Option<Vec<mineral_model::Song>>,
-            )> = Vec::new();
-            for payload in parts.drain(1..) {
-                match payload {
-                    UpdatePayload::PlayerQueuePart {
-                        offset,
-                        queue,
-                        original_queue: original,
-                    } => {
-                        if original.is_some() {
-                            original_queue = original;
-                        }
-                        chunks.push((offset, queue, None));
-                    }
-                    _ => return Err(AssemblyError::UnexpectedPayload),
-                }
+            let mut chunks = Vec::with_capacity(parts.len());
+            for payload in parts {
+                let UpdatePayload::PlayerQueuePart { offset, queue } = payload else {
+                    return Err(AssemblyError::UnexpectedPayload);
+                };
+                chunks.push((offset, queue));
             }
-            chunks.sort_by_key(|(offset, _, _)| *offset);
-            for (_, chunk, _) in chunks {
-                queue.extend(chunk);
-            }
-            sync.queue = Some(mineral_protocol::QueueSync {
-                queue,
-                original_queue,
-            });
+            chunks.sort_by_key(|(offset, _)| *offset);
+            sync.queue = Some(chunks.into_iter().flat_map(|(_, songs)| songs).collect());
             Ok(UpdatePayload::Player { sync, queue_parts })
         }
-        Some(UpdatePayload::DownloadsDetailHead { .. }) => {
+        UpdatePayload::DownloadsDetailHead { .. } => {
             let mut rows = Vec::new();
             let mut chunks: Vec<(u32, Vec<mineral_protocol::SongDownloadView>)> = Vec::new();
-            for payload in parts.drain(1..) {
+            for payload in parts {
                 match payload {
                     UpdatePayload::DownloadsDetailPart { offset, rows: part } => {
                         chunks.push((offset, part));
@@ -284,8 +264,7 @@ fn merge_parts(parts: Vec<Option<UpdatePayload>>) -> Result<UpdatePayload, Assem
             }
             Ok(UpdatePayload::DownloadsDetailSnapshot(rows))
         }
-        Some(_) => Err(AssemblyError::UnexpectedPayload),
-        None => Err(AssemblyError::EmptyPayload),
+        _ => Err(AssemblyError::UnexpectedPayload),
     }
 }
 
@@ -295,7 +274,7 @@ fn estimate_bytes(payload: &UpdatePayload) -> usize {
         UpdatePayload::Player { sync, .. } => sync
             .queue
             .as_ref()
-            .map_or(256, |queue| queue.queue.len().saturating_mul(256)),
+            .map_or(256, |queue| queue.len().saturating_mul(256)),
         UpdatePayload::PlayerQueuePart { queue, .. } => queue.len().saturating_mul(256),
         UpdatePayload::DownloadsDetailSnapshot(rows) => rows.len().saturating_mul(512),
         UpdatePayload::DownloadsDetailPart { rows, .. } => rows.len().saturating_mul(512),

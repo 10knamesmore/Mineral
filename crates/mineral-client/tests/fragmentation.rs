@@ -10,9 +10,9 @@ use mineral_common::revision::Revision;
 use mineral_model::Song;
 use mineral_protocol::{
     DownloadId, DownloadOrigin, DownloadStatus, MessageBatch, OperationResult, PlayCursor,
-    PlayMode, PlayerSync, PlayerVersions, QueueSync, Request, SessionMessage, SessionResult,
-    SongDownloadView, SubscriptionId, SubscriptionTopic, UpdateEnvelope, UpdatePayload,
-    assembly_limits, fragment_download_detail, fragment_player_update,
+    PlayMode, PlayerSync, PlayerVersions, Request, SessionMessage, SessionResult, SongDownloadView,
+    SubscriptionId, SubscriptionTopic, UpdateEnvelope, UpdatePayload, assembly_limits,
+    fragment_download_detail, fragment_player_update,
 };
 use tokio::time::timeout;
 
@@ -54,10 +54,7 @@ fn sync_with_queue(version: Revision, queue: Vec<Song>) -> PlayerSync {
         cursor: PlayCursor::default(),
         play_mode: PlayMode::default(),
         play_origin: None,
-        queue: Some(QueueSync {
-            queue,
-            original_queue: None,
-        }),
+        queue: Some(queue),
         current: None,
     }
 }

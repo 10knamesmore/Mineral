@@ -699,7 +699,7 @@ mod tests {
                 .iter()
                 .map(|entry| entry.data.song.clone())
                 .collect::<Vec<_>>();
-            app.state.models.player.queue = songs.iter().take(500).cloned().collect();
+            app.state.models.queue.songs = songs.iter().take(500).cloned().collect();
             let container = Box::new(ContainerRef::Playlist(Box::new(playlist.clone())));
             let (operation, action) = if mode == PlayMode::Append {
                 ("append", MenuAction::AppendContainer(container))
@@ -853,7 +853,7 @@ mod tests {
     #[test]
     fn container_play_next_submits_one_batch_in_order() -> color_eyre::Result<()> {
         let (mut app, _ops) = app_with_library_probed(/*len*/ 1, /*sel_track*/ 0)?;
-        app.state.models.player.queue = endserenading(1);
+        app.state.models.queue.songs = endserenading(1);
         let queue_ops = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let queue_contexts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         app.client = std::sync::Arc::new(crate::test_support::TestClient {
@@ -902,7 +902,7 @@ mod tests {
     fn container_play_next_on_empty_queue_keeps_insert_intent() -> color_eyre::Result<()> {
         let (mut app, queue_ops) = app_with_library_probed(/*len*/ 1, /*sel_track*/ 0)?;
         assert!(
-            app.state.models.player.queue.is_empty(),
+            app.state.models.queue.songs.is_empty(),
             "前置:本地队列应为空"
         );
         let album = album_with_songs("al1", 2);

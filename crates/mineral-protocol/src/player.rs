@@ -253,7 +253,7 @@ impl PlayCursor {
 /// 版本只在当前会话内使用，断连后不跨会话复用。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PlayerVersions {
-    /// queue + original_queue 的版本。
+    /// 当前播放队列的版本。
     pub queue: Option<Revision>,
 
     /// current song、media facts 与 lyrics 的版本。
@@ -278,21 +278,11 @@ pub struct PlayerSync {
     /// 当前在播音频的来源(下载 / 缓存 / 远端);`None` = 未知。轻段。
     pub play_origin: Option<PlaybackOrigin>,
 
-    /// client 的 queue 版本落后时才 `Some`。
-    pub queue: Option<QueueSync>,
+    /// 按实际播放顺序排列的队列。`None` 保留原值，`Some(vec![])` 清空队列。
+    pub queue: Option<Vec<Song>>,
 
     /// client 的 current 版本落后时才 `Some`。
     pub current: Option<CurrentSync>,
-}
-
-/// [`PlayerSync`] 的 queue 重段:整队列 + shuffle 原序,随 `queue` 版本整体更替。
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct QueueSync {
-    /// 当前 queue 列表(顺序模式 = 原序;shuffle 模式 = 洗过)。
-    pub queue: Vec<Song>,
-
-    /// Shuffle 进入时保存的原序;非 Shuffle 状态恒 `None`。
-    pub original_queue: Option<Vec<Song>>,
 }
 
 /// 当前曲的进入档位——它是怎么进播放的。

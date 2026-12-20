@@ -381,8 +381,8 @@ fn prepare_fullscreen_cover(area: Rect, steady: Option<Rect>, state: &mut AppSta
             .filter_map(|index| {
                 state
                     .models
-                    .player
                     .queue
+                    .songs
                     .get(index)
                     .and_then(|song| song.cover_url.clone())
             })

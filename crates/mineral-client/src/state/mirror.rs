@@ -54,9 +54,6 @@ pub struct PlayerMirror {
     /// 队列(顺序模式 = 原序;shuffle = 洗过)。
     queue: Vec<mineral_model::Song>,
 
-    /// shuffle 原序。
-    original_queue: Option<Vec<mineral_model::Song>>,
-
     /// 当前曲重段(收到过 current 段才有值)。
     current: Option<mineral_protocol::CurrentSync>,
 }
@@ -92,12 +89,6 @@ impl PlayerMirror {
         &self.queue
     }
 
-    /// shuffle 原序。
-    #[must_use]
-    pub fn original_queue(&self) -> Option<&[mineral_model::Song]> {
-        self.original_queue.as_deref()
-    }
-
     /// 当前曲重段;`None` = 尚未收到。
     #[must_use]
     pub fn current(&self) -> Option<&mineral_protocol::CurrentSync> {
@@ -108,14 +99,13 @@ impl PlayerMirror {
     ///
     /// # Params:
     ///   - `sync`: 版本门控结果
-    fn apply(&mut self, sync: PlayerSync) {
+    pub fn apply(&mut self, sync: PlayerSync) {
         self.versions = sync.versions;
         self.cursor = sync.cursor;
         self.play_mode = sync.play_mode;
         self.play_origin = sync.play_origin;
         if let Some(queue) = sync.queue {
-            self.queue = queue.queue;
-            self.original_queue = queue.original_queue;
+            self.queue = queue;
         }
         if let Some(current) = sync.current {
             self.current = Some(current);

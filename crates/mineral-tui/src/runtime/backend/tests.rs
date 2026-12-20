@@ -1,6 +1,5 @@
 //! 生产任务提交器在真实 socket 背压下的恢复验证。
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use color_eyre::eyre::eyre;
@@ -13,7 +12,7 @@ use mineral_protocol::{
 };
 use mineral_task::{ChannelFetchKind, Priority, TaskKind};
 
-use super::{Backend, BackendBootstrap, ClientBackend, CompletionQueue};
+use super::{Backend, ClientBackend};
 
 /// 页面各提交一次即可；统一推进在容量恢复后发完任务，不依赖页面重新登记任务。
 #[tokio::test]
@@ -84,11 +83,7 @@ async fn shared_submitter_delivers_tasks_after_socket_backpressure() -> color_ey
             },
         )
         .await?;
-        let backend = ClientBackend::new(
-            Arc::new(client),
-            BackendBootstrap::default(),
-            CompletionQueue::new(),
-        );
+        let backend = ClientBackend::new(client);
         for task in &tasks {
             backend.submit_task(task.clone(), Priority::Background);
         }

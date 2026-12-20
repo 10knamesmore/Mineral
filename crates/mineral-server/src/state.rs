@@ -8,7 +8,6 @@ use mineral_model::{Envelope, PlaybackMediaInfo, Song, SongId};
 use mineral_playback::DirectMedia;
 use mineral_protocol::{
     AdvanceKind, CurrentSync, PlayCursor, PlayMode, PlaybackOrigin, PlayerSync, PlayerVersions,
-    QueueSync,
 };
 use tokio::sync::watch;
 
@@ -194,10 +193,7 @@ impl State {
     /// # Return:
     ///   组装好的 [`PlayerSync`]。
     pub(crate) fn sync(&self, known: PlayerVersions) -> PlayerSync {
-        let queue = (known.queue != Some(self.queue_version)).then(|| QueueSync {
-            queue: self.queue.clone(),
-            original_queue: self.original_queue.clone(),
-        });
+        let queue = (known.queue != Some(self.queue_version)).then(|| self.queue.clone());
         let current = (known.current != Some(self.current_version)).then(|| CurrentSync {
             current_song: self.current_song.clone(),
             direct_media: self.direct_media.clone(),
@@ -304,8 +300,7 @@ mod tests {
         assert_eq!(sync.cursor, PlayCursor::InQueue(1));
         assert_eq!(sync.play_mode, PlayMode::RepeatAll);
         let q = sync.queue.ok_or_else(|| eyre!("queue 重段应存在"))?;
-        assert_eq!(q.queue.len(), 2);
-        assert!(q.original_queue.is_none());
+        assert_eq!(q.len(), 2);
         let c = sync.current.ok_or_else(|| eyre!("current 重段应存在"))?;
         assert_eq!(c.current_song, Some(song("b")));
         Ok(())

@@ -303,7 +303,7 @@ impl App {
                 self.client.stop_download(id);
             }
             OverlayAction::PlayQueueIndex(i) => {
-                if let Some(song) = self.state.models.player.queue.get(i).cloned() {
+                if let Some(song) = self.state.models.queue.songs.get(i).cloned() {
                     self.client.play_song(song);
                 }
             }
@@ -361,7 +361,7 @@ impl App {
         let fallback = self.state.queue_current_index().unwrap_or(0);
         let sel = self
             .queue_cursor_memo
-            .filter(|at| *at < self.state.models.player.queue.len())
+            .filter(|at| *at < self.state.models.queue.songs.len())
             .unwrap_or(fallback);
         mineral_log::debug!(
             target: "tui",
@@ -394,14 +394,14 @@ impl App {
 #[cfg(test)]
 mod tests {
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
-    use mineral_protocol::{PlayerSync, QueueSync};
-
+    use mineral_common::revision::Revision;
     use mineral_model::{SearchKind, SourceKind};
+    use mineral_protocol::{PlayCursor, PlayerSync, PlayerVersions};
 
     use super::App;
     use crate::test_support::{
         app_with_library, app_with_queue, app_with_queue_probed, app_with_queue_volume_probed,
-        endserenading,
+        endserenading, sync_player,
     };
 
     /// 喂一个 Press 键给 App(走真实事件入口 `handle_event`)。
@@ -456,9 +456,9 @@ mod tests {
         press(&mut app, KeyCode::Char('j'));
         assert_eq!(app.overlays.queue_sel(), Some(2));
         // 轻量同步不应丢失光标记忆。
-        app.apply_player_sync(PlayerSync::default());
+        app.sync_player();
         press(&mut app, KeyCode::Tab);
-        app.apply_player_sync(PlayerSync::default());
+        app.sync_player();
         press(&mut app, KeyCode::Tab);
         assert_eq!(app.overlays.queue_sel(), Some(2), "重开落回上次位置");
         Ok(())
@@ -529,14 +529,15 @@ mod tests {
         // 模拟一次 server tick:sync 带不同的在播锚点(= 2)+ queue 重段。
         // UI 光标不应被这个值覆盖(只 clamp 防越界)。
         let sync = PlayerSync {
-            queue: Some(QueueSync {
-                queue: endserenading(6),
-                original_queue: None,
-            }),
-            cursor: mineral_protocol::PlayCursor::InQueue(2),
+            versions: PlayerVersions {
+                queue: Some(Revision::default()),
+                current: None,
+            },
+            queue: Some(endserenading(6)),
+            cursor: PlayCursor::InQueue(2),
             ..Default::default()
         };
-        app.apply_player_sync(sync);
+        sync_player(&mut app, sync);
         assert_eq!(
             app.overlays.queue_sel(),
             Some(4),

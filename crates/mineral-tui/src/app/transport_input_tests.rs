@@ -6,7 +6,7 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use mineral_protocol::{PlayMode, PlayerSync};
 
 use super::App;
-use crate::test_support::{TestClient, app_with_queue};
+use crate::test_support::{TestClient, app_with_queue, sync_player};
 
 /// 从真实事件入口送入一个默认无修饰按键。
 fn press(app: &mut App, key: char) {
@@ -140,10 +140,11 @@ fn volume_and_mode_update_after_backend_confirmation() -> color_eyre::Result<()>
             playing: true,
             ..Default::default()
         });
-    app.apply_player_sync(PlayerSync {
+    let sync = PlayerSync {
         play_mode: PlayMode::RepeatOne,
         ..Default::default()
-    });
+    };
+    sync_player(&mut app, sync);
     assert_eq!(app.state.models.playback.volume_pct, 55);
     assert_eq!(app.state.models.playback.mode, PlayMode::RepeatOne);
     assert!(app.state.models.playback.playing);

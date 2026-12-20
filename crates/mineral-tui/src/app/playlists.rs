@@ -10,7 +10,7 @@ use mineral_protocol::PlaylistOp;
 impl App {
     /// 为当前队列打开空名称输入框。
     pub(crate) fn open_save_queue_prompt(&mut self) {
-        if self.state.models.player.queue.is_empty() {
+        if self.state.models.queue.songs.is_empty() {
             return;
         }
         let prompt = TextPrompt::new("Save queue as playlist", |text| {

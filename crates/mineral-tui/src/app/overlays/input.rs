@@ -20,9 +20,9 @@ pub(crate) fn environment<'a>(state: &'a AppState, theme: &'a Theme) -> OverlayE
 /// 队列不借用整个播放器或歌曲库，只接收本面板实际使用的事实。
 pub(crate) fn queue(state: &AppState) -> QueueInput<'_> {
     QueueInput {
-        queue: &state.models.player.queue,
+        queue: &state.models.queue.songs,
         current: state.queue_current_index(),
-        attached: state.models.player.cursor.is_attached(),
+        attached: state.models.queue.cursor.is_attached(),
         position_ms: state.models.playback.position_ms,
         playing: state.models.playback.playing,
         liked: &state.models.library.liked_ids,

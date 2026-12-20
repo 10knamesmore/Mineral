@@ -18,4 +18,4 @@ mod tests;
 
 pub(crate) use client::ClientBackend;
 pub(crate) use completion::{Completion, CompletionQueue};
-pub(crate) use port::{Backend, BackendBootstrap};
+pub(crate) use port::Backend;

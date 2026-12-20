@@ -610,7 +610,7 @@ mod tests {
 
         let mut app = app_with_queue(/*len*/ 1, /*current_idx*/ 0)?;
         let url = MediaUrl::remote("https://example.com/c.jpg")?;
-        if let Some(song) = app.state.models.player.current.as_mut() {
+        if let Some(song) = app.state.models.playback.track.as_mut() {
             song.cover_url = Some(url.clone());
         }
         let palette = CoverPalette::new(vec![Rgb::new(20, 20, 120), Rgb::new(220, 60, 60)])

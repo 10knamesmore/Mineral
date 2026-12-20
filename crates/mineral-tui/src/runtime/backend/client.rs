@@ -13,16 +13,13 @@ use mineral_protocol::{
 use mineral_task::{Priority, Snapshot, TaskKind};
 
 use super::completion::{Completion, CompletionQueue};
-use super::port::{Backend, BackendBootstrap};
+use super::port::Backend;
 use super::task_submissions::TaskSubmissions;
 
-/// 生产实现:`mineral-client` 会话 + 自举缓存。
+/// 持有 TUI 会话，管理待提交任务和操作回执。
 pub(crate) struct ClientBackend {
     /// 会话 client。
-    client: Arc<Client>,
-
-    /// 启动自举数据。
-    bootstrap: BackendBootstrap,
+    client: Client,
 
     /// 完成事件队列。
     completions: Arc<CompletionQueue>,
@@ -32,22 +29,12 @@ pub(crate) struct ClientBackend {
 }
 
 impl ClientBackend {
-    /// 组装生产后端。
-    ///
-    /// # Params:
-    ///   - `client`: 已连接的会话 client
-    ///   - `bootstrap`: 启动自举数据
-    ///   - `completions`: 完成事件队列
+    /// 接管已建立订阅的客户端会话。
     #[must_use]
-    pub(crate) fn new(
-        client: Arc<Client>,
-        bootstrap: BackendBootstrap,
-        completions: Arc<CompletionQueue>,
-    ) -> Self {
+    pub(crate) fn new(client: Client) -> Self {
         Self {
             client,
-            bootstrap,
-            completions,
+            completions: CompletionQueue::new(),
             task_submissions: parking_lot::Mutex::new(TaskSubmissions::default()),
         }
     }
@@ -122,10 +109,6 @@ impl Backend for ClientBackend {
             self.client.set_audio_output(target),
             Completion::AudioOutputSelected,
         );
-    }
-
-    fn bootstrap(&self) -> BackendBootstrap {
-        self.bootstrap.clone()
     }
 
     fn completions(&self) -> &Arc<CompletionQueue> {

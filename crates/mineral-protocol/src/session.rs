@@ -252,9 +252,6 @@ pub enum UpdatePayload {
 
         /// 本片携带的队列条目。
         queue: Vec<Song>,
-
-        /// shuffle 原序(仅第一片携带,其余片为 `None`)。
-        original_queue: Option<Vec<Song>>,
     },
 
     /// 播放锚点(位置 / 音量 / 状态;client 用本地单调钟推进展示)。
@@ -496,8 +493,10 @@ pub fn fragment_player_update(
     version: Revision,
     mut sync: PlayerSync,
 ) -> Vec<SessionMessage> {
-    let queue = sync.queue.take();
-    let Some(mut queue) = queue else {
+    let Some(queue) = sync
+        .queue
+        .take_if(|songs| songs.len() > PLAYER_QUEUE_PART_ROWS)
+    else {
         return vec![SessionMessage::Update(UpdateEnvelope {
             subscription,
             version,
@@ -509,22 +508,7 @@ pub fn fragment_player_update(
             },
         })];
     };
-    let rows = queue.queue.len();
-    if rows <= PLAYER_QUEUE_PART_ROWS {
-        sync.queue = Some(queue);
-        return vec![SessionMessage::Update(UpdateEnvelope {
-            subscription,
-            version,
-            parts: 1,
-            index: 0,
-            payload: UpdatePayload::Player {
-                sync: Box::new(sync),
-                queue_parts: 0,
-            },
-        })];
-    }
-    let original = queue.original_queue.take();
-    let part_count = rows.div_ceil(PLAYER_QUEUE_PART_ROWS);
+    let part_count = queue.len().div_ceil(PLAYER_QUEUE_PART_ROWS);
     let parts = u32::try_from(part_count).unwrap_or(u32::MAX);
     let mut out = Vec::with_capacity(part_count.saturating_add(1));
     out.push(SessionMessage::Update(UpdateEnvelope {
@@ -537,7 +521,8 @@ pub fn fragment_player_update(
             queue_parts: parts,
         },
     }));
-    for (chunk_index, chunk) in queue.queue.chunks(PLAYER_QUEUE_PART_ROWS).enumerate() {
+    let mut songs = queue.into_iter();
+    for chunk_index in 0..part_count {
         let index = u32::try_from(chunk_index.saturating_add(1)).unwrap_or(u32::MAX);
         let offset =
             u32::try_from(chunk_index.saturating_mul(PLAYER_QUEUE_PART_ROWS)).unwrap_or(u32::MAX);
@@ -548,9 +533,7 @@ pub fn fragment_player_update(
             index,
             payload: UpdatePayload::PlayerQueuePart {
                 offset,
-                queue: chunk.to_vec(),
-                // 原序只在第一片携带(整段一次性重建,避免逐片重复大载荷)。
-                original_queue: (chunk_index == 0).then(|| original.clone()).flatten(),
+                queue: songs.by_ref().take(PLAYER_QUEUE_PART_ROWS).collect(),
             },
         }));
     }

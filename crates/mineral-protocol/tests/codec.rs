@@ -7,8 +7,8 @@ use mineral_model::{BitRate, PlaylistId, SongId, SourceKind};
 use mineral_protocol::{
     AdvanceKind, CurrentSync, DownloadId, DownloadOrigin, DownloadStatus, DownloadSummary,
     DownloadTarget, DownloadWave, FailureKind, OperationFailure, PlayMode, PlayerSync,
-    PlayerVersions, QueueSync, Request, Response, SongDownloadView, SongStatsWire, StoreValue,
-    framed, recv, send,
+    PlayerVersions, Request, Response, SongDownloadView, SongStatsWire, StoreValue, framed, recv,
+    send,
 };
 use mineral_task::{ChannelFetchKind, Priority, TaskKind};
 use mineral_test::song;
@@ -250,7 +250,7 @@ async fn round_trip_love_and_stats() -> color_eyre::Result<()> {
     Ok(())
 }
 
-/// 双重段齐发(Shuffle + original_queue + current)的 PlayerSync 完整往返。
+/// 洗牌模式下，播放队列和当前曲一起往返。
 #[tokio::test]
 async fn round_trip_player_sync_rich() -> color_eyre::Result<()> {
     let sync = PlayerSync {
@@ -261,10 +261,7 @@ async fn round_trip_player_sync_rich() -> color_eyre::Result<()> {
         cursor: mineral_protocol::PlayCursor::InQueue(1),
         play_mode: PlayMode::Shuffle,
         play_origin: None,
-        queue: Some(QueueSync {
-            queue: vec![song("a"), song("b"), song("c")],
-            original_queue: Some(vec![song("a"), song("b"), song("c")]),
-        }),
+        queue: Some(vec![song("a"), song("b"), song("c")]),
         current: Some(CurrentSync {
             current_song: Some(song("b")),
             direct_media: None,

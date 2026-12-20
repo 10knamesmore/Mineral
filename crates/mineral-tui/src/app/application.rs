@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use mineral_client::connection::Bootstrap;
 use ratatui::layout::Position;
 use rustc_hash::FxHashMap;
 
@@ -136,6 +137,7 @@ impl App {
     ///
     /// # Params:
     ///   - `client`: 跟 server 交互的句柄
+    ///   - `bootstrap`: 连接时取得的各来源和 daemon 服务能力
     ///   - `images`: 已完成 worker 与 terminal backend 接线的图片引擎
     ///   - `launch_anchor`: 进 alternate screen 前捕获的光标位置,作整屏 expand/collapse
     ///     的缩放锚点;`None`(无 TTY)时缩放退化回屏幕居中
@@ -143,6 +145,7 @@ impl App {
     ///   - `ui_prefs`: 已读回初值的 UI 偏好句柄(歌词副轨档在此落进 state)
     pub fn new(
         client: Arc<dyn Backend>,
+        bootstrap: Bootstrap,
         images: ImageEngine,
         launch_anchor: Option<Position>,
         cfg: Arc<crate::config::TuiConfig>,
@@ -153,7 +156,6 @@ impl App {
         let theme_base = Theme::from_config(&cfg, &terminal_colors);
         let theme = Arc::new(theme_base);
         let keymap = Keymap::from_config(cfg.keys(), cfg.behavior());
-        let bootstrap = client.bootstrap();
         let anim = cfg.animation();
         let tick_ms = *anim.frame_tick_ms();
         let accent_fade = crate::render::accent::AccentFade::new(
@@ -172,7 +174,7 @@ impl App {
         let window_title = WindowTitle::new(cfg.window_title());
         let mut state = AppState::new(cfg, images);
         // 各源能力声明:连接后自举一次进镜像,UI 据此画入口。
-        state.models.caps = bootstrap.channel_caps.into_iter().collect();
+        state.models.caps = bootstrap.caps.into_iter().collect();
         state.models.service_info = bootstrap.service_info;
         // 跨会话保留的歌词副轨档:即使当前歌缺该副轨,渲染端也会优雅回落原文。
         state.ui.browse.lyrics.extra = ui_prefs.initial_lyric_extra();

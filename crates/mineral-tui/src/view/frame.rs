@@ -541,7 +541,7 @@ mod tests {
         // —— 预编码要求图已就绪(否则该首仍等 fetch,后续帧再预热)。
         for i in 0..3 {
             let url = MediaUrl::remote(&format!("https://prewarm/{i}.jpg"))?;
-            if let Some(s) = app.state.models.player.queue.get_mut(i) {
+            if let Some(s) = app.state.models.queue.songs.get_mut(i) {
                 s.cover_url = Some(url.clone());
             }
             if i <= 1 {
@@ -554,7 +554,7 @@ mod tests {
             }
         }
         // 重新同步在播曲(带上刚塞的封面 URL)。
-        app.state.models.playback.track = app.state.models.player.queue.first().cloned();
+        app.state.models.playback.track = app.state.models.queue.songs.first().cloned();
         // 稳态全屏:一步推到满值。
         let mut fs = Toggle::new(1);
         fs.set(true);
@@ -588,7 +588,7 @@ mod tests {
         app.state.resources.images.start_test_encoder();
         for i in 0..3 {
             let url = MediaUrl::remote(&format!("https://prewarm/{i}.jpg"))?;
-            if let Some(s) = app.state.models.player.queue.get_mut(i) {
+            if let Some(s) = app.state.models.queue.songs.get_mut(i) {
                 s.cover_url = Some(url.clone());
             }
             let img = image::DynamicImage::ImageRgba8(image::RgbaImage::new(64, 64));
@@ -598,7 +598,7 @@ mod tests {
                 .cache
                 .insert_test(&url, Arc::new(img))?;
         }
-        app.state.models.playback.track = app.state.models.player.queue.get(1).cloned();
+        app.state.models.playback.track = app.state.models.queue.songs.get(1).cloned();
         let mut fs = Toggle::new(1);
         fs.set(true);
         fs.tick();

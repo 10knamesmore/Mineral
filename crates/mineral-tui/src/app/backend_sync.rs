@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use mineral_client::operation::{Outcome, SubmitError};
 use mineral_model::{CollectionCategory, RefreshScope};
-use mineral_protocol::{PlayerSync, QueueEditOutcome, QueueSync, SubscriptionTopic};
+use mineral_protocol::{QueueEditOutcome, SubscriptionTopic};
 use mineral_task::{ChannelFetchKind, Priority, TaskKind};
 
 use crate::components::toast::notifications::{TextTint, tinted_text_item};
@@ -42,40 +42,7 @@ impl App {
         anchor.position_ms = position;
         self.state.models.playback.apply_audio_snapshot(anchor);
 
-        // 模式、光标和来源每帧读取;队列与当前曲重段按版本复制。
-        let known = self.state.models.player.versions;
-        let mut sync = None;
-        self.client.with_player(&mut |player| {
-            self.state.models.playback.mode = player.play_mode();
-            self.state.models.playback.play_origin = player.play_origin();
-            self.state.models.player.cursor = player.cursor();
-
-            let versions = player.versions();
-            if versions != known {
-                sync = Some(PlayerSync {
-                    versions,
-                    cursor: player.cursor(),
-                    play_mode: player.play_mode(),
-                    play_origin: player.play_origin(),
-                    queue: (known.queue != versions.queue).then(|| QueueSync {
-                        queue: player.queue().to_vec(),
-                        original_queue: player
-                            .original_queue()
-                            .map(<[mineral_model::Song]>::to_vec),
-                    }),
-                    current: (known.current != versions.current)
-                        .then(|| player.current().cloned())
-                        .flatten(),
-                });
-            }
-        });
-        if let Some(sync) = sync {
-            self.apply_player_sync(sync);
-        }
-        self.state
-            .ui
-            .transport
-            .sync_mode(self.state.models.playback.mode, self.state.cfg.animation());
+        self.sync_player();
 
         if let Some(tasks) = self.client.tasks() {
             self.state.models.tasks_snapshot = tasks;
@@ -296,12 +263,12 @@ mod tests {
     #[test]
     fn backend_sync_refreshes_light_state_without_section_changes() -> color_eyre::Result<()> {
         let mut app = app_with_queue(3, /*current_idx*/ 0)?;
-        let queue_before = app.state.models.player.queue.clone();
-        let current_before = app.state.models.player.current.clone();
-        let versions_before = app.state.models.player.versions;
+        let queue_before = app.state.models.queue.songs.clone();
+        let current_before = app.state.models.playback.track.clone();
+        let versions_before = app.state.models.versions;
         app.state.models.playback.mode = PlayMode::RepeatOne;
         app.state.models.playback.play_origin = Some(PlaybackOrigin::Remote);
-        app.state.models.player.cursor = PlayCursor::InQueue(2);
+        app.state.models.queue.cursor = PlayCursor::InQueue(2);
 
         // 测试后端的镜像是顺序播放,与 UI 持有相同的重段版本。
         app.client.with_player(&mut |player| {
@@ -312,10 +279,9 @@ mod tests {
 
         assert_eq!(app.state.models.playback.mode, PlayMode::Sequential);
         assert_eq!(app.state.models.playback.play_origin, None);
-        assert_eq!(app.state.models.player.cursor, PlayCursor::InQueue(0));
-        assert_eq!(app.state.models.player.versions, versions_before);
-        assert_eq!(app.state.models.player.queue, queue_before);
-        assert_eq!(app.state.models.player.current, current_before);
+        assert_eq!(app.state.models.queue.cursor, PlayCursor::InQueue(0));
+        assert_eq!(app.state.models.versions, versions_before);
+        assert_eq!(app.state.models.queue.songs, queue_before);
         assert_eq!(app.state.models.playback.track, current_before);
         Ok(())
     }

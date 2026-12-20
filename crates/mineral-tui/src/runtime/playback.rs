@@ -1,7 +1,8 @@
-//! 播放 view-model。状态由 [`mineral_audio::AudioHandle::snapshot`] 在每个 UI tick 灌入。
+//! 当前曲目及播放进度、媒体信息和波形的展示状态。
 
 use mineral_audio::{AudioBackend, AudioSnapshot, Bps};
 use mineral_model::{DirectMedia, Envelope, PlaybackMediaInfo, Song, SongId};
+use mineral_protocol::AdvanceKind;
 pub use mineral_protocol::{PlayMode, PlaybackOrigin};
 
 use crate::render::anim::Transition;
@@ -9,8 +10,11 @@ use crate::render::anim::Transition;
 /// 播放视图模型;真值在 audio engine,这里只缓存 UI 当帧需要的字段。
 #[derive(Clone, Debug)]
 pub struct Playback {
-    /// 当前曲目(没有就播不出来)。
+    /// 当前曲目，从队列移除后仍可继续播放。
     pub track: Option<Song>,
+
+    /// 当前曲目的进入方式，决定封面转场方向。
+    pub advance: Option<AdvanceKind>,
 
     /// 进度(ms)。
     pub position_ms: u64,
@@ -183,6 +187,7 @@ impl Playback {
     pub fn new() -> Self {
         Self {
             track: None,
+            advance: None,
             position_ms: 0,
             playing: false,
             volume_pct: 100,

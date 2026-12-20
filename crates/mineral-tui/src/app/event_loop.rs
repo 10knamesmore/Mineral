@@ -80,7 +80,7 @@ impl App {
                 None
             };
             let title_ctx = TitleContext {
-                song: self.state.models.player.current.as_ref(),
+                song: self.state.models.playback.track.as_ref(),
                 playing: self.state.models.playback.playing,
                 connected: self.client.connected(),
                 position_ms: self.state.models.playback.position_ms,
@@ -165,7 +165,7 @@ impl App {
             .as_ref()
             .and_then(|track| track.cover_url.clone());
         // 当前曲的进入档位是 server 事实:切歌转场据此定向,`Prev` 之外都按下一首。
-        let advance = self.state.models.player.current_advance;
+        let advance = self.state.models.playback.advance;
         let fullscreen_stable = self.state.ui.browse.fullscreen.at_max();
         self.state.resources.images.tick();
         self.state.ui.cover.tick(
@@ -223,7 +223,7 @@ impl App {
             covers_cached = s.resources.images.cache.len(),
             covers_pending = s.resources.images.loading_count(),
             liked,
-            queue_len = s.models.player.queue.len(),
+            queue_len = s.models.queue.songs.len(),
             events_dropped = self.client.events_dropped(),
             "tui status"
         );

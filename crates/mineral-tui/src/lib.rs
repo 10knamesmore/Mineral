@@ -32,7 +32,7 @@ use app::App;
 use image::fetch::CoverFetcher;
 use image::graphics::{TerminalGraphics, query_cell_pixels};
 use image::{ImageEngine, KittyImageRegistry};
-use runtime::backend::{Backend, BackendBootstrap, ClientBackend, CompletionQueue};
+use runtime::backend::ClientBackend;
 use runtime::ui::prefs::{UiPrefs, open_tui_store};
 use terminal::ColorReplies;
 use tui::Tui;
@@ -101,17 +101,7 @@ pub async fn run() -> Result<()> {
     let socket = mineral_paths::socket_path()?;
     let kill_on_exit = *cfg.behavior().kill_spawned_daemon_on_exit();
     let (client, handle) = runtime::daemon::ensure(&socket, kill_on_exit).await?;
-    let client = Arc::new(client);
-    let result = match build_backend(Arc::clone(&client)).await {
-        Ok(backend) => run_app(
-            Arc::new(backend),
-            Arc::clone(&client),
-            cover_fetcher,
-            ui_prefs,
-            startup,
-        ),
-        Err(error) => Err(error),
-    };
+    let result = run_app(client, cover_fetcher, ui_prefs, startup).await;
     // TUI 退出:仅当本次亲手 spawn 了 daemon 才按旋钮收尾;attach 已有的
     // (handle 为 None)留着不动。
     if let Some(handle) = handle {
@@ -120,14 +110,13 @@ pub async fn run() -> Result<()> {
     result
 }
 
-/// 申请常驻订阅、拉齐自举数据并组装生产后端。
-///
-/// # Params:
-///   - `client`: 已连接的会话 client
-///
-/// # Return:
-///   后端实现(完成事件队列挂在它身上)。
-async fn build_backend(client: Arc<Client>) -> Result<ClientBackend> {
+/// 建立常驻订阅、读取启动能力，然后接管终端并运行事件循环。
+async fn run_app(
+    client: Client,
+    cover_fetcher: CoverFetcher,
+    ui_prefs: UiPrefs,
+    startup: runtime::tui_script::TuiStartup,
+) -> Result<()> {
     // 常驻订阅:播放 / 锚点 / 任务 / 下载摘要 / 事件类别 / PCM。
     for topic in [
         SubscriptionTopic::Player,
@@ -142,30 +131,8 @@ async fn build_backend(client: Arc<Client>) -> Result<ClientBackend> {
     ] {
         client.subscribe(topic)?;
     }
-    // 自举能力表(失败时退化为空表,UI 照常可用)。
-    let initial = client.bootstrap().await;
-    let bootstrap = BackendBootstrap {
-        channel_caps: initial.caps,
-        service_info: initial.service_info,
-    };
-    let completions = CompletionQueue::new();
-    Ok(ClientBackend::new(client, bootstrap, completions))
-}
+    let bootstrap = client.bootstrap().await;
 
-/// 进 alternate screen,探测终端图片能力,跑 [`App::run`] 直到退出,最后还原终端。
-///
-/// # Params:
-///   - `backend`: 后端端口(生产实现为 client 会话)
-///   - `client`: 持有至 UI 退出的会话句柄
-///   - `ui_prefs`: 已读回初值的 UI 偏好句柄
-///   - `startup`: 已成功求值的本地配置与 VM，或待展示的启动错误
-fn run_app(
-    backend: Arc<dyn Backend>,
-    client: Arc<Client>,
-    cover_fetcher: CoverFetcher,
-    ui_prefs: UiPrefs,
-    startup: runtime::tui_script::TuiStartup,
-) -> Result<()> {
     let cfg = Arc::clone(&startup.config);
     let timeout = Duration::from_millis(*cfg.theme().query_timeout_ms());
     let mut tui = Tui::new()?;
@@ -192,7 +159,8 @@ fn run_app(
     tui.manage_kitty_images(kitty_images);
     let images = ImageEngine::new(Arc::clone(&cfg), cover_fetcher, graphics, cell_pixels);
     let mut app = App::new(
-        backend,
+        Arc::new(ClientBackend::new(client)),
+        bootstrap,
         images,
         tui.launch_cursor(),
         cfg,
@@ -202,6 +170,5 @@ fn run_app(
     app.apply_tui_startup(startup);
     let result = app.run(&mut tui);
     tui.exit()?;
-    drop(client);
     result
 }

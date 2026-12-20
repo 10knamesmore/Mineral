@@ -88,7 +88,7 @@ impl App {
     ///
     /// 不复用 browse 页那条路径:那条按「当前 View 的选中曲」取歌,而浮层自持光标。
     fn toggle_love_queue_index(&mut self, idx: usize) {
-        let Some(song) = self.state.models.player.queue.get(idx).cloned() else {
+        let Some(song) = self.state.models.queue.songs.get(idx).cloned() else {
             return;
         };
         self.client.toggle_love(song.clone());
@@ -97,7 +97,7 @@ impl App {
 
     /// 下载队列第 `idx` 项。
     fn download_queue_index(&mut self, idx: usize) {
-        let Some(song) = self.state.models.player.queue.get(idx).cloned() else {
+        let Some(song) = self.state.models.queue.songs.get(idx).cloned() else {
             return;
         };
         self.client
@@ -106,13 +106,12 @@ impl App {
 
     fn request_queue_reorder(&mut self, idx: usize, direction: ReorderDirection) {
         if self.queue_edits.reorder.is_none() {
-            let player = &self.state.models.player;
-            let Some(song) = player.queue.get(idx) else {
+            let Some(song) = self.state.models.queue.songs.get(idx) else {
                 return;
             };
             self.queue_edits.reorder = Some(QueueReorder {
                 anchor: QueueAnchor::new(idx, song.id.clone()),
-                queue_version: player.versions.queue,
+                queue_version: self.state.models.versions.queue,
                 next_direction: None,
             });
         }
@@ -162,7 +161,7 @@ impl App {
             let Some(committed) = pending.queue_version else {
                 return;
             };
-            let observed = self.state.models.player.versions.queue;
+            let observed = self.state.models.versions.queue;
             if observed < Some(committed) {
                 return;
             }
@@ -193,14 +192,14 @@ impl App {
         let Some(reorder) = &mut self.queue_edits.reorder else {
             return;
         };
-        let player = &self.state.models.player;
-        if reorder.queue_version != player.versions.queue {
+        let models = &self.state.models;
+        if reorder.queue_version != models.versions.queue {
             self.cancel_queue_reorder();
             return;
         }
         if let Some(direction) = reorder.next_direction.take()
             && let Some(destination) =
-                direction.destination(reorder.anchor.index, player.queue.len())
+                direction.destination(reorder.anchor.index, models.queue.songs.len())
         {
             let op = QueueOp::Move {
                 at: reorder.anchor.clone(),

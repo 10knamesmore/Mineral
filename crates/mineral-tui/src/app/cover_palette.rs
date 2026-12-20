@@ -14,8 +14,8 @@ impl App {
         let current = self
             .state
             .models
-            .player
-            .current
+            .playback
+            .track
             .as_ref()
             .and_then(|song| song.cover_url.clone());
         let Some(url) = current else {

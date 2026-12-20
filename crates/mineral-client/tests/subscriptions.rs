@@ -529,12 +529,11 @@ fn full_sync(cursor: usize, queue: usize) -> mineral_protocol::PlayerSync {
             current: None,
         },
         cursor: mineral_protocol::PlayCursor::InQueue(cursor),
-        queue: Some(mineral_protocol::QueueSync {
-            queue: (0..queue)
+        queue: Some(
+            (0..queue)
                 .map(|index| mineral_test::song(&format!("q{index}")))
                 .collect(),
-            original_queue: None,
-        }),
+        ),
         ..mineral_protocol::PlayerSync::default()
     }
 }

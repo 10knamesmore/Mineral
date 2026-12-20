@@ -1,55 +1,21 @@
-//! server 权威播放态的 client 端镜像:在播歌、播放队列、洗牌备份、同步版本号。
-//!
-//! 每 tick 由 `apply_player_sync` 按版本门控灌入(重段缺席 = 与已有一致、原地保持)。
-//! 区别于 [`Playback`](crate::runtime::playback::Playback):后者是本地播放状态机
-//! (playing/paused/position/volume,由 audio snapshot 驱动);本域是「队列 + 在播 +
-//! 同步簿记」,由 server 的 `PlayerSync` 驱动。
+//! 播放队列、在播位置和相邻曲目。
 
 use mineral_model::Song;
+use mineral_protocol::{PlayCursor, PlayMode};
 
-/// server 播放态镜像([`AppState`](crate::runtime::state::AppState) 的同步域)。
-pub struct PlayerMirror {
-    /// server 同步的当前在播曲；没有在播曲时为 `None`。
-    pub current: Option<Song>,
+use super::AppState;
 
-    /// 当前曲的进入档位(随 current 段到达;`None` = 尚未收到 / 无在播曲)。全屏切歌转场
-    /// 据此定向:`Prev` 取反向动效,其余(含 `RandomAccess`)都按下一首。
-    pub current_advance: Option<mineral_protocol::AdvanceKind>,
+/// daemon 确认的播放顺序和位置。浮层独立维护用户选择。
+#[derive(Default)]
+pub(crate) struct Queue {
+    /// 按实际播放顺序排列，同一首歌可以出现多次。
+    pub(crate) songs: Vec<Song>,
 
-    /// 浮动 queue 当前曲目列表(后端权威态)。
-    pub queue: Vec<Song>,
-
-    /// server 的「在播位置锚点」:当前在播歌在 `queue` 中的位置(prev/next 由它推进)。
-    /// 渲染 queue 浮层时按此下标为在播行着色并加下划线；队列含重复曲时身份匹配会
-    /// 把全部副本一起点亮,只有下标能精确指出真正在播的那一行。
-    ///
-    /// 悬空态(在播曲已被摘出队列但仍在响)下没有任何一行该被标记。
-    pub cursor: mineral_protocol::PlayCursor,
-
-    /// Shuffle 状态下保存的原始 queue 顺序。退 Shuffle 时还原。
-    /// 非 Shuffle 状态恒为 `None`。
-    pub original_queue: Option<Vec<Song>>,
-
-    /// 上次已应用的 server 状态版本(每 tick 随 PlayerSync 回报)。某片段为 `None`
-    /// 表示还没有已知版本，首次同步必然附带该片段。
-    pub versions: mineral_protocol::PlayerVersions,
+    /// 在播条目的位置，或移除该条目后的接续位置。
+    pub(crate) cursor: PlayCursor,
 }
 
-impl PlayerMirror {
-    /// 构造空镜像(无在播、空队列、版本未知)。
-    pub(crate) fn new() -> Self {
-        Self {
-            current: None,
-            current_advance: None,
-            queue: Vec::new(),
-            cursor: mineral_protocol::PlayCursor::default(),
-            original_queue: None,
-            versions: mineral_protocol::PlayerVersions::default(),
-        }
-    }
-}
-
-impl super::AppState {
+impl AppState {
     /// 当前在播歌在 queue 中的下标(打开浮层定位光标 / prefetch 邻居 / 封面预热都用它)。
     /// 无在播曲返回 `None`。
     ///
@@ -62,17 +28,12 @@ impl super::AppState {
     /// 队列里若还留着同一首歌的另一份,回落会把那一行错点亮成「正在播」。
     pub fn queue_current_index(&self) -> Option<usize> {
         let id = &self.models.playback.track.as_ref()?.id;
-        let sel = self.models.player.cursor.queue_index()?;
-        if self
-            .models
-            .player
-            .queue
-            .get(sel)
-            .is_some_and(|s| &s.id == id)
-        {
+        let queue = &self.models.queue;
+        let sel = queue.cursor.queue_index()?;
+        if queue.songs.get(sel).is_some_and(|s| &s.id == id) {
             return Some(sel);
         }
-        self.models.player.queue.iter().position(|s| &s.id == id)
+        queue.songs.iter().position(|s| &s.id == id)
     }
 
     /// 在播曲前后各 `range` 首在 `queue` 中的下标,按播放模式的环回语义算——切歌落点
@@ -85,14 +46,14 @@ impl super::AppState {
     /// # Return:
     ///   邻居下标(前一 / 后一交替,去重);无在播曲 / 空队列返回空。
     pub fn queue_neighbor_indexes(&self, range: usize) -> Vec<usize> {
-        let len = self.models.player.queue.len();
+        let len = self.models.queue.songs.len();
         let Some(pos) = self.queue_current_index() else {
             return Vec::new();
         };
         if range == 0 {
             return Vec::new();
         }
-        let wraps = self.models.playback.mode != mineral_protocol::PlayMode::Sequential;
+        let wraps = self.models.playback.mode != PlayMode::Sequential;
         let mut out = Vec::with_capacity(range.saturating_mul(2));
         for d in 1..=range {
             let neighbors = if wraps {
@@ -113,6 +74,9 @@ impl super::AppState {
 
 #[cfg(test)]
 mod tests {
+    use mineral_protocol::{PlayCursor, PlayMode};
+    use mineral_test::song;
+
     use super::super::AppState;
     use crate::test_support::endserenading;
 
@@ -123,9 +87,9 @@ mod tests {
         let mut s = AppState::test_default()?;
         let queue = endserenading(5);
         s.models.playback.track = queue.first().cloned();
-        s.models.player.queue = queue;
+        s.models.queue.songs = queue;
 
-        s.models.playback.mode = mineral_protocol::PlayMode::Shuffle;
+        s.models.playback.mode = PlayMode::Shuffle;
         assert_eq!(
             s.queue_neighbor_indexes(1),
             vec![4, 1],
@@ -133,14 +97,14 @@ mod tests {
         );
         assert_eq!(s.queue_neighbor_indexes(2), vec![4, 1, 3, 2]);
 
-        s.models.playback.mode = mineral_protocol::PlayMode::Sequential;
+        s.models.playback.mode = PlayMode::Sequential;
         assert_eq!(
             s.queue_neighbor_indexes(1),
             vec![1],
             "顺序模式队首没有上一首"
         );
 
-        s.models.playback.track = s.models.player.queue.get(4).cloned();
+        s.models.playback.track = s.models.queue.songs.get(4).cloned();
         assert_eq!(
             s.queue_neighbor_indexes(1),
             vec![3],
@@ -155,7 +119,7 @@ mod tests {
         let mut s = AppState::test_default()?;
         let queue = endserenading(5);
         s.models.playback.track = queue.get(2).cloned();
-        s.models.player.queue = queue;
+        s.models.queue.songs = queue;
         assert_eq!(s.queue_current_index(), Some(2));
 
         s.models.playback.track = None;
@@ -167,16 +131,15 @@ mod tests {
     /// 副本,而非按身份回退到首个副本。
     #[test]
     fn queue_current_index_prefers_anchor_over_identity() -> color_eyre::Result<()> {
-        use mineral_test::song;
         let mut s = AppState::test_default()?;
-        s.models.player.queue = vec![song("a"), song("b"), song("a"), song("b")];
+        s.models.queue.songs = vec![song("a"), song("b"), song("a"), song("b")];
         s.models.playback.track = Some(song("a"));
-        s.models.player.cursor = mineral_protocol::PlayCursor::InQueue(2); // 第二个 a 正在播
+        s.models.queue.cursor = PlayCursor::InQueue(2); // 第二个 a 正在播
         assert_eq!(s.queue_current_index(), Some(2), "应采纳锚点,而非首个 a@0");
 
         // 锚点不指向在播歌(在播曲不在队列)→ 退回身份匹配,找不到返回 None。
         s.models.playback.track = Some(song("z"));
-        s.models.player.cursor = mineral_protocol::PlayCursor::InQueue(2);
+        s.models.queue.cursor = PlayCursor::InQueue(2);
         assert_eq!(s.queue_current_index(), None, "在播曲不在队列时仍返回 None");
         Ok(())
     }
