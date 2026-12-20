@@ -179,13 +179,13 @@ impl AppState {
     /// 下一次驻留会重新查询，不复用停采期间可能过期的缓存。
     pub(crate) fn clear_local_play_counts(&mut self) {
         self.models.library.local_play_counts.clear();
-        for tracks in self
-            .models
-            .library
-            .tracks
-            .values_mut()
-            .chain(self.models.library.album_tracks.values_mut())
-        {
+        for tracks in self.models.library.tracks.values_mut().chain(
+            self.models
+                .library
+                .album_details
+                .values_mut()
+                .map(|detail| &mut detail.tracks),
+        ) {
             for entry in &mut tracks.entries {
                 entry.plays = None;
             }
@@ -227,13 +227,13 @@ impl AppState {
     pub(super) fn redecorate_for_source(&mut self, source: SourceKind) {
         let liked = self.models.library.liked_ids.get(&source);
         let counts = &self.models.library.local_play_counts;
-        for tracks in self
-            .models
-            .library
-            .tracks
-            .values_mut()
-            .chain(self.models.library.album_tracks.values_mut())
-        {
+        for tracks in self.models.library.tracks.values_mut().chain(
+            self.models
+                .library
+                .album_details
+                .values_mut()
+                .map(|detail| &mut detail.tracks),
+        ) {
             for entry in &mut tracks.entries {
                 if entry.data.song.source() == source {
                     entry.loved = liked.is_some_and(|ids| ids.contains(&entry.data.song.id));

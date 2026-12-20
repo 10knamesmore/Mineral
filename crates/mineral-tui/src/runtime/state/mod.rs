@@ -20,15 +20,15 @@ mod view_context;
 mod view_switch;
 
 pub(crate) use crate::app::channel_search::{
-    ArtistAlbumListing, ArtistAlbums, ArtistSection, DetailData, DetailFetch, DetailFrame,
-    DetailStack, EntityRef, PromptSegment, SearchFocus, SearchPage, SearchSession,
-    search_whitelist,
+    ArtistAlbumListing, ArtistAlbums, ArtistSection, DetailFetch, DetailFrame, DetailStack,
+    EntityRef, PromptSegment, SearchFocus, SearchPage, SearchSession, search_whitelist,
 };
 pub use application_state::AppState;
 pub(crate) use application_state::spectrum_params;
 pub use browse::BrowsePage;
 pub(crate) use browse::{BrowseModel, LibraryQueueProjection};
 pub(crate) use cover::{AppliedCoverPalette, CoverPresentation, CoverTransition};
+pub(crate) use library::AlbumDetail;
 pub use library::LibraryData;
 pub(crate) use library_projection::LibraryUpdate;
 pub(crate) use list_expansion::{FilteredListFrame, ListExpansion, ListExpansionState};

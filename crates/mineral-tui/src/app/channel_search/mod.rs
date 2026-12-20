@@ -18,7 +18,7 @@ mod pagination_tests;
 
 pub(crate) use artist_albums::{ArtistAlbumListing, ArtistAlbums};
 pub(crate) use detail::{
-    ArtistSection, DetailData, DetailFetch, DetailFrame, DetailStack, EntityRef,
+    ArtistSection, DetailFetch, DetailFrame, DetailRows, DetailStack, EntityRef, TrackList,
 };
 use effects::{SearchCtx, SearchEffect};
 pub(crate) use page::{PromptSegment, SearchFocus, SearchPage};

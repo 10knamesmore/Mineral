@@ -129,7 +129,7 @@ impl CollectionId {
     pub(crate) fn tracks<'a>(&self, library: &'a LibraryData) -> Option<&'a CollectionTracks> {
         match self {
             Self::Playlist(id) => library.tracks.get(id),
-            Self::Album(id) => library.album_tracks.get(id),
+            Self::Album(id) => library.album_details.get(id).map(|detail| &detail.tracks),
         }
     }
 }

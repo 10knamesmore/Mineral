@@ -1,18 +1,21 @@
 //! 结果列选中实体为详情栈底，下钻和返回分别压入和弹出一帧。
 //!
 //! 一种机制覆盖所有「看详情」：歌曲/专辑/歌单看曲目、artist 看热门曲与专辑、artist 专辑区
-//! 进某专辑看曲目。栈帧携带已有的完整实体（头部立即可画），补充的列表/详情由对应
-//! fetch 任务回填。`frames[0]` 即 root（对应结果列选中行），其上是下钻帧。
+//! 进某专辑看曲目。专辑帧和歌曲帧通过实体 ID 读取曲库中的专辑，分别保留导航位置。
 
 use mineral_channel_core::{ArtistSectionKind, ArtistSections};
 use mineral_model::{
     Album, AlbumId, Artist, ArtistId, CollectionCategory, MediaUrl, Playlist, PlaylistEntry,
     PlaylistId, RefreshScope, SearchKind, Song, SourceKind,
 };
+use mineral_protocol::QueueContextWire;
 use mineral_task::SearchPayload;
 
 use crate::render::anim::{Toggle, Transition};
+use crate::runtime::marquee::Marquee;
 use crate::runtime::scroll::list::ScrollList;
+use crate::runtime::state::{AlbumDetail, LibraryData};
+use crate::runtime::view_model::CollectionTrackView;
 
 use super::ArtistAlbums;
 
@@ -67,6 +70,14 @@ pub enum EntityRef {
 }
 
 impl EntityRef {
+    fn album_id(&self) -> Option<&AlbumId> {
+        match self {
+            Self::Song(song) => song.album.as_ref().map(|album| &album.id),
+            Self::Album(album) => Some(&album.id),
+            Self::Playlist(_) | Self::Artist(_) => None,
+        }
+    }
+
     /// 从一页结果载荷的第 `idx` 项构造（越界返回 `None`）。
     ///
     /// # Params:
@@ -117,11 +128,9 @@ impl EntityRef {
     /// 该实体的详情要拉什么；歌曲无所属专辑（单曲）返回 `None`（降级：只画歌曲卡片）。
     pub fn fetch(&self) -> Option<DetailFetch> {
         match self {
-            Self::Song(s) => s
-                .album
-                .as_ref()
-                .map(|a| DetailFetch::AlbumDetail(a.id.clone())),
-            Self::Album(a) => Some(DetailFetch::AlbumDetail(a.id.clone())),
+            Self::Song(_) | Self::Album(_) => {
+                self.album_id().cloned().map(DetailFetch::AlbumDetail)
+            }
             Self::Artist(a) => Some(DetailFetch::Artist(a.id.clone())),
             Self::Playlist(p) => Some(DetailFetch::PlaylistDetail(p.id.clone())),
         }
@@ -134,9 +143,6 @@ pub enum DetailData {
     /// Playlist membership 列表（歌单帧），保留 authoritative CollectionIndex。
     PlaylistEntries(Vec<PlaylistEntry>),
 
-    /// 专辑完整详情（元信息 + 曲目）——album 帧、以及 song 帧（看其所属专辑）。
-    Album(Box<Album>),
-
     /// artist 帧两路（详情含热门曲 + 专辑列表），分别到货。
     Artist {
         /// artist 详情（`songs` 为热门曲），`None` = 未到。
@@ -145,6 +151,78 @@ pub enum DetailData {
         /// 已加载的专辑及其独立分页状态，`None` 表示首页未到。
         albums: Option<ArtistAlbums>,
     },
+}
+
+/// 详情正文来自曲库或当前艺人、歌单；切区过渡时可同时借用两区的行。
+#[derive(Clone, Copy)]
+pub(crate) enum DetailRows<'a> {
+    Tracks(TrackList<'a>),
+    Albums(&'a ArtistAlbums),
+}
+
+impl<'a> DetailRows<'a> {
+    fn for_section(
+        data: Option<&'a DetailData>,
+        album: Option<&'a AlbumDetail>,
+        section: ArtistSection,
+    ) -> Option<Self> {
+        Some(match data {
+            Some(DetailData::Artist { detail, albums }) => match section {
+                ArtistSection::Hot => Self::Tracks(TrackList::Songs(&detail.as_ref()?.songs)),
+                ArtistSection::Albums => Self::Albums(albums.as_ref()?),
+            },
+            Some(DetailData::PlaylistEntries(entries)) => {
+                Self::Tracks(TrackList::Playlist(entries))
+            }
+            None => Self::Tracks(TrackList::Album(&album?.tracks)),
+        })
+    }
+
+    pub(crate) fn len(self) -> usize {
+        match self {
+            Self::Tracks(tracks) => tracks.len(),
+            Self::Albums(albums) => albums.items().len(),
+        }
+    }
+
+    pub(crate) fn cover(self, index: usize) -> Option<(SourceKind, &'a MediaUrl)> {
+        match self {
+            Self::Tracks(tracks) => {
+                let song = tracks.song(index)?;
+                Some((song.source(), song.cover_url.as_ref()?))
+            }
+            Self::Albums(albums) => {
+                let album = albums.items().get(index)?;
+                Some((album.source(), album.cover_url.as_ref()?))
+            }
+        }
+    }
+}
+
+/// 导航、播放和绘制采用相同的曲目顺序。
+#[derive(Clone, Copy)]
+pub(crate) enum TrackList<'a> {
+    Songs(&'a [Song]),
+    Album(&'a [CollectionTrackView]),
+    Playlist(&'a [PlaylistEntry]),
+}
+
+impl<'a> TrackList<'a> {
+    pub(crate) fn len(self) -> usize {
+        match self {
+            Self::Songs(songs) => songs.len(),
+            Self::Album(tracks) => tracks.len(),
+            Self::Playlist(entries) => entries.len(),
+        }
+    }
+
+    pub(crate) fn song(self, index: usize) -> Option<&'a Song> {
+        match self {
+            Self::Songs(songs) => songs.get(index),
+            Self::Album(tracks) => tracks.get(index).map(|track| &track.data.song),
+            Self::Playlist(entries) => entries.get(index).map(|entry| &entry.song),
+        }
+    }
 }
 
 /// artist 帧的面板内分区（`[` / `]` 切换）。
@@ -182,7 +260,7 @@ pub struct DetailFrame {
     /// 这一帧展示的实体（头部直接从它渲染）。
     pub entity: EntityRef,
 
-    /// 补拉到的列表/详情，`None` = 未到（渲染占位骨架）。
+    /// 歌单或艺人数据。专辑详情由 [`Self::album_detail`] 从曲库借用。
     pub data: Option<DetailData>,
 
     /// artist 帧当前分区（非 artist 帧忽略）。
@@ -202,7 +280,7 @@ pub struct DetailFrame {
     list: ScrollList,
 
     /// 本列表选中标题的滚动状态。
-    pub(crate) title: crate::runtime::marquee::Marquee,
+    pub(crate) title: Marquee,
 
     /// 头部简介的滚动 offset（可视行）。render 端折行后把它钳进内容边界并写回（渲染走
     /// `&self`，故内部可变）；C-d/u/b/f 经 [`Self::nudge_description`] 平移。
@@ -224,7 +302,9 @@ impl DetailFrame {
         paint: &crate::components::layout::search::detail::DetailPaint<'_>,
     ) {
         inputs.observe(&self.entity);
-        inputs.observe(&self.data);
+        inputs.observe(&self.data.is_some());
+        let album = self.album_detail(paint.library);
+        inputs.observe(&album.map(|detail| detail.tracks.revision));
         inputs.observe(&(self.section, self.section_eased(), self.desc_scroll));
         inputs.observe(&self.artist_sections);
         let inner = ratatui::widgets::Block::new()
@@ -234,42 +314,35 @@ impl DetailFrame {
             inner,
             self.has_section_tabs(),
         );
-        self.list.dependencies(
-            inputs,
-            self.list_len(),
-            usize::from(list.height.saturating_sub(1)),
-        );
+        let viewport = usize::from(list.height.saturating_sub(1));
+        self.list
+            .dependencies(inputs, self.list_len(paint.library), viewport);
         self.title
             .dependencies(inputs, paint.frame.config.animation(), paint.frame.now);
-        let mut covers = vec![self.entity.cover().cloned()];
-        let loading = match &self.data {
-            None => true,
-            Some(DetailData::Album(album)) => {
-                covers.extend(
-                    album
-                        .tracks
-                        .iter()
-                        .map(|track| track.song.cover_url.clone()),
-                );
-                false
-            }
-            Some(DetailData::PlaylistEntries(entries)) => {
-                covers.extend(entries.iter().map(|entry| entry.song.cover_url.clone()));
-                false
-            }
-            Some(DetailData::Artist { detail, albums }) => {
-                if let Some(detail) = detail {
-                    covers.extend(detail.songs.iter().map(|song| song.cover_url.clone()));
-                }
-                if let Some(albums) = albums {
-                    covers.extend(albums.items().iter().map(|album| album.cover_url.clone()));
-                }
-                let transitioning = self.section_eased().is_some();
-                ((self.section == ArtistSection::Hot || transitioning) && detail.is_none())
-                    || ((self.section == ArtistSection::Albums || transitioning)
-                        && albums.as_ref().is_none_or(ArtistAlbums::is_loading))
-            }
+        let visible = |len| {
+            let offset = self.list.offset(len, viewport);
+            offset..offset.saturating_add(viewport).min(len)
         };
+        let mut covers = vec![
+            self.entity.cover().cloned(),
+            self.selected_cover(paint.library).cloned(),
+        ];
+        let mut loading = false;
+        for section in self.visible_sections() {
+            let Some(rows) = self.rows(paint.library, section) else {
+                loading = true;
+                continue;
+            };
+            match rows {
+                DetailRows::Tracks(tracks) => {
+                    for song in visible(tracks.len()).filter_map(|i| tracks.song(i)) {
+                        inputs.observe(&paint.is_liked(song));
+                    }
+                }
+                DetailRows::Albums(albums) => loading |= albums.is_loading(),
+            }
+            covers.extend(visible(rows.len()).map(|i| rows.cover(i).map(|(_, url)| url.clone())));
+        }
         if loading {
             inputs.borrowed(paint.loading);
         }
@@ -285,7 +358,7 @@ impl DetailFrame {
             artist_sections: None,
             section_anim: None,
             list: ScrollList::new(),
-            title: crate::runtime::marquee::Marquee::default(),
+            title: Marquee::default(),
             desc_scroll: 0,
             requested: false,
             collection_ready: false,
@@ -383,13 +456,13 @@ impl DetailFrame {
         }
     }
 
-    /// 未派过请求且详情尚未确认有效时需要预取；艺人详情与专辑列表必须分别到达。
-    /// 已请求的帧不逐 tick 重发，避免等待回包时重复提交。
+    /// 专辑帧首次预览时登记头图；曲库会跳过已加载的专辑请求。
+    /// 艺人详情和专辑列表分别到达，两者齐全才结束预览。
     pub fn needs_fetch(&self) -> bool {
         let incomplete = match &self.data {
             None => true,
             Some(DetailData::Artist { detail, albums }) => detail.is_none() || albums.is_none(),
-            Some(DetailData::Album(_) | DetailData::PlaylistEntries(_)) => !self.collection_ready,
+            Some(DetailData::PlaylistEntries(_)) => !self.collection_ready,
         };
         !self.requested && incomplete
     }
@@ -399,71 +472,50 @@ impl DetailFrame {
         self.requested = true;
     }
 
-    /// 当前区列表长度（曲目 / 专辑 / artist 热门曲 / artist 专辑，按 section + data；未到为 0）。
-    /// detail 焦点的 `j`/`k` 据此钳光标。
-    pub fn list_len(&self) -> usize {
-        match (&self.entity, self.section, &self.data) {
-            (
-                EntityRef::Artist(_),
-                ArtistSection::Hot,
-                Some(DetailData::Artist {
-                    detail: Some(a), ..
-                }),
-            ) => a.songs.len(),
-            (
-                EntityRef::Artist(_),
-                ArtistSection::Albums,
-                Some(DetailData::Artist {
-                    albums: Some(albs), ..
-                }),
-            ) => albs.items().len(),
-            (EntityRef::Artist(_), _, _) => 0,
-            (_, _, Some(DetailData::Album(a))) => a.tracks.len(),
-            (_, _, Some(DetailData::PlaylistEntries(entries))) => entries.len(),
-            _ => 0,
-        }
+    pub(crate) fn album_detail<'a>(&self, library: &'a LibraryData) -> Option<&'a AlbumDetail> {
+        library.album_details.get(self.entity.album_id()?)
     }
 
-    /// 当前区列表选中行对应的实体（detail 焦点的行级动作据此构造目标）：歌单/专辑/
-    /// 歌曲帧曲目行、artist Hot 区热门曲 → `Song`；artist Albums 区 → `Album`（容器，菜单走
-    /// 播放全部）；数据未到 / 越界 → `None`。与 [`Self::list_len`] 同一套
-    /// `(entity, section, data)` 分流——`j`/`k` 钳的行与菜单取的行必须是同一行。
-    pub(crate) fn row_entity(&self) -> Option<EntityRef> {
+    pub(crate) fn visible_sections(&self) -> impl Iterator<Item = ArtistSection> + use<> {
+        let both = self.section_eased().is_some();
+        let current = self.section;
+        [ArtistSection::Hot, ArtistSection::Albums]
+            .into_iter()
+            .filter(move |section| both || *section == current)
+    }
+
+    pub(crate) fn rows<'a>(
+        &'a self,
+        library: &'a LibraryData,
+        section: ArtistSection,
+    ) -> Option<DetailRows<'a>> {
+        DetailRows::for_section(self.data.as_ref(), self.album_detail(library), section)
+    }
+
+    /// 标题准备只修改滚动相位，行和列表位置仍按当前帧借用。
+    pub(crate) fn rows_for_title<'a>(
+        &'a mut self,
+        library: &'a LibraryData,
+        section: ArtistSection,
+    ) -> Option<(DetailRows<'a>, &'a ScrollList, &'a mut Marquee)> {
+        let rows =
+            DetailRows::for_section(self.data.as_ref(), self.album_detail(library), section)?;
+        Some((rows, &self.list, &mut self.title))
+    }
+
+    pub(crate) fn list_len(&self, library: &LibraryData) -> usize {
+        self.rows(library, self.section).map_or(0, DetailRows::len)
+    }
+
+    /// 艺人专辑区选中容器，其他区选中歌曲。
+    pub(crate) fn row_entity(&self, library: &LibraryData) -> Option<EntityRef> {
         let sel = self.list.sel();
-        match (&self.entity, self.section, &self.data) {
-            (
-                EntityRef::Artist(_),
-                ArtistSection::Hot,
-                Some(DetailData::Artist {
-                    detail: Some(a), ..
-                }),
-            ) => a.songs.get(sel).cloned().map(Box::new).map(EntityRef::Song),
-            (
-                EntityRef::Artist(_),
-                ArtistSection::Albums,
-                Some(DetailData::Artist {
-                    albums: Some(albs), ..
-                }),
-            ) => albs
-                .items()
-                .get(sel)
-                .cloned()
-                .map(Box::new)
-                .map(EntityRef::Album),
-            (EntityRef::Artist(_), _, _) => None,
-            (_, _, Some(DetailData::Album(a))) => a
-                .tracks
-                .get(sel)
-                .map(|track| track.song.clone())
-                .map(Box::new)
-                .map(EntityRef::Song),
-            (_, _, Some(DetailData::PlaylistEntries(entries))) => entries
-                .get(sel)
-                .map(|entry| entry.song.clone())
-                .map(Box::new)
-                .map(EntityRef::Song),
-            _ => None,
-        }
+        Some(match self.rows(library, self.section)? {
+            DetailRows::Albums(albums) => {
+                EntityRef::Album(Box::new(albums.items().get(sel)?.clone()))
+            }
+            DetailRows::Tracks(tracks) => EntityRef::Song(Box::new(tracks.song(sel)?.clone())),
+        })
     }
 
     /// 借用当前分区指定行的封面，并从该行歌曲或专辑的 ID namespace 取得来源。
@@ -473,73 +525,31 @@ impl DetailFrame {
     ///
     /// # Return:
     ///   行内实体的来源与封面；数据未到、越界或该行无封面时返回 `None`。
-    pub(crate) fn row_cover(&self, index: usize) -> Option<(SourceKind, &MediaUrl)> {
-        let song = match (&self.entity, self.section, &self.data) {
-            (
-                EntityRef::Artist(_),
-                ArtistSection::Hot,
-                Some(DetailData::Artist {
-                    detail: Some(artist),
-                    ..
-                }),
-            ) => artist.songs.get(index),
-            (
-                EntityRef::Artist(_),
-                ArtistSection::Albums,
-                Some(DetailData::Artist {
-                    albums: Some(albums),
-                    ..
-                }),
-            ) => {
-                let album = albums.items().get(index)?;
-                return album
-                    .cover_url
-                    .as_ref()
-                    .map(|url| (album.id.namespace(), url));
-            }
-            (EntityRef::Artist(_), _, _) => None,
-            (_, _, Some(DetailData::Album(album))) => {
-                album.tracks.get(index).map(|track| &track.song)
-            }
-            (_, _, Some(DetailData::PlaylistEntries(entries))) => {
-                entries.get(index).map(|entry| &entry.song)
-            }
-            _ => None,
-        }?;
-        song.cover_url
-            .as_ref()
-            .map(|url| (song.id.namespace(), url))
+    pub(crate) fn row_cover<'a>(
+        &'a self,
+        library: &'a LibraryData,
+        index: usize,
+    ) -> Option<(SourceKind, &'a MediaUrl)> {
+        self.rows(library, self.section)?.cover(index)
     }
 
     /// 当前区作为「歌曲列表」的视图（`Play` 的队列上下文 = 这一列整列，语义同 activate
     /// 起播）：歌单/专辑/歌曲帧曲目、artist Hot 区热门曲；artist Albums 区（行是专辑容器，不入
     /// 队）/ 数据未到 → 空。与 [`Self::row_entity`] 取 `Song` 的几路一一对应。
-    pub(crate) fn song_list(&self) -> Vec<Song> {
-        match (&self.entity, self.section, &self.data) {
-            (
-                EntityRef::Artist(_),
-                ArtistSection::Hot,
-                Some(DetailData::Artist {
-                    detail: Some(a), ..
-                }),
-            ) => a.songs.clone(),
-            (EntityRef::Artist(_), _, _) => Vec::new(),
-            (_, _, Some(DetailData::Album(a))) => {
-                a.tracks.iter().map(|track| track.song.clone()).collect()
-            }
-            (_, _, Some(DetailData::PlaylistEntries(entries))) => {
-                entries.iter().map(|entry| entry.song.clone()).collect()
-            }
-            _ => Vec::new(),
-        }
+    pub(crate) fn song_list(&self, library: &LibraryData) -> Vec<Song> {
+        let Some(DetailRows::Tracks(tracks)) = self.rows(library, self.section) else {
+            return Vec::new();
+        };
+        (0..tracks.len())
+            .filter_map(|index| tracks.song(index).cloned())
+            .collect()
     }
 
     /// 从这一帧起播时的队列语境（埋点 provenance）：专辑帧 / 歌曲帧看所属专辑 → `Album`、
     /// artist Hot 区 → `Artist`、歌单帧 → `Playlist`；数据未到 / 无可播容器（artist Albums 区行是
     /// 专辑容器，不在此起单曲队列）→ `None`。与 [`Self::song_list`] 取整列的几路一一对应——
     /// 起播的那一列曲目归属哪个容器，语境就报哪个。
-    pub(crate) fn play_context(&self) -> Option<mineral_protocol::QueueContextWire> {
-        use mineral_protocol::QueueContextWire;
+    pub(crate) fn play_context(&self, library: &LibraryData) -> Option<QueueContextWire> {
         match (&self.entity, self.section, &self.data) {
             (
                 EntityRef::Artist(a),
@@ -552,10 +562,13 @@ impl DetailFrame {
                 name: Some(a.name.clone()),
             }),
             (EntityRef::Artist(_), _, _) => None,
-            (_, _, Some(DetailData::Album(a))) => Some(QueueContextWire::Album {
-                id: a.id.clone(),
-                name: Some(a.name.clone()),
-            }),
+            (EntityRef::Album(_) | EntityRef::Song(_), _, _) => {
+                let album = &self.album_detail(library)?.header;
+                Some(QueueContextWire::Album {
+                    id: album.id.clone(),
+                    name: Some(album.name.clone()),
+                })
+            }
             (EntityRef::Playlist(p), _, Some(DetailData::PlaylistEntries(_))) => {
                 Some(QueueContextWire::Playlist {
                     id: p.id.clone(),
@@ -580,26 +593,24 @@ impl DetailFrame {
         Some(detail.unwrap_or(&**entity))
     }
 
-    /// album 帧头部 meta 该用哪份 album：优先 fetch 回来的完整 detail（含简介 / 发行信息），
-    /// 未到货退回结果列 entity 占位（搜索那份,简介常缺）。非 album 帧 → `None`。
-    pub fn album_meta(&self) -> Option<&Album> {
-        let EntityRef::Album(entity) = &self.entity else {
-            return None;
-        };
-        let detail = match &self.data {
-            Some(DetailData::Album(a)) => Some(a.as_ref()),
+    /// 歌曲帧也展示所属专辑的元数据；未加载时专辑帧先显示搜索卡片。
+    pub(crate) fn album_meta<'a>(&'a self, library: &'a LibraryData) -> Option<&'a Album> {
+        if let Some(detail) = self.album_detail(library) {
+            return Some(&detail.header);
+        }
+        match &self.entity {
+            EntityRef::Album(album) => Some(album),
             _ => None,
-        };
-        Some(detail.unwrap_or(&**entity))
+        }
     }
 
     /// 当前区列表选中项的封面（artist 帧：Hot→歌的专辑封面 / Albums→专辑封面）；非 artist
     /// 帧 / 数据未到 / 选中项无封面 → `None`。供右栏副头图渲染与 prefetch 搭车共用。
-    pub fn selected_cover(&self) -> Option<&MediaUrl> {
+    pub fn selected_cover<'a>(&'a self, library: &'a LibraryData) -> Option<&'a MediaUrl> {
         if !matches!(self.entity, EntityRef::Artist(_)) {
             return None;
         }
-        self.row_cover(self.list.sel()).map(|(_, url)| url)
+        self.row_cover(library, self.list.sel()).map(|(_, url)| url)
     }
 
     /// 落 PlaylistEntry relation 数据（歌单帧）。
@@ -613,19 +624,20 @@ impl DetailFrame {
         self.collection_ready = complete && fresh;
     }
 
-    /// 落专辑详情（album 帧 / song 帧）。song 帧在首份有效结果中定位目标曲；
-    /// 旧快照只更新展示，后续有效结果保留用户的光标与视口。
-    pub fn set_album_detail(&mut self, album: Box<Album>, fresh: bool) {
-        if fresh
+    /// 歌曲帧在首份有效结果中定位目标曲；后续刷新保留光标与视口。
+    pub(super) fn locate_album_song(&mut self, detail: &AlbumDetail) {
+        if detail.tracks.fresh
             && !self.collection_ready
             && let EntityRef::Song(s) = &self.entity
-            && let Some(idx) = album.tracks.iter().position(|track| track.song.id == s.id)
+            && let Some(idx) = detail
+                .tracks
+                .iter()
+                .position(|track| track.data.song.id == s.id)
         {
             // 视口瞬时定位到这首歌(无平移);渲染端首帧按 scrolloff 钳,选中歌即带上下文出现。
             self.list.place(idx, 0);
         }
-        self.data = Some(DetailData::Album(album));
-        self.collection_ready = fresh;
+        self.collection_ready = detail.tracks.fresh;
     }
 
     /// 落 artist 详情（热门曲那一路）；与 `albums` 那一路合并，先到的不被覆盖。
@@ -668,18 +680,10 @@ impl DetailFrame {
 
     /// Albums 区生成续读意图；提交成功后才由共享列表登记 pending。
     pub(crate) fn request_artist_albums_page(&self) -> Option<(ArtistId, u64)> {
-        let (
-            EntityRef::Artist(artist),
-            ArtistSection::Albums,
-            Some(DetailData::Artist {
-                albums: Some(albums),
-                ..
-            }),
-        ) = (&self.entity, self.section, &self.data)
-        else {
+        let EntityRef::Artist(artist) = &self.entity else {
             return None;
         };
-        Some((artist.id.clone(), albums.next_batch()?))
+        Some((artist.id.clone(), self.current_album_list()?.next_batch()?))
     }
 }
 
@@ -713,10 +717,8 @@ impl DetailStack {
                 frame.data = None;
                 frame.requested = false;
                 frame.collection_ready = false;
-                match &mut frame.entity {
-                    EntityRef::Album(album) => album.tracks.clear(),
-                    EntityRef::Playlist(playlist) => playlist.entries.clear(),
-                    _ => {}
+                if let EntityRef::Playlist(playlist) = &mut frame.entity {
+                    playlist.entries.clear();
                 }
             }
         }
@@ -779,17 +781,23 @@ impl DetailStack {
             .any(|frame| matches!(&frame.entity, EntityRef::Artist(artist) if artist.id == *id))
     }
 
+    pub(super) fn album_ids(&self) -> impl Iterator<Item = &AlbumId> {
+        self.frames
+            .iter()
+            .filter_map(|frame| frame.entity.album_id())
+    }
+
     /// 找出仍保留且对应同一实体详情的帧，包括下钻后留在栈底的父帧。
     /// 过渡动画的出发帧只是绘制副本，不参与回包更新。
     pub(super) fn matching_frames_mut(
         &mut self,
-        fetch: DetailFetch,
+        fetch: &DetailFetch,
     ) -> impl Iterator<Item = &mut DetailFrame> {
         self.frames
             .iter_mut()
             .enumerate()
             .filter_map(move |(depth, frame)| {
-                if frame.entity.fetch().as_ref() != Some(&fetch) {
+                if frame.entity.fetch().as_ref() != Some(fetch) {
                     return None;
                 }
                 mineral_log::debug!(target: "tui", ?fetch, depth, "apply detail response to retained frame");
@@ -882,8 +890,9 @@ mod tests {
         Album, AlbumId, AlbumRef, Artist, ArtistId, MediaUrl, Playlist, PlaylistId, Song, SongId,
         SourceKind,
     };
-    use mineral_task::SearchPayload;
+    use mineral_task::{SearchPayload, TaskEvent};
 
+    use crate::runtime::state::{AppState, LibraryData};
     use crate::test_support::artist_albums;
     use mineral_channel_core::{ArtistSectionKind, ArtistSections};
 
@@ -1057,6 +1066,7 @@ mod tests {
     /// selected_cover：Hot 区取选中歌封面、Albums 区取选中专辑封面、非 artist 帧为 None。
     #[test]
     fn selected_cover_follows_section() -> color_eyre::Result<()> {
+        let library = LibraryData::new();
         use mineral_model::{Album, AlbumId, Artist, ArtistId, MediaUrl, Song, SongId};
 
         let detail = Artist::builder()
@@ -1082,19 +1092,22 @@ mod tests {
 
         frame.section = ArtistSection::Hot;
         assert_eq!(
-            frame.selected_cover(),
+            frame.selected_cover(&library),
             Some(&MediaUrl::remote("https://c/song.jpg")?),
             "Hot 区 → 选中歌封面"
         );
         frame.section = ArtistSection::Albums;
         assert_eq!(
-            frame.selected_cover(),
+            frame.selected_cover(&library),
             Some(&MediaUrl::remote("https://c/album.jpg")?),
             "Albums 区 → 选中专辑封面"
         );
 
         let other = super::DetailFrame::new(EntityRef::Album(Box::new(album("al"))));
-        assert!(other.selected_cover().is_none(), "非 artist 帧无副头图");
+        assert!(
+            other.selected_cover(&library).is_none(),
+            "非 artist 帧无副头图"
+        );
         Ok(())
     }
 
@@ -1151,17 +1164,19 @@ mod tests {
             .name("CF".to_owned())
             .track_count(Some(13))
             .build();
-        let mut frame = super::DetailFrame::new(EntityRef::Album(Box::new(entity)));
+        let mut state = AppState::test_default()?;
+        let frame = super::DetailFrame::new(EntityRef::Album(Box::new(entity)));
 
         let before = frame
-            .album_meta()
+            .album_meta(&state.models.library)
             .ok_or_else(|| color_eyre::eyre::eyre!("album 帧应有 meta"))?;
         assert!(before.description.is_empty(), "entity 份无简介");
         assert_eq!(before.track_count, Some(13));
 
         // fetch 到货:整份用详情(简介齐)。
-        frame.set_album_detail(
-            Box::new(
+        state.apply(&TaskEvent::AlbumDetailFetched {
+            id: AlbumId::new(SourceKind::NETEASE, "al"),
+            album: Box::new(
                 Album::builder()
                     .id(AlbumId::new(SourceKind::NETEASE, "al"))
                     .name("CF".to_owned())
@@ -1169,16 +1184,16 @@ mod tests {
                     .description("emo album".to_owned())
                     .build(),
             ),
-            true,
-        );
+            fresh: true,
+        });
         let after = frame
-            .album_meta()
+            .album_meta(&state.models.library)
             .ok_or_else(|| color_eyre::eyre::eyre!("album 帧应有 meta"))?;
         assert_eq!(after.description, "emo album", "简介取 fetch detail");
 
         // 非 album 帧 → None。
         let other = super::DetailFrame::new(EntityRef::Artist(Box::new(artist("ar"))));
-        assert!(other.album_meta().is_none());
+        assert!(other.album_meta(&state.models.library).is_none());
         Ok(())
     }
 
@@ -1221,15 +1236,26 @@ mod tests {
     #[test]
     fn row_entity_album_track_follows_cursor() -> color_eyre::Result<()> {
         let mut frame = super::DetailFrame::new(EntityRef::Album(Box::new(album("al"))));
-        assert!(frame.row_entity().is_none(), "数据未到 → None");
-        frame.set_album_detail(Box::new(album_with_tracks("al", 3)), true);
+        let mut state = AppState::test_default()?;
+        assert!(
+            frame.row_entity(&state.models.library).is_none(),
+            "数据未到 → None"
+        );
+        state.apply(&TaskEvent::AlbumDetailFetched {
+            id: AlbumId::new(SourceKind::NETEASE, "al"),
+            album: Box::new(album_with_tracks("al", 3)),
+            fresh: true,
+        });
         frame.list_mut().set_sel(2);
-        let Some(EntityRef::Song(s)) = frame.row_entity() else {
+        let Some(EntityRef::Song(s)) = frame.row_entity(&state.models.library) else {
             color_eyre::eyre::bail!("专辑帧曲目行应取到 Song");
         };
         assert_eq!(s.name, "t2", "取第 3 行曲目");
         frame.list_mut().set_sel(9);
-        assert!(frame.row_entity().is_none(), "越界行 → None");
+        assert!(
+            frame.row_entity(&state.models.library).is_none(),
+            "越界行 → None"
+        );
         Ok(())
     }
 
@@ -1243,7 +1269,7 @@ mod tests {
             true,
         );
         frame.list_mut().set_sel(1);
-        let Some(EntityRef::Song(s)) = frame.row_entity() else {
+        let Some(EntityRef::Song(s)) = frame.row_entity(&LibraryData::new()) else {
             color_eyre::eyre::bail!("歌单帧曲目行应取到 Song");
         };
         assert_eq!(s.name, "song s1");
@@ -1265,14 +1291,14 @@ mod tests {
 
         frame.section = ArtistSection::Hot;
         frame.list_mut().set_sel(1);
-        let Some(EntityRef::Song(s)) = frame.row_entity() else {
+        let Some(EntityRef::Song(s)) = frame.row_entity(&LibraryData::new()) else {
             color_eyre::eyre::bail!("Hot 区行应取到 Song");
         };
         assert_eq!(s.name, "song h1");
 
         frame.section = ArtistSection::Albums;
         frame.list_mut().set_sel(0);
-        let Some(EntityRef::Album(a)) = frame.row_entity() else {
+        let Some(EntityRef::Album(a)) = frame.row_entity(&LibraryData::new()) else {
             color_eyre::eyre::bail!("Albums 区行应取到 Album");
         };
         assert_eq!(a.name, "album a0");
@@ -1283,10 +1309,22 @@ mod tests {
     #[test]
     fn song_list_per_section() -> color_eyre::Result<()> {
         use mineral_model::{Artist, ArtistId};
-        let mut album_frame = super::DetailFrame::new(EntityRef::Album(Box::new(album("al"))));
-        assert!(album_frame.song_list().is_empty(), "未到货 → 空");
-        album_frame.set_album_detail(Box::new(album_with_tracks("al", 4)), true);
-        assert_eq!(album_frame.song_list().len(), 4, "专辑帧 = 全曲");
+        let mut state = AppState::test_default()?;
+        let album_frame = super::DetailFrame::new(EntityRef::Album(Box::new(album("al"))));
+        assert!(
+            album_frame.song_list(&state.models.library).is_empty(),
+            "未到货 → 空"
+        );
+        state.apply(&TaskEvent::AlbumDetailFetched {
+            id: AlbumId::new(SourceKind::NETEASE, "al"),
+            album: Box::new(album_with_tracks("al", 4)),
+            fresh: true,
+        });
+        assert_eq!(
+            album_frame.song_list(&state.models.library).len(),
+            4,
+            "专辑帧 = 全曲"
+        );
 
         let detail = Artist::builder()
             .id(ArtistId::new(SourceKind::NETEASE, "ar"))
@@ -1297,10 +1335,14 @@ mod tests {
         artist_frame.set_artist_detail(Box::new(detail));
         artist_frame.set_artist_albums(artist_albums(vec![album("a0")], true));
         artist_frame.section = ArtistSection::Hot;
-        assert_eq!(artist_frame.song_list().len(), 2, "Hot 区 = 热门曲");
+        assert_eq!(
+            artist_frame.song_list(&state.models.library).len(),
+            2,
+            "Hot 区 = 热门曲"
+        );
         artist_frame.section = ArtistSection::Albums;
         assert!(
-            artist_frame.song_list().is_empty(),
+            artist_frame.song_list(&state.models.library).is_empty(),
             "Albums 区行是专辑容器,不作歌曲队列上下文"
         );
         Ok(())

@@ -1,9 +1,13 @@
 //! 将搜索分页与实体详情回包应用到匹配的会话和详情帧。
 
-use mineral_model::{Album, AlbumId, Artist, ArtistId, SearchKind, SourceKind};
+use mineral_model::{
+    Album, AlbumId, Artist, ArtistId, PlaylistEntry, PlaylistId, SearchKind, SourceKind,
+};
 use mineral_task::SearchPayload;
+use rustc_hash::FxHashSet;
 
-use crate::runtime::state::AppState;
+use super::{DetailFetch, DetailFrame, KindResults, SearchPage};
+use crate::runtime::state::{AlbumDetail, AppState};
 
 impl AppState {
     /// 切换来源或类型后，回包仍追加到原列表。只有首批初始化艺人分区。
@@ -16,12 +20,19 @@ impl AppState {
         payload: &SearchPayload,
         complete: bool,
     ) {
-        if let Some(session) = self.ui.channel_search.matching_session(source, query)
-            && session.apply_page(kind, payload.clone(), batch, complete)
-            && batch == 0
-            && let Some(caps) = self.models.caps.get(&source)
-        {
-            session.apply_sections(kind, caps.artist_sections().clone());
+        let Some(session) = self.ui.channel_search.matching_session(source, query) else {
+            return;
+        };
+        let mut payload = payload.clone();
+        if let SearchPayload::Albums(albums) = &mut payload {
+            for album in albums {
+                if let Some(detail) = self.models.library.album_details.get(&album.id) {
+                    album.track_count = detail.header.track_count.or(album.track_count);
+                }
+            }
+        }
+        if session.apply_page(kind, payload, batch, complete) && batch == 0 {
+            session.initialize_detail(kind, self.models.caps.get(&source), &self.models.library);
         }
     }
 
@@ -40,9 +51,11 @@ impl AppState {
 
     /// 将艺人详情应用到所有会话中匹配的保留帧。
     pub(crate) fn apply_artist_detail(&mut self, id: &ArtistId, artist: &Artist) {
-        for results in self.ui.channel_search.retained_results_mut() {
-            results.fill_artist_detail(id, artist);
-        }
+        self.ui
+            .channel_search
+            .update_frames(&DetailFetch::Artist(id.clone()), |frame| {
+                frame.set_artist_detail(Box::new(artist.clone()));
+            });
     }
 
     /// 共享列表接收批次，再同步到各个保留帧。
@@ -77,23 +90,61 @@ impl AppState {
 
     pub(super) fn sync_artist_albums(&mut self, id: &ArtistId) {
         if let Some(listing) = self.models.library.artist_albums.get(id) {
-            for results in self.ui.channel_search.retained_results_mut() {
-                results.fill_artist_albums(id, &listing.albums);
-            }
+            self.ui
+                .channel_search
+                .update_frames(&DetailFetch::Artist(id.clone()), |frame| {
+                    frame.set_artist_albums(listing.albums.clone());
+                });
         }
     }
+}
 
-    /// 将完整专辑应用到所有会话中匹配的保留帧和结果行。
-    pub(crate) fn apply_album_detail(&mut self, id: &AlbumId, album: &Album, fresh: bool) {
-        for session in self.ui.channel_search.sessions.values_mut() {
+impl SearchPage {
+    /// 同一回包可能影响多个来源或类型，只推进内容发生变化的会话修订。
+    fn update_results(&mut self, mut update: impl FnMut(&mut KindResults) -> bool) {
+        for session in self.sessions.values_mut() {
             let mut changed = false;
             for results in session.retained_results_mut() {
-                changed |= results.fill_album_detail(id, album, fresh);
+                changed |= update(results);
             }
             if changed {
                 session.revision = session.revision.next();
             }
         }
+    }
+
+    fn update_frames(&mut self, fetch: &DetailFetch, mut update: impl FnMut(&mut DetailFrame)) {
+        self.update_results(|results| {
+            let mut changed = false;
+            for frame in results.detail.matching_frames_mut(fetch) {
+                update(frame);
+                changed = true;
+            }
+            changed
+        });
+    }
+
+    pub(crate) fn apply_playlist_entries(
+        &mut self,
+        id: &PlaylistId,
+        entries: &[PlaylistEntry],
+        complete: bool,
+        fresh: bool,
+    ) {
+        self.update_frames(&DetailFetch::PlaylistDetail(id.clone()), |frame| {
+            frame.set_playlist_entries(entries.to_vec(), complete, fresh);
+        });
+    }
+
+    pub(crate) fn retained_albums(&mut self) -> FxHashSet<AlbumId> {
+        self.retained_results_mut()
+            .flat_map(|results| results.detail.album_ids().cloned())
+            .collect()
+    }
+
+    /// 回包只更新保留帧的定位和结果行计数。
+    pub(crate) fn apply_album_detail(&mut self, id: &AlbumId, detail: &AlbumDetail) {
+        self.update_results(|results| results.apply_album_detail(id, detail));
     }
 }
 
@@ -101,6 +152,7 @@ impl AppState {
 mod tests {
     use mineral_model::{SearchKind, SourceKind};
 
+    use super::super::detail::DetailData;
     use super::AppState;
     use crate::runtime::line_input::InputRequest;
 
@@ -270,8 +322,10 @@ mod tests {
             assert_eq!(frame.list().sel(), 6);
             assert_eq!(frame.list().offset(8, 3), 4);
             assert_eq!(frame.description_scroll(), 3);
-            assert!(matches!(frame.row_entity(), Some(EntityRef::Album(album))
-                if album.id == album_fixture("album-6").id));
+            assert!(
+                matches!(frame.row_entity(&state.models.library), Some(EntityRef::Album(album))
+                if album.id == album_fixture("album-6").id)
+            );
 
             state
                 .ui
@@ -373,7 +427,6 @@ mod tests {
     /// 成功回包更新切走的来源或类型；其他来源的同名原始 ID 不接收。
     #[test]
     fn album_response_reaches_retained_source_and_kind() -> color_eyre::Result<()> {
-        use crate::runtime::state::DetailData;
         use mineral_task::{SearchPayload, TaskEvent};
 
         for switch_source in [false, true] {
@@ -426,7 +479,7 @@ mod tests {
             });
             if switch_source {
                 assert!(
-                    current_frame(&s)?.data.is_none(),
+                    current_frame(&s)?.album_detail(&s.models.library).is_none(),
                     "其他来源的同名 ID 不受影响"
                 );
                 s.ui.channel_search
@@ -438,12 +491,10 @@ mod tests {
                 );
                 s.ui.channel_search.select_kind(SearchKind::Album);
             }
-            match &current_frame(&s)?.data {
-                Some(DetailData::Album(received)) => assert_eq!(**received, detailed),
-                _ => {
-                    color_eyre::eyre::bail!("切回后应有完整专辑详情");
-                }
-            }
+            let received = current_frame(&s)?
+                .album_detail(&s.models.library)
+                .ok_or_else(|| color_eyre::eyre::eyre!("切回后应有完整专辑详情"))?;
+            assert_eq!(received.to_album(), detailed);
         }
         Ok(())
     }
@@ -451,7 +502,7 @@ mod tests {
     /// 艺人两路数据先后到达，切类型或下钻后收到的那一路仍合并到原帧。
     #[test]
     fn artist_responses_merge_while_frame_is_inactive() -> color_eyre::Result<()> {
-        use crate::runtime::state::{DetailData, EntityRef};
+        use crate::runtime::state::EntityRef;
         use mineral_task::{SearchPayload, TaskEvent};
 
         for albums_first in [false, true] {
@@ -504,7 +555,7 @@ mod tests {
             }
             s.apply(second);
             assert!(
-                current_frame(&s)?.data.is_none(),
+                current_frame(&s)?.album_detail(&s.models.library).is_none(),
                 "艺人回包不填入当前专辑帧"
             );
             if albums_first {
@@ -537,7 +588,6 @@ mod tests {
     /// 同专辑在另一类型中再次加载，只更新数据，不重置歌曲详情内已移动的光标和视口。
     #[test]
     fn repeated_album_response_preserves_retained_song_navigation() -> color_eyre::Result<()> {
-        use crate::runtime::state::DetailData;
         use mineral_model::{AlbumRef, AlbumTrack};
         use mineral_task::{SearchPayload, TaskEvent};
 
@@ -595,19 +645,16 @@ mod tests {
         let frame = current_frame(&s)?;
         assert_eq!(frame.list().sel(), 2, "保留用户选中的另一首歌曲");
         assert_eq!(frame.list().scroll_target(), 1, "保留原视口");
-        match &frame.data {
-            Some(DetailData::Album(received)) => assert_eq!(**received, album),
-            _ => {
-                color_eyre::eyre::bail!("应有更新后的专辑详情");
-            }
-        }
+        let received = frame
+            .album_detail(&s.models.library)
+            .ok_or_else(|| color_eyre::eyre::eyre!("应有更新后的专辑详情"))?;
+        assert_eq!(received.to_album(), album);
         Ok(())
     }
 
     /// 艺人帧重建后收到旧请求的单路数据，返回时仍能补拉缺失的那一路。
     #[test]
     fn rebuilt_artist_frame_with_partial_response_still_prefetches() -> color_eyre::Result<()> {
-        use crate::runtime::state::DetailData;
         use mineral_task::{SearchPayload, TaskEvent};
 
         let mut s = state_searching("q", SearchKind::Artist)?;
@@ -677,7 +724,6 @@ mod tests {
     /// 歌单回包同时更新 Library 缓存和已切走的搜索详情。
     #[test]
     fn playlist_response_reaches_inactive_kind_and_library() -> color_eyre::Result<()> {
-        use crate::runtime::state::DetailData;
         use mineral_model::{Playlist, PlaylistEntry, PlaylistId};
         use mineral_task::{SearchPayload, TaskEvent};
 
@@ -810,7 +856,10 @@ mod tests {
             .detail
             .current()
             .ok_or_else(|| color_eyre::eyre::eyre!("应有 detail root"))?;
-        assert!(frame.data.is_none(), "别的专辑回包不落当前帧");
+        assert!(
+            frame.album_detail(&s.models.library).is_none(),
+            "别的专辑回包不落当前帧"
+        );
         Ok(())
     }
 }

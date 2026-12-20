@@ -53,11 +53,11 @@ impl App {
         if self.state.ui.channel_search.active.on() {
             let page = &self.state.ui.channel_search;
             return Some(ListSelection {
-                entity: page.selected_entity()?,
-                anchor: page.menu_anchor(&compute_search(
-                    self.state.ui.frame_area,
-                    self.state.cfg.layout(),
-                ))?,
+                entity: page.selected_entity(&self.state.models.library)?,
+                anchor: page.menu_anchor(
+                    &compute_search(self.state.ui.frame_area, self.state.cfg.layout()),
+                    &self.state.models.library,
+                )?,
             });
         }
         match self.state.ui.browse.view.current() {
@@ -272,7 +272,11 @@ impl App {
     /// 由当前页面决定整列歌曲、选中位置和语境。
     fn menu_play_target(&self) -> Option<(Vec<Song>, usize, QueueContextWire)> {
         if self.state.ui.channel_search.active.on() {
-            return self.state.ui.channel_search.play_target();
+            return self
+                .state
+                .ui
+                .channel_search
+                .play_target(&self.state.models.library);
         }
         let projection = self.state.library_queue_projection()?;
         let context = self
@@ -329,7 +333,7 @@ impl App {
             EntityRef::Album(album) => {
                 let mut items = album_copy_items(album);
                 append_template_items(&mut items, templates, CopyContext::Album, || {
-                    CopyTemplateCtx::Album(Box::new((**album).clone()))
+                    CopyTemplateCtx::Album(album.clone())
                 });
                 items
             }
@@ -697,7 +701,7 @@ mod tests {
         Album, AlbumId, AlbumRef, Artist, ArtistId, MediaUrl, Playlist, PlaylistId, SearchKind,
         SourceKind,
     };
-    use mineral_task::SearchPayload;
+    use mineral_task::{SearchPayload, TaskEvent};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
@@ -1415,10 +1419,12 @@ mod tests {
                 0,
                 false,
             );
-            if let Some(kr) = session.kind_results_mut() {
-                kr.fill_album_detail(&al_id, &album_with_tracks(&al_id, 3), true);
-            }
         }
+        app.state.apply(&TaskEvent::AlbumDetailFetched {
+            album: Box::new(album_with_tracks(&al_id, 3)),
+            id: al_id,
+            fresh: true,
+        });
         app.state.ui.channel_search.set_focus(SearchFocus::Detail);
         draw_once(&mut app)?;
         Ok(app)

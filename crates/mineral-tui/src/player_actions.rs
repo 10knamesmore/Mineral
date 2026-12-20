@@ -4,6 +4,7 @@
 
 use mineral_model::{PlaylistEntry, RefreshScope, Song};
 use mineral_protocol::{DownloadTarget, QueueContextWire};
+use mineral_script::CopyTemplateCtx;
 use mineral_task::{Priority, TaskEvent};
 
 use crate::app::App;
@@ -114,7 +115,12 @@ impl App {
     /// Library 曲目；容器行、空行和全屏态不操作。
     pub(crate) fn toggle_love_selection(&mut self) {
         let song = match self.state.page_kind() {
-            PageKind::Search => match self.state.ui.channel_search.selected_entity() {
+            PageKind::Search => match self
+                .state
+                .ui
+                .channel_search
+                .selected_entity(&self.state.models.library)
+            {
                 Some(EntityRef::Song(song)) => Some(*song),
                 Some(EntityRef::Album(_) | EntityRef::Artist(_) | EntityRef::Playlist(_))
                 | None => None,
@@ -179,7 +185,12 @@ impl App {
             }
             MenuAction::Copy(text) => self.copy_to_clipboard(&text),
             MenuAction::CopyImage { source, url } => self.copy_image_to_clipboard(source, url),
-            MenuAction::CopyTemplate { index, ctx } => {
+            MenuAction::CopyTemplate { index, mut ctx } => {
+                if let CopyTemplateCtx::Album(album) = &mut ctx
+                    && let Some(detail) = self.state.models.library.album_details.get(&album.id)
+                {
+                    **album = detail.to_album();
+                }
                 match self.render_local_copy_template(index, ctx) {
                     Ok(text) => self.copy_to_clipboard(&text),
                     Err(error) => {
@@ -260,8 +271,9 @@ impl App {
                 .state
                 .models
                 .library
-                .album_tracks
+                .album_details
                 .get(&album.id)
+                .map(|detail| &detail.tracks)
                 .filter(|tracks| tracks.fresh)
                 .map(|tracks| tracks.iter().map(|entry| entry.data.song.clone()).collect()),
             ContainerRef::Artist(_) => None,

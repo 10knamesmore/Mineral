@@ -1,4 +1,4 @@
-//! 视口 prefetch:按 `sel ± prefetch.radius` 提前 fetch 用户即将看到的数据。
+//! 按视口预取图片和歌单预览，按选择与深搜需求加载专辑。
 //!
 //! 三件:
 //! - **cover**:供主图与 Kitty 列表缩略图显示
@@ -15,7 +15,7 @@ use mineral_model::{MediaUrl, PlaylistId, Song, SongId, SourceKind};
 use mineral_protocol::{AdvanceSubscription, SubscriptionDemand, SubscriptionTopic};
 use mineral_task::{ChannelFetchKind, Priority, TaskKind};
 
-use crate::runtime::collection::{CollectionGroup, CollectionId, CollectionRef};
+use crate::runtime::collection::{CollectionGroup, CollectionRef};
 use crate::runtime::state::{AppState, DetailFetch, LibraryData, View};
 
 /// 每 tick 调一次:封面 + 歌单/专辑 tracks + 选中歌本地完整播放次数三路 prefetch,
@@ -355,13 +355,13 @@ fn collect_detail_cover_candidates(
     };
     let radius = match protocol {
         GraphicsProtocol::Kitty => *state.cfg.prefetch().radius(),
-        _ if frame.selected_cover().is_some() => 0,
+        _ if frame.selected_cover(&state.models.library).is_some() => 0,
         _ => return Vec::new(),
     };
     let sel = frame.list().sel();
     let mut out = Vec::<(SourceKind, MediaUrl)>::new();
     let mut consider = |index| {
-        if let Some((source, url)) = frame.row_cover(index)
+        if let Some((source, url)) = frame.row_cover(&state.models.library, index)
             && !out.iter().any(|(_, existing)| existing == url)
         {
             out.push((source, url.clone()));
@@ -414,56 +414,39 @@ fn selected_track_id(state: &AppState) -> Option<SongId> {
         .map(|entry| entry.data.song.id.clone())
 }
 
-/// 邻近专辑预取详情；深度搜索时补齐全部专辑，曲目页只加载当前专辑。
+/// 只为选中项请求详情；专辑深搜另外逐张补齐缺少的曲目。
 fn request_album_tracks(state: &mut AppState, client: &dyn Backend) {
     if state.ui.channel_search.active.on() {
         return;
     }
-    let selected = state.selected_collection().map(CollectionRef::id);
-    let deep = state.ui.browse.view == View::Collections
+    if let Some(CollectionRef::Album(album)) = state.selected_collection()
+        && state.models.library.needs_album(
+            &album.data.id,
+            Priority::User,
+            state.ui.browse.nav.last_sel_change,
+        )
+    {
+        let fetch = DetailFetch::AlbumDetail(album.data.id.clone());
+        if submit_detail_tasks(client, &mut state.models.library, fetch, Priority::User).is_err() {
+            return;
+        }
+    }
+    if state.ui.browse.view == View::Collections
         && state.ui.browse.collections.group() == CollectionGroup::Albums
         && !state.ui.browse.collections.search().query().is_empty()
-        && *state.cfg.search().deep().enabled();
-    let ids: Vec<_> = if deep {
-        state
+        && *state.cfg.search().deep().enabled()
+        && let Some(id) = state
             .models
             .library
-            .albums
-            .iter()
-            .map(|a| a.data.id.clone())
-            .collect()
-    } else if state.ui.browse.view == View::Collections {
-        nearby_collections(state)
-            .into_iter()
-            .filter_map(|item| match item {
-                CollectionRef::Album(album) => Some(album.data.id.clone()),
-                CollectionRef::Playlist(_) => None,
-            })
-            .collect()
-    } else if let Some(CollectionId::Album(id)) = &selected {
-        vec![id.clone()]
-    } else {
-        Vec::new()
-    };
-    for id in ids {
-        let priority = if selected.as_ref() == Some(&CollectionId::Album(id.clone())) {
-            Priority::User
-        } else {
-            Priority::Background
-        };
-        if !state
-            .models
-            .library
-            .needs_album(&id, priority, state.ui.browse.nav.last_sel_change)
-        {
-            continue;
-        }
-        mineral_log::debug!(target: "prefetch", album = %id, ?priority, "request library album tracks");
-        client.submit_task(
-            TaskKind::ChannelFetch(ChannelFetchKind::AlbumDetail { id: id.clone() }),
-            priority,
+            .next_album_to_index(state.ui.browse.nav.last_sel_change)
+    {
+        let fetch = DetailFetch::AlbumDetail(id.clone());
+        let _ = submit_detail_tasks(
+            client,
+            &mut state.models.library,
+            fetch,
+            Priority::Background,
         );
-        state.models.library.request_album(id, priority);
     }
 }
 
@@ -1215,7 +1198,11 @@ mod tests {
                     EntityRef::Song(Box::new(song))
                 };
                 album.tracks = AlbumTrack::enumerate(songs);
-                frame.set_album_detail(Box::new(album), true);
+                state.apply(&TaskEvent::AlbumDetailFetched {
+                    id: album.id.clone(),
+                    album: Box::new(album),
+                    fresh: true,
+                });
             }
             SearchKind::Artist => {
                 let mut artist = Artist::builder()
@@ -1244,6 +1231,7 @@ mod tests {
                 color_eyre::eyre::bail!("用户结果没有 detail 曲目或专辑列表");
             }
         }
+        let frame = detail_cover_frame(&mut state)?;
         frame.section = section;
         frame.list_mut().set_sel(3);
         Ok(state)

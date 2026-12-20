@@ -1,6 +1,6 @@
 //! 单个 source 的搜索词编辑、在飞标记与按 kind 保存的分页结果。
 
-use mineral_channel_core::ArtistSections;
+use mineral_channel_core::ChannelCaps;
 use mineral_client::operation::SubmitError;
 use mineral_common::revision::Revision;
 use mineral_model::{SearchKind, SourceKind};
@@ -12,6 +12,7 @@ use rustc_hash::FxHashMap;
 
 use crate::runtime::backend::Backend;
 use crate::runtime::line_input::{InputRequest, LineInput};
+use crate::runtime::state::LibraryData;
 
 use super::KindResults;
 
@@ -230,11 +231,17 @@ impl SearchSession {
         }
     }
 
-    /// 按 caps 落定某 kind 桶所属源的 artist 可用分区（首页到货后调,持 caps）。
-    /// 桶不存在(未搜该 kind)则无操作。
-    pub fn apply_sections(&mut self, kind: SearchKind, sections: ArtistSections) {
+    pub(super) fn initialize_detail(
+        &mut self,
+        kind: SearchKind,
+        caps: Option<&ChannelCaps>,
+        library: &LibraryData,
+    ) {
         if let Some(Some(bucket)) = self.by_kind.get_mut(&kind) {
-            bucket.apply_sections(sections);
+            if let Some(caps) = caps {
+                bucket.apply_sections(caps.artist_sections().clone());
+            }
+            bucket.locate_cached_song(library);
         }
     }
 }

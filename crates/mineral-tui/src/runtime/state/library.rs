@@ -7,7 +7,7 @@ use std::collections::hash_map::Entry;
 use std::time::Instant;
 
 use mineral_common::revision::Revision;
-use mineral_model::{AlbumId, ArtistId, Lyrics, PlaylistId, SongId, SourceKind};
+use mineral_model::{Album, AlbumId, AlbumTrack, ArtistId, Lyrics, PlaylistId, SongId, SourceKind};
 use mineral_protocol::SubscriptionDemand;
 use mineral_task::Priority;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -25,8 +25,8 @@ pub struct LibraryData {
     /// 服务端合并后的收藏专辑列表。
     pub albums: Vec<AlbumView>,
 
-    /// 专辑详情的已装饰曲目。
-    pub album_tracks: FxHashMap<AlbumId, CollectionTracks>,
+    /// 收藏列表与搜索详情按完整专辑 ID 共用正文。
+    pub(crate) album_details: FxHashMap<AlbumId, AlbumDetail>,
 
     /// 已提交的详情请求；失败后离开并重新选择才重试。
     pub(crate) albums_requested: FxHashMap<AlbumId, AlbumRequest>,
@@ -37,7 +37,7 @@ pub struct LibraryData {
     /// 歌单 id → 曲目;不在 map 里表示还没拉到。
     pub tracks: FxHashMap<PlaylistId, CollectionTracks>,
 
-    /// 曲目更新序号，给新内容分配集合版本，并通知集合列表重绘。
+    /// 曲库列表和曲目更新序号，给新内容分配集合版本，并通知集合列表重绘。
     /// 用户装饰不修改它。
     pub tracks_generation: Revision,
 
@@ -57,6 +57,30 @@ pub struct LibraryData {
     pub(crate) local_play_counts: LocalPlayCounts,
 }
 
+/// 专辑元数据不含曲目。曲目只保留带原始位置和用户装饰的投影。
+pub(crate) struct AlbumDetail {
+    pub header: Album,
+    pub tracks: CollectionTracks,
+}
+
+impl AlbumDetail {
+    /// Lua 模板需要模型中的曲目关系，按需还原来源提供的位置（包括缺号）。
+    pub(crate) fn to_album(&self) -> Album {
+        let mut album = self.header.clone();
+        album.tracks = self
+            .tracks
+            .iter()
+            .map(|entry| {
+                AlbumTrack::builder()
+                    .index(entry.data.index)
+                    .song(entry.data.song.clone())
+                    .build()
+            })
+            .collect();
+        album
+    }
+}
+
 /// 专辑详情请求的生命周期，失败只在下一次导航后重试。
 pub(crate) enum AlbumRequest {
     /// 已提交的最高优先级；选中后台请求时只提交一次升级。
@@ -74,12 +98,30 @@ impl LibraryData {
         priority: Priority,
         changed_at: Instant,
     ) -> bool {
-        !self.album_tracks.get(id).is_some_and(|tracks| tracks.fresh)
+        !self
+            .album_details
+            .get(id)
+            .is_some_and(|detail| detail.tracks.fresh)
             && match self.albums_requested.get(id) {
                 None => true,
                 Some(AlbumRequest::Loading(submitted)) => priority > *submitted,
-                Some(AlbumRequest::Failed(at)) => *at != changed_at,
+                Some(AlbumRequest::Failed(at)) => priority == Priority::User && *at != changed_at,
             }
+    }
+
+    /// 深搜逐张补齐，离开专辑搜索后没有整批等候中的请求。
+    pub(crate) fn next_album_to_index(&self, changed_at: Instant) -> Option<&AlbumId> {
+        if self
+            .albums_requested
+            .values()
+            .any(|request| matches!(request, AlbumRequest::Loading(Priority::Background)))
+        {
+            return None;
+        }
+        self.albums
+            .iter()
+            .map(|album| &album.data.id)
+            .find(|id| self.needs_album(id, Priority::Background, changed_at))
     }
 
     /// 专辑详情失败时给界面结构化状态，不暴露后端错误文本。
@@ -183,7 +225,7 @@ impl LibraryData {
             artist_albums: FxHashMap::default(),
             playlists: Vec::new(),
             albums: Vec::new(),
-            album_tracks: FxHashMap::default(),
+            album_details: FxHashMap::default(),
             albums_requested: FxHashMap::default(),
             tracks: FxHashMap::default(),
             tracks_generation: Revision::default(),

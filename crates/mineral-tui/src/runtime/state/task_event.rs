@@ -5,9 +5,9 @@ use std::collections::hash_map::Entry;
 use mineral_task::TaskEvent;
 use rustc_hash::FxHashSet;
 
-use super::{AppState, CollectionTracks, LibraryUpdate};
+use super::{AlbumDetail, AppState, CollectionTracks, LibraryUpdate};
 use crate::runtime::collection::CollectionId;
-use crate::runtime::view_model::{AlbumView, PlaylistView};
+use crate::runtime::view_model::{AlbumView, PlaylistView, album_header};
 
 impl AppState {
     /// 单条事件也经过相同的批量提交边界。
@@ -33,13 +33,11 @@ impl AppState {
                         PlaylistView { data: data.clone() }
                     })
                     .collect::<Vec<_>>();
-                let mut has_removed_playlists = false;
                 for old in &self.models.library.playlists {
                     let id = &old.data.id;
                     if incoming_ids.contains(id) {
                         continue;
                     }
-                    has_removed_playlists = true;
                     self.models.library.tracks.remove(id);
                     if let Entry::Occupied(mut request) =
                         self.models.library.tracks_requested.entry(id.clone())
@@ -58,10 +56,8 @@ impl AppState {
                         self.ui.browse.view.switch_to(super::View::Collections);
                     }
                 }
-                if has_removed_playlists {
-                    self.models.library.tracks_generation =
-                        self.models.library.tracks_generation.next();
-                }
+                self.models.library.tracks_generation =
+                    self.models.library.tracks_generation.next();
                 self.models.library.playlists = incoming_playlists;
             }
             // server 已聚合进 LibrarySnapshot,理论不会到 client。defensive:跳过。
@@ -129,10 +125,12 @@ impl AppState {
                     self.ui.browse.tracks.select(position);
                 }
                 self.apply_pending_restore(&CollectionId::Playlist(id.clone()));
-                // 搜索页保留的歌单帧按 ID 更新，切 source / kind 后也能收到曲目。
-                for results in self.ui.channel_search.retained_results_mut() {
-                    results.fill_playlist_entries(id, &playlist.entries, detail.complete, *fresh);
-                }
+                self.ui.channel_search.apply_playlist_entries(
+                    id,
+                    &playlist.entries,
+                    detail.complete,
+                    *fresh,
+                );
             }
             TaskEvent::PlaylistDetailFailed { id } => {
                 self.models.library.finish_playlist(id, false, false);
@@ -191,9 +189,9 @@ impl AppState {
                     && self
                         .models
                         .library
-                        .album_tracks
+                        .album_details
                         .get(id)
-                        .is_some_and(|tracks| tracks.fresh)
+                        .is_some_and(|detail| detail.tracks.fresh)
                 {
                     return;
                 }
@@ -206,15 +204,15 @@ impl AppState {
                     .collect();
                 self.models.library.tracks_generation =
                     self.models.library.tracks_generation.next();
-                self.models.library.album_tracks.insert(
-                    id.clone(),
-                    CollectionTracks {
+                let detail = AlbumDetail {
+                    header: album_header(album),
+                    tracks: CollectionTracks {
                         revision: self.models.library.tracks_generation,
                         entries,
                         complete: true,
                         fresh: *fresh,
                     },
-                );
+                };
                 if *fresh {
                     self.models.library.albums_requested.remove(id);
                 }
@@ -225,11 +223,12 @@ impl AppState {
                     .iter_mut()
                     .find(|a| a.data.id == *id)
                 {
-                    listed.data = (**album).clone();
+                    listed.data = detail.header.clone();
                 }
+                self.ui.channel_search.apply_album_detail(id, &detail);
+                self.models.library.album_details.insert(id.clone(), detail);
                 self.ui.browse.invalidate_expansions();
                 self.apply_pending_restore(&CollectionId::Album(id.clone()));
-                self.apply_album_detail(id, album, *fresh);
             }
             TaskEvent::AlbumDetailFailed { id } => {
                 self.models
@@ -239,18 +238,20 @@ impl AppState {
             TaskEvent::SavedAlbumsSnapshot { albums } => {
                 update.record(self);
                 let ids: FxHashSet<_> = albums.iter().map(|a| a.id.clone()).collect();
+                // 搜索详情可以指向未收藏的专辑。收藏列表刷新不应清掉仍在使用的详情。
+                let retained = self.ui.channel_search.retained_albums();
                 self.models
                     .library
-                    .album_tracks
-                    .retain(|id, _| ids.contains(id));
+                    .album_details
+                    .retain(|id, _| ids.contains(id) || retained.contains(id));
                 self.models
                     .library
                     .albums_requested
-                    .retain(|id, _| ids.contains(id));
+                    .retain(|id, _| ids.contains(id) || retained.contains(id));
                 self.models.library.albums = albums
                     .iter()
                     .map(|data| {
-                        let mut data = data.clone();
+                        let mut data = album_header(data);
                         if let Some(previous) = self
                             .models
                             .library

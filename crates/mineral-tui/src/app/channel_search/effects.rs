@@ -17,13 +17,14 @@ use crate::runtime::action::Action;
 use crate::runtime::backend::Backend;
 use crate::runtime::keymap::Keymap;
 use crate::runtime::prefetch::submit_detail_tasks;
-use crate::runtime::state::AppState;
+use crate::runtime::state::{AppState, LibraryData};
 
 use super::DetailFetch;
 
 #[derive(Clone, Copy)]
 pub(crate) struct SearchCtx<'a> {
     pub(super) caps: &'a FxHashMap<SourceKind, ChannelCaps>,
+    pub(super) library: &'a LibraryData,
     pub(super) keymap: &'a Keymap,
     pub(super) behavior: &'a BehaviorConfig,
     pub(super) sweep_ticks: u16,
@@ -53,6 +54,7 @@ impl App {
             key,
             SearchCtx {
                 caps: &self.state.models.caps,
+                library: &self.state.models.library,
                 keymap: &self.keymap,
                 behavior: self.state.cfg.behavior(),
                 sweep_ticks: ticks16_from_ms(*anim.sweep_ms(), *anim.frame_tick_ms()),
@@ -106,6 +108,7 @@ impl AppState {
         if !page.active.on() || page.last_sel_change.elapsed() < debounce {
             return;
         }
+        let selected_at = page.last_sel_change;
         let Some(frame) = page
             .active_results_mut()
             .and_then(|results| results.detail.current_mut())
@@ -119,8 +122,21 @@ impl AppState {
         };
         let source = fetch.source();
         let cover = frame.entity.cover().cloned();
+        if let Some(url) = cover {
+            self.resources.images.prefetch([(source, url)]);
+        }
         let priority = match &fetch {
-            DetailFetch::AlbumDetail(_) => Priority::User,
+            DetailFetch::AlbumDetail(id) => {
+                if !self
+                    .models
+                    .library
+                    .needs_album(id, Priority::User, selected_at)
+                {
+                    frame.mark_requested();
+                    return;
+                }
+                Priority::User
+            }
             DetailFetch::PlaylistDetail(_) | DetailFetch::Artist(_) => Priority::Background,
         };
         if let DetailFetch::Artist(id) = &fetch
@@ -138,9 +154,6 @@ impl AppState {
             .and_then(|results| results.detail.current_mut())
         {
             frame.mark_requested();
-        }
-        if let Some(url) = cover {
-            self.resources.images.prefetch([(source, url)]);
         }
     }
 }

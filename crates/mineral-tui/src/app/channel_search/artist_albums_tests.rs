@@ -219,7 +219,7 @@ fn artist_and_uploader_pages_append_and_remain_navigable() -> color_eyre::Result
         }
         let expected = test.album_id(34);
         assert!(
-            matches!(test.frame()?.row_entity(), Some(EntityRef::Album(album)) if album.id == expected)
+            matches!(test.frame()?.row_entity(&test.app.state.models.library), Some(EntityRef::Album(album)) if album.id == expected)
         );
         test.press(KeyCode::Char('l'));
         assert!(matches!(&test.frame()?.entity, EntityRef::Album(album) if album.id == expected));
@@ -245,7 +245,7 @@ fn short_and_empty_album_pages_with_more_do_not_end_pagination() -> color_eyre::
         test.press(KeyCode::Char('G'));
         test.assert_album_ids((0..first_count).chain([2 * limit]))?;
         assert!(
-            matches!(test.frame()?.row_entity(), Some(EntityRef::Album(album)) if album.id == test.album_id(2 * limit))
+            matches!(test.frame()?.row_entity(&test.app.state.models.library), Some(EntityRef::Album(album)) if album.id == test.album_id(2 * limit))
         );
         assert_eq!(test.request_count()?, 3);
     }
@@ -283,7 +283,11 @@ fn album_page_reaches_retained_parent_across_source_and_kind_switches() -> color
         .channel_search
         .select_kind(SearchKind::Artist);
     assert!(matches!(&test.frame()?.entity, EntityRef::Album(_)));
-    assert!(test.frame()?.data.is_none());
+    assert!(
+        test.frame()?
+            .album_detail(&test.app.state.models.library)
+            .is_none()
+    );
     test.back();
     test.assert_album_ids(0..2 * limit)?;
     assert_eq!(test.frame()?.list().sel(), 29);

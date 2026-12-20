@@ -43,7 +43,6 @@ impl SearchView<'_> {
                 .title
                 .dependencies(inputs, self.frame.config.animation(), self.frame.now);
         }
-        inputs.observe(detail.paint.liked);
         inputs.observe(&(detail.paint.focus, detail.paint.phase));
         inputs.observe(&detail.stack.is_some());
         if let (Some(stack), Some(area)) = (detail.stack, areas.right) {

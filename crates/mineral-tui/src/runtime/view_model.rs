@@ -16,6 +16,21 @@ pub struct AlbumView {
     pub data: Album,
 }
 
+/// 从完整回包提取列表卡片，不复制 `tracks`。
+pub(crate) fn album_header(album: &Album) -> Album {
+    Album::builder()
+        .id(album.id.clone())
+        .name(album.name.clone())
+        .artists(album.artists.clone())
+        .description(album.description.clone())
+        .company(album.company.clone())
+        .publish_time_ms(album.publish_time_ms)
+        .track_count(album.track_count)
+        .cover_url(album.cover_url.clone())
+        .web_url(album.web_url.clone())
+        .build()
+}
+
 /// 列表绘制需要的曲目关系投影，所属专辑或歌单由外层身份区分。
 #[derive(Clone, Debug, PartialEq)]
 pub struct CollectionTrackData {
