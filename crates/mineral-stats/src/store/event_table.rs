@@ -377,16 +377,14 @@ impl EventTable {
     pub(crate) fn has_no_reference(self, surviving_since: Option<i64>) -> Expr {
         let columns = self.columns();
         let mut query = Query::select();
+        // 事件可以没有会话。NOT IN 的集合含 NULL 时，未被引用的会话也会被保留。
         query
-            .expr(Expr::value(1))
-            .from(columns.table.clone())
-            .and_where(
-                Expr::col((columns.table.clone(), columns.session_id))
-                    .equals((entity::sessions::Entity, entity::sessions::Column::Id)),
-            );
+            .column(columns.session_id.clone())
+            .from(columns.table)
+            .and_where(Expr::col(columns.session_id).is_not_null());
         if let Some(since) = surviving_since {
-            query.and_where(Expr::col((columns.table, columns.timestamp)).gte(since));
+            query.and_where(Expr::col(columns.timestamp).gte(since));
         }
-        Expr::exists(query).not()
+        Expr::col((entity::sessions::Entity, entity::sessions::Column::Id)).not_in_subquery(query)
     }
 }
