@@ -66,7 +66,7 @@ async fn service_names_dispatch_stably_across_reload_and_disappear_on_detach()
         Some(sender.clone()),
     )?;
     let (config, _) = config_and_downloads(&core)?;
-    config.set_config_base(loaded.tree);
+    config.set_config_base(loaded.base.tree);
     let info = config.service_info();
     assert_eq!(info.queue_transforms, vec!["keep first", "keep second"]);
     assert_eq!(
@@ -86,7 +86,7 @@ async fn service_names_dispatch_stably_across_reload_and_disappear_on_detach()
         .ok_or_else(|| color_eyre::eyre::eyre!("reloaded daemon VM unavailable"))?;
     let new_runtime = ScriptRuntime::spawn(lua, host, watchdog, &sender)?;
     drop(runtime);
-    config.set_config_base(reloaded.tree);
+    config.set_config_base(reloaded.base.tree);
     assert_eq!(
         config.service_info().queue_transforms,
         vec!["keep second", "keep first"]

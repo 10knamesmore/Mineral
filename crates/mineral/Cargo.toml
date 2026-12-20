@@ -13,25 +13,33 @@ rust-version.workspace = true
 dhat-heap = ["dep:dhat"]
 
 [dependencies]
-mineral-model = { workspace = true }
-mineral-channel-local = { workspace = true }
 dhat                    = { version = "0.3", optional = true }
 clap                    = { workspace = true }
 color-eyre              = { workspace = true }
-thiserror               = { workspace = true }
-mineral-channel-core    = { workspace = true }
-mineral-channel-mineral = { workspace = true }
-mineral-channel-netease = { workspace = true }
+comfy-table             = { workspace = true }
 mineral-channel-apple-music = { workspace = true }
 mineral-channel-bilibili = { workspace = true }
-mineral-cli             = { workspace = true }
+mineral-channel-core    = { workspace = true }
+mineral-channel-local   = { workspace = true }
+mineral-channel-mineral = { workspace = true }
+mineral-channel-netease = { workspace = true }
+mineral-client          = { workspace = true }
 mineral-config          = { workspace = true }
 mineral-log             = { workspace = true }
+mineral-model           = { workspace = true }
 mineral-paths           = { workspace = true }
+mineral-persist         = { workspace = true }
 mineral-playback        = { workspace = true }
+mineral-protocol        = { workspace = true }
 mineral-script          = { workspace = true }
 mineral-server          = { workspace = true }
+mineral-stats           = { workspace = true }
 mineral-tui             = { workspace = true }
+nix                     = { workspace = true }
+serde                   = { workspace = true }
+serde_json              = { workspace = true }
+thiserror               = { workspace = true }
+time                    = { workspace = true }
 tokio                   = { workspace = true }
 
 # macOS daemon 需在主线程养 NSApplication + run loop(系统媒体中心收录与命令派发的前提),
@@ -40,19 +48,14 @@ tokio                   = { workspace = true }
 mineral-media = { workspace = true }
 
 [dev-dependencies]
-tempfile = "3"
-nix              = { workspace = true }
 assert_cmd       = { workspace = true }
-predicates       = { workspace = true }
-mineral-client   = { workspace = true }
-mineral-model    = { workspace = true }
-mineral-protocol = { workspace = true }
+insta            = { workspace = true }
 mineral-stats    = { workspace = true, features = ["fixture"] }
 mineral-task     = { workspace = true }
 mineral-test     = { workspace = true }
-serde            = { workspace = true }
-serde_json       = { workspace = true }
-tokio            = { workspace = true }
+predicates       = { workspace = true }
+rustc-hash       = { workspace = true }
+tempfile         = "3"
 
 [lints]
 workspace = true

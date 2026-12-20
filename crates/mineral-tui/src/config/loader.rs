@@ -34,20 +34,21 @@ pub(super) fn tui_from_source(
 impl TuiConfig {
     /// 只求值内置 TUI 默认;不加载 daemon 默认或任何用户文件。
     pub fn defaults() -> Result<Self> {
+        Ok(Self::defaults_with_tree()?.0)
+    }
+
+    /// 同一次 Lua 求值得到的配置与底树。
+    pub(crate) fn defaults_with_tree() -> Result<(Self, serde_json::Value)> {
         let lua = Lua::new();
         install_colors(&lua)?;
-        let (config, _) = mineral_config::defaults(&lua, DEFAULT, "tui-default.lua", prepare_tui)?;
-        Ok(config)
+        mineral_config::defaults(&lua, DEFAULT, "tui-default.lua", prepare_tui)
     }
 }
 
 /// 本地默认树;不含 daemon 设置或脚本函数。
+#[cfg(test)]
 pub(crate) fn default_tui_tree() -> Result<serde_json::Value> {
-    let lua = Lua::new();
-    install_colors(&lua)?;
-    let (_, tree) =
-        mineral_config::defaults::<TuiConfig>(&lua, DEFAULT, "tui-default.lua", prepare_tui)?;
-    Ok(tree)
+    Ok(TuiConfig::defaults_with_tree()?.1)
 }
 
 fn install_colors(lua: &Lua) -> Result<()> {

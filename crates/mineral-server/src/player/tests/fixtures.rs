@@ -19,7 +19,7 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use super::backends::{RecordingChannel, test_playback_registry};
 use crate::complete_playlist::CompletePlaylists;
-use crate::config::{ConfigHost, DaemonConfig, ServerConfig, default_daemon_tree};
+use crate::config::{ConfigHost, DaemonBase, ServerConfig};
 use crate::download::{DownloadManager, DownloadRuntime};
 use crate::hook_bridge::HookGate;
 use crate::media_cache::MediaCache;
@@ -35,7 +35,8 @@ pub(super) fn test_core() -> color_eyre::Result<PlayerCore> {
 pub(super) fn config_and_downloads(
     core: &PlayerCore,
 ) -> color_eyre::Result<(Arc<ConfigHost>, DownloadManager)> {
-    let cfg = ServerConfig::from_config(&DaemonConfig::defaults()?);
+    let base = DaemonBase::defaults()?;
+    let cfg = ServerConfig::from_config(base.config());
     let downloads = DownloadManager::spawn(
         DownloadRuntime {
             music_dir: core.music_dir().map(Path::to_path_buf),
@@ -54,11 +55,11 @@ pub(super) fn config_and_downloads(
         *cfg.download().max_concurrent(),
     );
     let config = ConfigHost::new(
-        default_daemon_tree()?,
+        base,
         core.notify().clone(),
         core.inner.stats.clone(),
         downloads.clone(),
-    )?;
+    );
     Ok((Arc::new(config), downloads))
 }
 
@@ -298,7 +299,8 @@ pub(super) fn core_with_events_stats_playback(
     stats: crate::StatsRecorder,
 ) -> color_eyre::Result<PlayerCore> {
     // fixture 从唯一默认配置源派生 server 切片。
-    let cfg = crate::config::ServerConfig::from_config(&crate::config::DaemonConfig::defaults()?);
+    let base = DaemonBase::defaults()?;
+    let cfg = ServerConfig::from_config(base.config());
     let stores = channels
         .iter()
         .map(|channel| -> Arc<dyn NamespaceStore> { Arc::new(persist.scope(channel.source())) })

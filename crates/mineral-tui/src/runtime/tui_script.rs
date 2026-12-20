@@ -82,8 +82,8 @@ struct TuiEntry {
     /// Last check time, limiting filesystem work.
     last_checked: Instant,
 
-    /// Last observed version; None means not checked yet.
-    observed: Option<FileVersion>,
+    /// Startup already has the default settings for a missing file.
+    observed: FileVersion,
 }
 
 /// File presence and modification time used by reload polling.
@@ -139,15 +139,15 @@ impl TuiStartup {
     /// Evaluate tui.lua once, before constructing resources that consume its settings.
     /// Invalid user settings leave local defaults active and retain the failure for the UI.
     pub(crate) fn load(path: PathBuf) -> mineral_config::Result<Self> {
-        let defaults = Arc::new(TuiConfig::defaults()?);
+        let defaults = TuiConfig::defaults()?;
         let mut script = TuiScript::watch(path);
         let (config, commands, error) = match script.prepare_reload(&defaults) {
             Ok(Some(prepared)) => {
                 let (config, commands) = script.commit(prepared);
                 (config, commands, None)
             }
-            Ok(None) => (defaults, Vec::new(), None),
-            Err(error) => (defaults, Vec::new(), Some(error)),
+            Ok(None) => (Arc::new(defaults), Vec::new(), None),
+            Err(error) => (Arc::new(defaults), Vec::new(), Some(error)),
         };
         Ok(Self {
             config,
@@ -165,7 +165,7 @@ impl TuiScript {
             entry: Some(TuiEntry {
                 path,
                 last_checked: Instant::now(),
-                observed: None,
+                observed: FileVersion::Missing,
             }),
             ..Self::default()
         }
@@ -183,14 +183,14 @@ impl TuiScript {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => FileVersion::Missing,
             Err(error) => return Err(ReloadError::Metadata(error)),
         };
-        if entry.observed == Some(version) {
+        if entry.observed == version {
             return Ok(None);
         }
-        entry.observed = Some(version);
+        entry.observed = version;
         let (base, file_config, runtime, commands) = match version {
             FileVersion::Missing => {
-                let base = crate::config::default_tui_tree().map_err(ReloadError::Defaults)?;
-                let config = crate::config::tui_from_tree(&base).map_err(ReloadError::Config)?;
+                let (config, base) =
+                    TuiConfig::defaults_with_tree().map_err(ReloadError::Defaults)?;
                 (base, config, None, Vec::new())
             }
             FileVersion::Present(_) => {
@@ -332,14 +332,14 @@ impl App {
         let (text, commands) = runtime
             .render_copy_template(index, ctx)
             .map_err(ReloadError::Script)?;
-        let base = self
-            .tui_script
-            .base
-            .as_ref()
-            .ok_or(ReloadError::NoRuntime)?;
         let overrides = merge_overrides(self.tui_script.overrides.clone(), &commands);
-        let effective = compose_config(base, &overrides)?;
         if overrides != self.tui_script.overrides {
+            let base = self
+                .tui_script
+                .base
+                .as_ref()
+                .ok_or(ReloadError::NoRuntime)?;
+            let effective = compose_config(base, &overrides)?;
             self.tui_script.overrides = overrides;
             self.apply_config(Arc::new(effective));
         }

@@ -4,12 +4,12 @@
 
 use std::sync::Arc;
 
-use crate::config::DaemonConfig;
 use mineral_protocol::{BusValue, PlayCountAvailability, ServiceInfo};
 use mineral_script::ConfigOverrideOp;
 use parking_lot::Mutex;
 
 use crate::StatsRecorder;
+use crate::config::{DaemonBase, DaemonConfig};
 use crate::download::DownloadManager;
 use crate::notify::Notifier;
 
@@ -53,30 +53,30 @@ struct EvictedOverride {
 }
 
 impl ConfigHost {
-    /// 校验 daemon 底树并创建宿主；非法底树不能成为运行时配置。
+    /// 启动时尚未应用覆盖，直接接管宿主加载器校验过的配置。
     pub(crate) fn new(
-        base: serde_json::Value,
+        base: DaemonBase,
         notify: Notifier,
         stats: StatsRecorder,
         downloads: DownloadManager,
-    ) -> Result<Self, mineral_config::ConfigWarning> {
-        let config = crate::config::daemon_from_tree(&base)?;
+    ) -> Self {
+        let DaemonBase { config, tree } = base;
         let script_available = notify
             .script_sender()
             .is_some_and(|sender| sender.is_attached());
         let queue_transforms = available_transforms(&config, script_available);
-        Ok(Self {
+        Self {
             notify,
             stats,
             downloads,
             state: Mutex::new(HostState {
-                effective: base.clone(),
-                base,
+                effective: tree.clone(),
+                base: tree,
                 overlay: Vec::new(),
                 config,
                 queue_transforms,
             }),
-        })
+        }
     }
 }
 

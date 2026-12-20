@@ -1,7 +1,7 @@
 //! 哔哩哔哩 channel 的 CLI:二维码登录。
 //!
-//! 顶层 `mineral-cli` 把 `mineral channel bilibili ...` 整支转发到这里;登录流程、二维码渲染、
-//! 凭证写入都在本模块闭环。
+//! `mineral` 的 `cli` 模块将 `mineral channel bilibili ...` 解析为 [`BilibiliCli`]。
+//! 本模块负责扫码登录、二维码渲染和凭证写入。
 
 use std::time::Duration;
 

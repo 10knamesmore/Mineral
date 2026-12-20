@@ -121,7 +121,7 @@ fn reload_once(
         if loaded.warnings.is_empty() {
             sender.detach();
             *runtime = None;
-            (parts.apply_config_base)(loaded.tree);
+            (parts.apply_config_base)(loaded.base.tree);
             let _ = parts.push_tx.send(Event::DismissToast {
                 id: CONFIG_NOTICE_ID.to_owned(),
             });
@@ -143,7 +143,7 @@ fn reload_once(
         Ok(new_runtime) => {
             // spawn 已原子挂接新 sender；Drop 旧 runtime 只停止它自己的线程。
             *runtime = Some(new_runtime);
-            (parts.apply_config_base)(loaded.tree);
+            (parts.apply_config_base)(loaded.base.tree);
             mineral_log::info!(target: "script", "daemon 配置与音乐脚本已热重载");
             let _ = parts.push_tx.send(Event::DismissToast {
                 id: CONFIG_NOTICE_ID.to_owned(),
@@ -286,7 +286,7 @@ mod tests {
             let loaded =
                 crate::config::load_daemon_with_vm(&path, |lua| install_daemon_api(lua, &host))?;
             assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
-            let base = Arc::new(Mutex::new(loaded.tree));
+            let base = Arc::new(Mutex::new(loaded.base.tree));
             let config_base = Arc::clone(&base);
             let sender = ScriptSender::detached();
             let lua = loaded

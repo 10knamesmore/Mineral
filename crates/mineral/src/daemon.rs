@@ -1,41 +1,62 @@
-//! `mineral serve` — 起 daemon,bind unix socket,跑 `Server::serve` accept loop。
-//!
-//! 调用方(main.rs)负责 build channels 后传进来。本模块负责:
-//! 1. 解析 socket 路径
-//! 2. stale socket 检测(已活 daemon → bail;残留 socket 文件 → 删)
-//! 3. bind + Server::spawn + serve
+//! `mineral serve`：加载 daemon.lua，装配来源，监听本地 socket 并在退出时收尾。
 
-use mineral_server::ServerStore;
-use mineral_server::{Server, ServerConfig, SourceBackends, resolve_audio_mode};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use mineral_script::{ScriptHost, WatchdogConfig, install_daemon_api};
+use mineral_server::config::{DaemonBase, DaemonConfig, load_daemon_with_vm};
+use mineral_server::{ScriptParts, Server, ServerStore, resolve_audio_mode, spawn_script_reloader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{Signal, SignalKind, signal};
+use tokio::sync::mpsc::unbounded_channel;
 
 use crate::error::{Error, Result};
+use crate::{named_runtime, sources};
 
-/// 停机时 await 埋点 actor join 的超时上限:actor 结算末尾一行 + 退出远快于此,超时纯是
-/// 兜底(埋点故障绝不无限拖住 daemon 退出)。
-const STATS_JOIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+/// 停机时等待埋点 actor 结算末尾一行的时限。
+const STATS_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// daemon 入口。需要 caller 已 `tokio::Runtime::block_on` 或在 async ctx 中调。
-///
-/// accept loop 与 SIGINT、SIGTERM 及 IPC 关停通知竞争。任一路径结束后都会进入共同收尾：
-/// flush 埋点、显式调用 [`Server::shutdown`]、等待埋点 actor，并 unlink socket 文件。
-///
-/// # Params:
-///   - `sources`: 已构造的 channel 和 playback provider。
-///   - `persist`: 持久化句柄,透传给 [`Server::spawn`] 供 PlayerCore 持有。
-///   - `config`: 已加载的 daemon 私有配置，audio 后端与启动切片在此派生。
-///   - `script`: 脚本部件包，runtime 激活时执行 daemon.lua 的 setup(api)。
-///   - `config_tree`: 与 `config` 同一次加载的私有底树，供 session 覆盖使用。
-///   - `daemon_path`: 用户 daemon.lua 路径；仅此文件参与 daemon 热重载。
-pub async fn run(
-    sources: SourceBackends,
-    persist: ServerStore,
-    config: mineral_server::config::DaemonConfig,
-    script: mineral_server::ScriptParts,
-    config_tree: serde_json::Value,
-    daemon_path: std::path::PathBuf,
-) -> Result<()> {
+/// 由平台入口选择线程；进入异步执行器前完成文件读取与 Lua 求值。
+pub(crate) fn run() -> Result<()> {
+    start().inspect_err(|error| {
+        mineral_log::error!(target: "daemon", error = mineral_log::chain(error), "daemon 运行失败");
+    })
+}
+
+fn start() -> Result<()> {
+    let runtime = named_runtime("mineral-daemon-rt")?;
+    let (cmd_tx, cmd_rx) = unbounded_channel();
+    let (push_tx, push_rx) = unbounded_channel();
+    let host = ScriptHost::new(cmd_tx.clone(), push_tx.clone());
+    let path = mineral_paths::config_dir()?.join("daemon.lua");
+    let loaded = load_daemon_with_vm(&path, |lua| install_daemon_api(lua, &host))?;
+    for warning in &loaded.warnings {
+        mineral_log::warn!(target: "config", error = mineral_log::chain(warning), "配置或脚本入口加载问题");
+    }
+    let script = ScriptParts::new(loaded.vm, host, cmd_tx, cmd_rx, push_tx, push_rx);
+    runtime.block_on(serve(loaded.base, script, path))
+}
+
+async fn open_persist() -> Result<ServerStore> {
+    let dir = mineral_paths::data_dir()?;
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|source| Error::Io {
+            operation: "create data directory",
+            path: dir.clone(),
+            source,
+        })?;
+    Ok(ServerStore::open(&dir.join("mineral.db")).await?)
+}
+
+/// SIGINT、SIGTERM 与 IPC 关停共用收尾路径：结算埋点、关闭服务、删除 socket。
+async fn serve(base: DaemonBase, script: ScriptParts, daemon_path: PathBuf) -> Result<()> {
+    let config = base.config();
+    let persist = open_persist().await.unwrap_or_else(|error| {
+        mineral_log::warn!(target: "daemon", error = mineral_log::chain(&error), "持久化初始化失败，已禁用");
+        ServerStore::disabled()
+    });
+    let sources = sources::build(&persist, config.sources())?;
     mineral_log::info!(target: "daemon", "starting mineral daemon");
     // 信号 handler 必须在 bind 之前装好:unix socket 一 bind,client 就能连上(连接进
     // backlog,无需 accept),并可能立刻请求退出。若此刻 handler 还没装(Server::spawn
@@ -68,34 +89,33 @@ pub async fn run(
     );
     // 脚本线程先于 Server 起(只需 VM + host);其投递句柄喂给 Server 的事件
     // 出口。runtime 句柄持有到本函数结束 —— Drop = 停机 + join。
-    let watchdog = mineral_script::WatchdogConfig::builder()
+    let watchdog = WatchdogConfig::builder()
         .instruction_interval(*config.script().watchdog_instruction_interval())
-        .soft_wall(std::time::Duration::from_millis(
+        .soft_wall(Duration::from_millis(
             *config.script().watchdog_soft_wall_ms(),
         ))
-        .hard_wall(std::time::Duration::from_millis(
+        .hard_wall(Duration::from_millis(
             *config.script().watchdog_hard_wall_ms(),
         ))
         .build();
     // 投递句柄是热重载间接层:daemon 恒持有(初始无脚本也可经重载升级为有)。
     let script_sender = script.sender().clone();
     let (script_runtime, pumps) = script.spawn_runtime(watchdog);
-    let (stats, stats_actor) = spawn_recorder(&config).await;
+    let (stats, stats_actor) = spawn_recorder(config).await;
     // 留一份句柄给停机路径记 app_lifecycle stop + 发 Shutdown(server 会 move 走原句柄)。
     let stats_stop = stats.clone();
     let server = Server::spawn(
         sources,
         audio_mode,
         persist,
-        ServerConfig::from_config(&config),
-        config_tree,
+        base,
         Some(script_sender.clone()),
         stats,
     )
     .await?;
     let reload_parts = server.attach_script_pumps(pumps);
     // daemon.lua 热重载；tui.lua 独立由各 TUI 加载。
-    mineral_server::spawn_script_reloader(daemon_path, script_runtime, script_sender, reload_parts);
+    spawn_script_reloader(daemon_path, script_runtime, script_sender, reload_parts);
     mineral_log::info!(target: "daemon", "server core initialized");
     // 接入系统媒体服务(MPRIS)。无 D-Bus session 等失败时降级:daemon 照常跑。
     if let Err(e) = server.start_media_service() {
@@ -214,7 +234,7 @@ async fn prepare_socket(path: &std::path::Path) -> Result<()> {
 /// # Return:
 ///   (recorder 句柄, actor 的 `JoinHandle`);降级路径亦返回可用句柄(打点静默丢弃)
 async fn spawn_recorder(
-    config: &mineral_server::config::DaemonConfig,
+    config: &DaemonConfig,
 ) -> (mineral_server::StatsRecorder, tokio::task::JoinHandle<()>) {
     let store = match mineral_paths::data_dir() {
         Ok(dir) => match tokio::fs::create_dir_all(&dir).await {

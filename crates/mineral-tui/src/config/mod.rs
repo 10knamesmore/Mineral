@@ -12,8 +12,10 @@ mod schema;
 pub use check::render_check;
 pub(crate) use evaluator::{Error as LoadError, evaluate_tui};
 pub use init::init;
+#[cfg(test)]
+pub(crate) use loader::default_tui_tree;
 pub use loader::load_tui;
-pub(crate) use loader::{default_tui_tree, tui_from_tree};
+pub(crate) use loader::tui_from_tree;
 pub(crate) use schema::{
     AmbientConfig, AnchorConfig, AnimationConfig, BehaviorConfig, ChannelSearchConfig, CopyContext,
     CopyTemplate, CoverCellFit, CoverConfig, CoverDecodePixelsConfig, CoverProtocolMode,
