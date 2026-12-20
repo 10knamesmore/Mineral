@@ -1,5 +1,4 @@
-//! 合并 LRC(`/api/song/lyric`,linuxapi)和
-//! YRC(`/api/song/lyric/v1`,eapi)两次调用,装配成一条统一行序列。
+//! 合并 `/weapi/song/lyric` 的普通歌词和 `/eapi/song/lyric/v1` 的逐字歌词。
 
 use mineral_model::{LyricLine, Lyrics, SongId, parse_lrc};
 use serde_json::{Value, json};
@@ -19,8 +18,7 @@ fn lyric_text<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
 
 /// 拉取并装配一首歌的歌词。
 ///
-/// 原文取舍:逐字 yrc 在则用 yrc(自带 credits 纯文本行);否则取两路 lrc 中**行数更多**
-/// 的一份(v1 的 JSON 行格式解析等价于 linuxapi 的标准格式,取多者防坏数据覆盖好数据)。
+/// 原文优先采用逐字 YRC；缺失时取两路 LRC 中行数更多的一份，行数相同则取 v1。
 /// 翻译 / 罗马音是行级,逐字版 `ytlrc` / `yromalrc` 优先,退回 `tlyric` / `romalrc`;
 /// 最终经 [`Lyrics::assemble`] 按时间配对进原文各行。
 ///
@@ -38,11 +36,10 @@ pub(crate) async fn lyrics(
 ) -> crate::Result<Lyrics> {
     let mut translation = Vec::<LyricLine>::new();
     let mut romanization = Vec::<LyricLine>::new();
-    let mut lrc_linux = Vec::<LyricLine>::new();
+    let mut lrc = Vec::<LyricLine>::new();
     let mut lrc_v1 = Vec::<LyricLine>::new();
     let mut yrc_lines = Vec::<LyricLine>::new();
 
-    // ---- LyricService(linuxapi)拿 LRC + 翻译 ----
     let mut p = serde_json::Map::new();
     p.insert("id".into(), json!(id.as_str()));
     p.insert("lv".into(), json!("-1"));
@@ -51,17 +48,17 @@ pub(crate) async fn lyrics(
     if let Ok(v) = transport
         .request_with_policy(
             RequestSpec {
-                path: "/api/song/lyric",
-                crypto: Crypto::Linuxapi,
+                path: "/weapi/song/lyric",
+                crypto: Crypto::Weapi,
                 params: p,
-                ua: UaKind::Linux,
+                ua: UaKind::Pc,
             },
             policy,
         )
         .await
     {
         if let Some(s) = lyric_text(&v, "lrc") {
-            lrc_linux = parse_lrc(s);
+            lrc = parse_lrc(s);
         }
         if let Some(s) = lyric_text(&v, "tlyric") {
             translation = parse_lrc(s);
@@ -104,10 +101,10 @@ pub(crate) async fn lyrics(
     // 装配原文:yrc 优先(含 credits);否则取行数更多的 lrc(防坏覆盖好)。
     let original = if !yrc_lines.is_empty() {
         yrc_lines
-    } else if lrc_v1.len() >= lrc_linux.len() {
+    } else if lrc_v1.len() >= lrc.len() {
         lrc_v1
     } else {
-        lrc_linux
+        lrc
     };
 
     Ok(Lyrics::assemble(original, &translation, &romanization))

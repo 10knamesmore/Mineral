@@ -6,7 +6,7 @@
 //! - [`config::NeteaseConfig`] —— 客户端构造参数
 //!
 //! 模块架构(自底向上):
-//! - [`crypto`] —— WEAPI / EAPI / LINUXAPI 三种加密(纯 Rust,有自检 harness)
+//! - [`crypto`] —— WEAPI 和 EAPI 请求加密
 //! - [`device`] —— deviceId 池、sDeviceId、ChainID 等设备指纹
 //! - [`transport`] —— HTTP 请求 dispatcher,负责 URL 改写、UA、cookie、zlib 解压
 //! - [`wire`] —— 网易原生 JSON 结构(serde)

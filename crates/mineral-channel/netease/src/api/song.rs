@@ -1,7 +1,7 @@
 //! 歌曲详情、播放 URL、红心、回忆坐标端点(纯协议:参数 → 类型化 wire DTO)。
 //!
 //! 播放 URL 有两个网易端点:v1(`/weapi/song/enhance/player/url/v1`,字符串等级)与
-//! legacy(`/api/song/enhance/player/url`,数字 br)。两者各是纯端点、返回 [`SongUrl`] 列表;
+//! legacy(`/weapi/song/enhance/player/url`,数字 br)。两者各是纯端点、返回 [`SongUrl`] 列表;
 //! "v1 失败 / 仅试听 → 降级 legacy"的编排由 channel 层负责。
 
 use mineral_model::{BitRate, SongId};
@@ -75,7 +75,7 @@ pub async fn song_url_v1(
     parse_song_url_dtos(&v)
 }
 
-/// 播放 URL · legacy(`/api/song/enhance/player/url`,linuxapi,数字 br)。返回 wire DTO 列表。
+/// 按码率 `br` 从 `/weapi/song/enhance/player/url` 获取播放地址。
 pub async fn song_url_legacy(
     transport: &Transport,
     ids: &[SongId],
@@ -96,10 +96,10 @@ pub async fn song_url_legacy(
 
     let v = transport
         .request(RequestSpec {
-            path: "/api/song/enhance/player/url",
-            crypto: Crypto::Linuxapi,
+            path: "/weapi/song/enhance/player/url",
+            crypto: Crypto::Weapi,
             params: p,
-            ua: UaKind::Linux,
+            ua: UaKind::Pc,
         })
         .await?;
     parse_song_url_dtos(&v)

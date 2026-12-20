@@ -13,26 +13,18 @@ pub enum Crypto {
     Weapi,
 
     Eapi,
-
-    Linuxapi,
 }
 
 /// 按加密类型改写 URL。
 ///
 /// - `Crypto::Weapi` → `/\w*api/` 替换为 `/weapi/`
 /// - `Crypto::Eapi`  → `/\w*api/` 替换为 `/eapi/`
-/// - `Crypto::Linuxapi` → 整段替换为 `https://music.163.com/api/linux/forward`
 ///
 /// 返回完整 URL(含 host)。
 pub fn rewrite(path: &str, crypto: Crypto) -> String {
-    if matches!(crypto, Crypto::Linuxapi) {
-        return format!("{BASE_URL}/api/linux/forward");
-    }
-
     let target = match crypto {
         Crypto::Weapi => "/weapi/",
         Crypto::Eapi => "/eapi/",
-        Crypto::Linuxapi => unreachable!(),
     };
 
     let rewritten = if API_REGEX.is_match(path) {
@@ -65,13 +57,7 @@ mod tests {
     }
 
     #[test]
-    fn linuxapi_replaces_full_url() {
-        let out = rewrite("/anything/here", Crypto::Linuxapi);
-        assert_eq!(out, "https://music.163.com/api/linux/forward");
-    }
-
-    #[test]
-    fn keeps_absolute_url_for_non_linuxapi() {
+    fn keeps_absolute_url() {
         let out = rewrite("https://interface3.music.163.com/eapi/x/y", Crypto::Eapi);
         assert_eq!(out, "https://interface3.music.163.com/eapi/x/y");
     }

@@ -10,7 +10,7 @@ use crate::transport::headers::UaKind;
 use crate::transport::url::Crypto;
 use crate::wire::playlist::{PlaylistDetailResult, UserPlaylistsResult};
 
-/// 歌单详情端点 `/api/v6/playlist/detail`(linuxapi)。纯端点——只打端点 + 解析成 DTO。
+/// 从 `/weapi/v6/playlist/detail` 读取歌单详情及曲目顺序。
 ///
 /// `limit`/`n` 控制返回的 tracks 量:`0` = 只要元信息 + `trackIds` 顺序(不拉 tracks,
 /// 用于缓存版本比对);大值 = 连 tracks 全拉。元信息(name/简介/封面/计数/版本戳)两种
@@ -28,10 +28,10 @@ pub async fn detail(
     p.insert("n".into(), json!(limit.to_string()));
     let v = transport
         .request(RequestSpec {
-            path: "/api/v6/playlist/detail",
-            crypto: Crypto::Linuxapi,
+            path: "/weapi/v6/playlist/detail",
+            crypto: Crypto::Weapi,
             params: p,
-            ua: UaKind::Linux,
+            ua: UaKind::Pc,
         })
         .await?;
     crate::wire::de::from_value(v)

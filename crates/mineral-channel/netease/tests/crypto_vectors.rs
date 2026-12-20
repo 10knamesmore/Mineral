@@ -1,7 +1,4 @@
-//! 加密自检 harness。
-//!
-//! 用 openssl 作为"参考实现",和本 crate 的纯 Rust 加密三件套做 byte-for-byte 比对。
-//! 任何位错都会让这些测试爆,从而保证我们的实现和服务端能解出来的输入完全一致。
+//! 用 OpenSSL 逐字节核对 WEAPI 和 EAPI 请求的加密结果。
 
 // reason: 测试 harness 中常规使用 unwrap / as / format! 等,与 crate 主体一致放开。
 #![allow(
@@ -19,7 +16,7 @@
 use mineral_channel_netease::crypto::__internal::{
     aes_cbc_pkcs7_encrypt, aes_ecb_pkcs7_encrypt, rsa_no_padding_encrypt, weapi_with_secret_key,
 };
-use mineral_channel_netease::crypto::{eapi, linuxapi};
+use mineral_channel_netease::crypto::eapi;
 
 use openssl::{
     rsa::{Padding, Rsa},
@@ -28,7 +25,6 @@ use openssl::{
 
 const PRESET_KEY: &[u8] = b"0CoJUm6Qyw8W8jud";
 const IV: &[u8] = b"0102030405060708";
-const LINUX_API_KEY: &[u8] = b"rFgB&h#%2?^eDg:Q";
 const EAPI_KEY: &[u8] = b"e82ckenh8dichen8";
 const RSA_PEM: &str = "-----BEGIN PUBLIC KEY-----
 MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDgtQn2JZ34ZC28NWYpAUd98iZ3
@@ -89,21 +85,6 @@ fn aes_ecb_matches_openssl_for_eapi_key() {
 }
 
 #[test]
-fn aes_ecb_matches_openssl_for_linuxapi_key() {
-    let plaintexts: &[&[u8]] = &[
-        b"",
-        b"hello",
-        br#"{"method":"POST","url":"/api/song/detail","params":{"ids":"[123]"}}"#,
-    ];
-    let key: [u8; 16] = LINUX_API_KEY.try_into().unwrap();
-    for pt in plaintexts {
-        let ours = aes_ecb_pkcs7_encrypt(pt, &key);
-        let theirs = ref_aes_ecb(pt, LINUX_API_KEY);
-        assert_eq!(ours, theirs, "LINUXAPI AES-ECB mismatch for {pt:?}");
-    }
-}
-
-#[test]
 fn rsa_no_padding_matches_openssl() {
     let keys: &[[u8; 16]] = &[
         *b"AAAAAAAAAAAAAAAA",
@@ -152,17 +133,6 @@ fn weapi_form_body_matches_reference() {
 }
 
 #[test]
-fn linuxapi_form_body_matches_reference() {
-    let json = r#"{"method":"POST","url":"/api/song/detail","params":{"ids":"[123]"}}"#;
-    let ours = linuxapi(json);
-
-    let cipher = ref_aes_ecb(json.as_bytes(), LINUX_API_KEY);
-    let hex_upper = hex::encode_upper(&cipher);
-    let expected = format!("eparams={}", urlencode_compatible(&hex_upper));
-    assert_eq!(ours, expected);
-}
-
-#[test]
 fn eapi_form_body_matches_reference() {
     use md5::{Digest, Md5};
 
@@ -183,7 +153,7 @@ fn eapi_form_body_matches_reference() {
     assert_eq!(ours, expected);
 }
 
-/// 与 weapi/eapi/linuxapi 模块内部 urlencode 行为一致的实现。
+/// 与 weapi 和 eapi 模块内部 urlencode 行为一致的实现。
 fn urlencode_compatible(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for byte in s.bytes() {

@@ -5,7 +5,7 @@ use serde::Deserialize;
 use super::de::{null_or_vec_skip_null, string_or_null};
 use super::song::{AlbumSong, Privilege};
 
-/// `/api/v6/playlist/detail` 的响应:顶层 `playlist` 含元信息 + 曲目顺序 + 曲目。
+/// `/weapi/v6/playlist/detail` 的响应:顶层 `playlist` 含元信息 + 曲目顺序 + 曲目。
 #[derive(Debug, Deserialize)]
 pub struct PlaylistDetailResult {
     /// 歌单对象(元信息 + trackIds + tracks)。

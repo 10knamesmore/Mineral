@@ -4,15 +4,16 @@ use std::time::Duration;
 use isahc::{
     AsyncReadResponseExt, HttpClient, Request, config::Configurable, cookies::CookieJar, http::Uri,
 };
+use serde_json::{Map, Value};
 
 use crate::{Error, Result};
 
 use crate::config::NeteaseConfig;
-use crate::crypto::{eapi, linuxapi, weapi};
+use crate::crypto::{eapi, weapi};
 use crate::error::ApiCodeError;
 use crate::request::RequestPolicy;
 use crate::transport::body::{decode_response, parse_code};
-use crate::transport::headers::{UA_LINUX, UaKind, pick_user_agent};
+use crate::transport::headers::{UaKind, pick_user_agent};
 use crate::transport::url::{Crypto, rewrite};
 
 /// 网易云 API 根 URL,所有请求都拼在此基础上。
@@ -23,13 +24,13 @@ pub struct RequestSpec<'a> {
     /// service 写的逻辑路径(`/weapi/...` / `/eapi/...` / `/api/...`),URL 改写在内部完成。
     pub path: &'a str,
 
-    /// 加密方案:决定路径改写、body 编码、UA 选择策略。
+    /// 加密方案，决定路径改写和请求体编码。
     pub crypto: Crypto,
 
-    /// 业务参数;weapi/eapi 时本层会自动注入 `csrf_token`。
-    pub params: serde_json::Map<String, serde_json::Value>,
+    /// 业务参数，发送时自动注入 `csrf_token`。
+    pub params: Map<String, Value>,
 
-    /// UA 选择(`Any` 时按设备指纹随机,`Linux`/`Pc` 时强制对应 UA)。
+    /// `Any` 在桌面和移动端 UA 之间随机选择。
     pub ua: UaKind,
 }
 
@@ -92,7 +93,7 @@ impl Transport {
 
     /// 直接走 dispatcher,跳过 `code != 200` 的检查;返回 (code, full_json)。
     /// 用于联调 example —— 即使端点返回非 200 也想看到完整 body 排查。
-    pub async fn ping(&self, spec: RequestSpec<'_>) -> Result<(i64, serde_json::Value)> {
+    pub async fn ping(&self, spec: RequestSpec<'_>) -> Result<(i64, Value)> {
         let v = self.request_lax(spec).await?;
         let code = parse_code(&v)?;
         Ok((code, v))
@@ -118,7 +119,7 @@ impl Transport {
     }
 
     /// 发请求并返回解析后的 JSON Value;`code != 200` 时返回 `Err`。
-    pub async fn request(&self, spec: RequestSpec<'_>) -> Result<serde_json::Value> {
+    pub async fn request(&self, spec: RequestSpec<'_>) -> Result<Value> {
         self.request_once(&spec, None, 1).await
     }
 
@@ -127,7 +128,7 @@ impl Transport {
         &self,
         spec: RequestSpec<'_>,
         policy: &RequestPolicy,
-    ) -> Result<serde_json::Value> {
+    ) -> Result<Value> {
         policy
             .retry(spec.path, |attempt| {
                 self.request_once(&spec, Some(policy), attempt)
@@ -141,7 +142,7 @@ impl Transport {
         spec: &RequestSpec<'_>,
         policy: Option<&RequestPolicy>,
         attempt: usize,
-    ) -> Result<serde_json::Value> {
+    ) -> Result<Value> {
         let endpoint = spec.path;
         let value = self.request_lax_once(spec, policy, attempt).await?;
         let code = parse_code(&value)?;
@@ -162,7 +163,7 @@ impl Transport {
 
     /// 发请求并返回解析后的 JSON,**不**因为 `code != 200` 报错。
     /// 用于 `CheckQR` 等用 `code` 表达业务状态的端点。
-    pub async fn request_lax(&self, spec: RequestSpec<'_>) -> Result<serde_json::Value> {
+    pub async fn request_lax(&self, spec: RequestSpec<'_>) -> Result<Value> {
         self.request_lax_once(&spec, None, 1).await
     }
 
@@ -172,33 +173,16 @@ impl Transport {
         spec: &RequestSpec<'_>,
         policy: Option<&RequestPolicy>,
         attempt: usize,
-    ) -> Result<serde_json::Value> {
-        let csrf = self.csrf_token();
-
-        // 注入 csrf_token 到 weapi/eapi 的 params(linuxapi 不注入)
+    ) -> Result<Value> {
         let mut params = spec.params.clone();
-        if matches!(spec.crypto, Crypto::Weapi | Crypto::Eapi) {
-            params.insert("csrf_token".into(), serde_json::Value::String(csrf.clone()));
-        }
+        params.insert("csrf_token".into(), Value::String(self.csrf_token()));
 
         let url = rewrite(spec.path, spec.crypto);
         let json_text = serde_json::to_string(&params)?;
-
-        let (ua, body) = match spec.crypto {
-            Crypto::Weapi => (pick_user_agent(spec.ua), weapi(&json_text)),
-            Crypto::Eapi => {
-                // EAPI 的摘要绑定 service 写的逻辑路径(`spec.path`),不是改写后的实际 URL。
-                (pick_user_agent(spec.ua), eapi(spec.path, &json_text))
-            }
-            Crypto::Linuxapi => {
-                // linuxapi 把 method+url+params 整个序列化进加密体
-                let payload = serde_json::json!({
-                    "method": "POST",
-                    "url": format!("{BASE_URL}/api{}", strip_api_prefix(spec.path)),
-                    "params": params,
-                });
-                (UA_LINUX, linuxapi(&payload.to_string()))
-            }
+        let body = match spec.crypto {
+            Crypto::Weapi => weapi(&json_text),
+            // EAPI 的摘要绑定改写前的逻辑路径。
+            Crypto::Eapi => eapi(spec.path, &json_text),
         };
 
         let req = Request::post(&url)
@@ -209,7 +193,7 @@ impl Transport {
             .header("Content-Type", "application/x-www-form-urlencoded")
             .header("Host", "music.163.com")
             .header("Referer", BASE_URL)
-            .header("User-Agent", ua)
+            .header("User-Agent", pick_user_agent(spec.ua))
             .body(body)
             .map_err(|source| Error::Network {
                 operation: "build request",
@@ -228,6 +212,9 @@ impl Transport {
                 operation: "send request",
                 source: Box::new(source),
             })?;
+        if !resp.status().is_success() {
+            mineral_log::warn!(target: "channel_netease", endpoint = spec.path, status = %resp.status(), "HTTP request failed");
+        }
         let bytes = resp.bytes().await.map_err(|source| Error::Network {
             operation: "read response body",
             source: Box::new(source),
@@ -235,15 +222,4 @@ impl Transport {
 
         decode_response(bytes)
     }
-}
-
-/// 把 service 写的 `/weapi/...` / `/api/...` / `/eapi/...` 前缀剥成 `/...`,
-/// 用于 linuxapi 拼装内部 url 字段。
-fn strip_api_prefix(path: &str) -> &str {
-    for prefix in ["/weapi", "/eapi", "/api"] {
-        if let Some(rest) = path.strip_prefix(prefix) {
-            return rest;
-        }
-    }
-    path
 }

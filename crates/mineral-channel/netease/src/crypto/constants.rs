@@ -6,9 +6,6 @@ pub const PRESET_KEY: &[u8; 16] = b"0CoJUm6Qyw8W8jud";
 /// AES-CBC 用的 IV(WEAPI 两层都用这个;EAPI 不用 IV)。
 pub const IV: &[u8; 16] = b"0102030405060708";
 
-/// LINUXAPI AES-ECB key(含 `&`/`#`/`?`/`^`/`:` 等 URL 元字符,不要 URL 编码)。
-pub const LINUX_API_KEY: &[u8; 16] = b"rFgB&h#%2?^eDg:Q";
-
 /// EAPI AES-ECB key。
 pub const EAPI_KEY: &[u8; 16] = b"e82ckenh8dichen8";
 

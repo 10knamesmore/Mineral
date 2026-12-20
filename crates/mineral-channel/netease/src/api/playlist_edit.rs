@@ -1,13 +1,6 @@
 //! 歌单写操作端点(建/删歌单、加/删歌、改名/改描述)。
 //!
-//! 全部统一走 weapi。参考实现里 manipulate / update-name / desc-update
-//! 默认 eapi,这里走 weapi 是因为与本仓库 transport 主路径一致
-//! (`/api/*` 在 weapi 网关下等价,`user_playlists` 已有先例),少一种
-//! 凭据路径就少一类风控变量;若实测 weapi 版不通,降级 `Crypto::Linuxapi`,
-//! 不要回 eapi(会引入 checkToken 一类的额外反作弊凭据)。
-//!
-//! 风控注意:512 表示风控或歌单容量满,**不要在本层自动重试**——参考实现
-//! 对 512 自动重试一次的行为不抄,风控下重试只会加重,让错误冒泡给用户。
+//! 写操作使用 weapi。业务码 512 可能表示风控或歌单已满，直接返回错误，不自动重试。
 
 use mineral_model::{PlaylistId, SongId};
 use serde_json::{Value, json};
