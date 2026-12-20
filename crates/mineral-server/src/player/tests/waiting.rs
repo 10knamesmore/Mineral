@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-/// 让出执行若干次,给 fire-and-forget 的 `tokio::spawn(on_played)` 跑完。
+/// 让出执行时间，给后台任务运行的机会。
 pub(super) async fn drain_spawned() {
     for _ in 0..16 {
         tokio::task::yield_now().await;

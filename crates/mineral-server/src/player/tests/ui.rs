@@ -6,11 +6,12 @@ use crate::persistence::ServerStore;
 use mineral_channel_core::MusicChannel;
 use mineral_model::SourceKind;
 use mineral_protocol::PlayMode;
+use mineral_stats::FinishReason as StatsFinishReason;
 use mineral_test::song;
 use pretty_assertions::assert_eq;
 
 use super::backends::RecordingChannel;
-use super::fixtures::{core_with, core_with_events, core_with_events_stats};
+use super::fixtures::{core_with_events, core_with_events_stats, test_core};
 use crate::media_cache::MediaCache;
 use crate::player::PlayerCore;
 
@@ -321,7 +322,7 @@ fn terminal_states_last_wins_and_fallback() {
 /// 整组插播与追加保序、不去重、不改当前曲；每组只发布一次，shuffle 原序同步。
 #[tokio::test]
 async fn queue_insert_next_and_append_keep_current() -> color_eyre::Result<()> {
-    let core = core_with(Arc::default())?;
+    let core = test_core()?;
     core.replace_queue(
         vec![song("a"), song("b")],
         0,
@@ -429,11 +430,7 @@ async fn config_reapply_hot_swaps_stats_level() -> color_eyre::Result<()> {
     let store = mineral_stats::StatsStore::open(&dir.path().join("stats.db")).await?;
     let params = crate::params_from_config(crate::config::DaemonConfig::defaults()?.stats());
     let (recorder, _actor) = crate::StatsRecorder::spawn(store.clone(), params);
-    let channels: Vec<Arc<dyn MusicChannel>> = vec![Arc::new(RecordingChannel {
-        calls: Arc::default(),
-        liked_ids: None,
-        playlists: None,
-    })];
+    let channels: Vec<Arc<dyn MusicChannel>> = vec![Arc::new(RecordingChannel::default())];
     let core = core_with_events_stats(
         channels,
         ServerStore::disabled(),
@@ -457,7 +454,7 @@ async fn config_reapply_hot_swaps_stats_level() -> color_eyre::Result<()> {
         mineral_stats::PlayOrigin::Explicit,
         mineral_stats::Actor::User,
     );
-    core.spawn_on_played(gated.id.clone(), mineral_stats::FinishReason::Eof, 30_000);
+    core.record_play_end(StatsFinishReason::Eof, 30_000);
     // 撤覆盖 → 回 base(full)→ 播 B 记。
     core.apply_config_overrides(vec![override_op("stats.level", None)]);
     let enabled = events_rx.try_recv()?;
@@ -470,7 +467,7 @@ async fn config_reapply_hot_swaps_stats_level() -> color_eyre::Result<()> {
         mineral_stats::PlayOrigin::Explicit,
         mineral_stats::Actor::User,
     );
-    core.spawn_on_played(kept.id.clone(), mineral_stats::FinishReason::Eof, 60_000);
+    core.record_play_end(StatsFinishReason::Eof, 60_000);
     // poll 到 B 落库(带超时)。
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while store.totals(0..i64::MAX).await?.plays == 0 {
@@ -507,11 +504,7 @@ async fn config_reload_records_system_event() -> color_eyre::Result<()> {
     let store = mineral_stats::StatsStore::open(&dir.path().join("stats.db")).await?;
     let params = crate::params_from_config(crate::config::DaemonConfig::defaults()?.stats());
     let (recorder, _actor) = crate::StatsRecorder::spawn(store.clone(), params);
-    let channels: Vec<Arc<dyn MusicChannel>> = vec![Arc::new(RecordingChannel {
-        calls: Arc::default(),
-        liked_ids: None,
-        playlists: None,
-    })];
+    let channels: Vec<Arc<dyn MusicChannel>> = vec![Arc::new(RecordingChannel::default())];
     let core = core_with_events_stats(
         channels,
         ServerStore::disabled(),
@@ -552,11 +545,7 @@ async fn playlist_op_records_to_stats_db() -> color_eyre::Result<()> {
     let store = mineral_stats::StatsStore::open(&dir.path().join("stats.db")).await?;
     let params = crate::params_from_config(crate::config::DaemonConfig::defaults()?.stats());
     let (recorder, _actor) = crate::StatsRecorder::spawn(store.clone(), params);
-    let channels: Vec<Arc<dyn MusicChannel>> = vec![Arc::new(RecordingChannel {
-        calls: Arc::default(),
-        liked_ids: None,
-        playlists: None,
-    })];
+    let channels: Vec<Arc<dyn MusicChannel>> = vec![Arc::new(RecordingChannel::default())];
     let core = core_with_events_stats(
         channels,
         ServerStore::disabled(),
@@ -599,11 +588,7 @@ async fn search_result_records_songs_skips_user_kind() -> color_eyre::Result<()>
     let store = mineral_stats::StatsStore::open(&dir.path().join("stats.db")).await?;
     let params = crate::params_from_config(crate::config::DaemonConfig::defaults()?.stats());
     let (recorder, _actor) = crate::StatsRecorder::spawn(store.clone(), params);
-    let channels: Vec<Arc<dyn MusicChannel>> = vec![Arc::new(RecordingChannel {
-        calls: Arc::default(),
-        liked_ids: None,
-        playlists: None,
-    })];
+    let channels: Vec<Arc<dyn MusicChannel>> = vec![Arc::new(RecordingChannel::default())];
     let core = core_with_events_stats(
         channels,
         ServerStore::disabled(),

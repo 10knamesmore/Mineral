@@ -1,15 +1,12 @@
-//! queue 导航 · shuffle · play_mode · version bump · skip 记录。
-
-use std::sync::Arc;
+//! queue 导航 · shuffle · play_mode · version bump · skip 通知。
 
 use color_eyre::eyre::eyre;
 use mineral_model::{Lyrics, Song, SongId, SourceKind};
-use mineral_protocol::{AdvanceKind, PlayCursor, PlayMode, PlayerVersions};
+use mineral_protocol::{AdvanceKind, Event, FinishReason, PlayCursor, PlayMode, PlayerVersions};
 use mineral_test::song;
-use parking_lot::Mutex;
 use pretty_assertions::assert_eq;
 
-use super::fixtures::core_with;
+use super::fixtures::test_core;
 use super::waiting::drain_spawned;
 use crate::queue::{
     advance_next, advance_prev, apply_play_mode, enter_shuffle, exit_shuffle, next_in_queue,
@@ -219,7 +216,7 @@ fn mode_change_without_queue_mutation_does_not_bump() {
 /// replace_queue(两种模式)必须推进 queue_version。
 #[tokio::test]
 async fn replace_queue_bumps_queue_version() -> color_eyre::Result<()> {
-    let core = core_with(Arc::default())?;
+    let core = test_core()?;
     let v0 = core.sync(PlayerVersions::default()).versions.queue;
     core.replace_queue(
         vec![song("a"), song("b")],
@@ -252,7 +249,7 @@ async fn replace_queue_bumps_queue_version() -> color_eyre::Result<()> {
 /// 超长 atomic replace 整体拒绝，不 truncate，也不修改已有 queue。
 #[tokio::test]
 async fn replace_queue_rejects_over_cap_atomically() -> color_eyre::Result<()> {
-    let core = core_with(Arc::default())?;
+    let core = test_core()?;
     let cap = crate::queue::QUEUE_CAP;
     let over = (0..(cap + 5))
         .map(|i| song(&i.to_string()))
@@ -289,7 +286,7 @@ async fn enqueue_rejects_batches_without_changing_playback_state() -> color_eyre
         crate::player::PlayerCore::queue_insert_next,
     ] {
         for mode in [PlayMode::Sequential, PlayMode::Shuffle] {
-            let core = core_with(Arc::default())?;
+            let core = test_core()?;
             let queue = (0..crate::queue::QUEUE_CAP - 1)
                 .map(|i| song(&i.to_string()))
                 .collect::<Vec<_>>();
@@ -341,7 +338,7 @@ async fn enqueue_rejects_batches_without_changing_playback_state() -> color_eyre
 /// Empty 与越界 target 均 structured reject，且不会改已有 queue/context/cursor。
 #[tokio::test]
 async fn replace_queue_rejects_empty_and_invalid_target_atomically() -> color_eyre::Result<()> {
-    let core = core_with(Arc::default())?;
+    let core = test_core()?;
     core.replace_queue(
         vec![song("existing")],
         0,
@@ -372,7 +369,7 @@ async fn replace_queue_rejects_empty_and_invalid_target_atomically() -> color_ey
 /// Duplicate SongId 仍按 request-local target occurrence 起播，不吸附到 first match。
 #[tokio::test]
 async fn replace_queue_selects_exact_duplicate_occurrence() -> color_eyre::Result<()> {
-    let core = core_with(Arc::default())?;
+    let core = test_core()?;
     let mut first = song("duplicate");
     first.name = "first".to_owned();
     let mut second = song("duplicate");
@@ -393,7 +390,7 @@ async fn replace_queue_selects_exact_duplicate_occurrence() -> color_eyre::Resul
 /// Shuffle 先摘出 exact target occurrence，再洗其余项并把 target 放到 queue[0]。
 #[tokio::test]
 async fn replace_queue_shuffle_keeps_exact_target_occurrence() -> color_eyre::Result<()> {
-    let core = core_with(Arc::default())?;
+    let core = test_core()?;
     core.set_play_mode(PlayMode::Shuffle, mineral_stats::Actor::User);
     let mut first = song("duplicate");
     first.name = "first".to_owned();
@@ -424,7 +421,7 @@ async fn replace_queue_shuffle_keeps_exact_target_occurrence() -> color_eyre::Re
 /// play_song 清旧上下文 + 写新 current_song,必须推进 current_version。
 #[tokio::test]
 async fn play_song_bumps_current_version() -> color_eyre::Result<()> {
-    let core = core_with(Arc::default())?;
+    let core = test_core()?;
     let v0 = core.sync(PlayerVersions::default()).versions.current;
     core.play_song(
         &song("a"),
@@ -440,7 +437,7 @@ async fn play_song_bumps_current_version() -> color_eyre::Result<()> {
 /// 不得再按身份 first-match 回溯——否则重复曲会把下标拽回首个副本。
 #[tokio::test]
 async fn play_song_keeps_preset_queue_sel_on_duplicate() -> color_eyre::Result<()> {
-    let core = core_with(Arc::default())?;
+    let core = test_core()?;
     core.with_state(|st| {
         st.queue = vec![song("a"), song("b"), song("a"), song("b")];
         st.cursor = PlayCursor::InQueue(2); // 第二个 a
@@ -464,7 +461,7 @@ async fn play_song_keeps_preset_queue_sel_on_duplicate() -> color_eyre::Result<(
 /// play_song 的身份定位仍在:游标未指向目标曲时,按 first-match 重新定位。
 #[tokio::test]
 async fn play_song_locates_when_not_preset() -> color_eyre::Result<()> {
-    let core = core_with(Arc::default())?;
+    let core = test_core()?;
     core.with_state(|st| {
         st.queue = vec![song("a"), song("b")];
         st.cursor = PlayCursor::InQueue(0);
@@ -488,7 +485,7 @@ async fn play_song_locates_when_not_preset() -> color_eyre::Result<()> {
 /// LyricsReady 命中当前歌写入歌词 → bump;不命中丢弃 → 不 bump。
 #[tokio::test]
 async fn lyrics_ready_bumps_only_on_store() -> color_eyre::Result<()> {
-    let core = core_with(Arc::default())?;
+    let core = test_core()?;
     core.with_state(|st| st.current_song = Some(song("a")));
     let v0 = core.sync(PlayerVersions::default()).versions.current;
 
@@ -523,8 +520,7 @@ fn apply_between_non_shuffle_keeps_queue() {
 /// 进入档位随 current 段外发:`n` / `p` 各自作数,直接改播(点播)记随机访问。
 #[tokio::test]
 async fn sync_reports_advance_kind() -> color_eyre::Result<()> {
-    let calls = Arc::new(Mutex::new(Vec::<(SongId, bool, u64)>::new()));
-    let core = core_with(calls)?;
+    let core = test_core()?;
     {
         let mut st = core.inner.state.lock();
         st.queue = vec![song("a"), song("b"), song("c")];
@@ -570,11 +566,11 @@ async fn sync_reports_advance_kind() -> color_eyre::Result<()> {
     Ok(())
 }
 
-/// next_song(手动跳过):对刚播完的旧歌打 `(old_id, false, position_ms)` 点。
+/// 手动切到下一首时，只为旧歌发一次跳过通知。
 #[tokio::test]
-async fn next_song_records_skip_for_old_song() -> color_eyre::Result<()> {
-    let calls = Arc::new(Mutex::new(Vec::<(SongId, bool, u64)>::new()));
-    let core = core_with(calls.clone())?;
+async fn next_song_notifies_skip_for_old_song() -> color_eyre::Result<()> {
+    let core = test_core()?;
+    let mut events = core.notify().subscribe();
     {
         let mut st = core.inner.state.lock();
         st.queue = vec![song("a"), song("b")];
@@ -583,24 +579,27 @@ async fn next_song_records_skip_for_old_song() -> color_eyre::Result<()> {
         st.play_mode = PlayMode::Sequential;
     }
     core.next_song(mineral_stats::Actor::User);
-    drain_spawned().await;
 
-    let recorded = calls.lock().clone();
-    assert_eq!(recorded.len(), 1, "应只对旧歌打一次跳过点");
-    let (id, completed, _listen) = recorded
-        .first()
-        .cloned()
-        .unwrap_or_else(|| (SongId::new(SourceKind::NETEASE, "missing"), true, u64::MAX));
-    assert_eq!(id, song("a").id);
-    assert!(!completed, "手动跳过应记 completed=false");
+    assert_eq!(
+        core.with_state(|st| st.current_song.clone()),
+        Some(song("b"))
+    );
+    assert_eq!(
+        events.try_recv()?,
+        Event::TrackFinished {
+            song_id: song("a").id,
+            reason: FinishReason::Skip,
+        }
+    );
+    assert!(events.is_empty());
     Ok(())
 }
 
-/// next_song:队尾(Sequential)无下一首时不切歌,也不打点。
+/// 顺序播放到队尾时，下一首操作保留当前曲，不发曲终通知。
 #[tokio::test]
-async fn next_song_at_end_records_nothing() -> color_eyre::Result<()> {
-    let calls = Arc::new(Mutex::new(Vec::<(SongId, bool, u64)>::new()));
-    let core = core_with(calls.clone())?;
+async fn next_song_at_end_keeps_current_without_notification() -> color_eyre::Result<()> {
+    let core = test_core()?;
+    let events = core.notify().subscribe();
     {
         let mut st = core.inner.state.lock();
         st.queue = vec![song("a"), song("b")];
@@ -609,17 +608,20 @@ async fn next_song_at_end_records_nothing() -> color_eyre::Result<()> {
         st.play_mode = PlayMode::Sequential;
     }
     core.next_song(mineral_stats::Actor::User);
-    drain_spawned().await;
 
-    assert!(calls.lock().is_empty(), "队尾无下一首,不应打点");
+    assert_eq!(
+        core.with_state(|st| st.current_song.clone()),
+        Some(song("b"))
+    );
+    assert!(events.is_empty());
     Ok(())
 }
 
-/// prev_or_restart:进度 ≤ 阈值真正切到上一首 → 打 `(old_id, false, _)` 点。
+/// 进度未超过重播阈值时，切到上一首，只为旧歌发一次跳过通知。
 #[tokio::test]
-async fn prev_below_threshold_records_skip() -> color_eyre::Result<()> {
-    let calls = Arc::new(Mutex::new(Vec::<(SongId, bool, u64)>::new()));
-    let core = core_with(calls.clone())?;
+async fn prev_below_threshold_notifies_skip() -> color_eyre::Result<()> {
+    let core = test_core()?;
+    let mut events = core.notify().subscribe();
     {
         let mut st = core.inner.state.lock();
         st.queue = vec![song("a"), song("b")];
@@ -629,16 +631,19 @@ async fn prev_below_threshold_records_skip() -> color_eyre::Result<()> {
     }
     // ForceNull 起步 position_ms == 0,< 阈值,走「跳上一首」分支。
     core.prev_or_restart(mineral_stats::Actor::User);
-    drain_spawned().await;
 
-    let recorded = calls.lock().clone();
-    assert_eq!(recorded.len(), 1, "应对旧歌打一次跳过点");
-    let (id, completed, _listen) = recorded
-        .first()
-        .cloned()
-        .unwrap_or_else(|| (SongId::new(SourceKind::NETEASE, "missing"), true, u64::MAX));
-    assert_eq!(id, song("b").id);
-    assert!(!completed, "上一首跳过应记 completed=false");
+    assert_eq!(
+        core.with_state(|st| st.current_song.clone()),
+        Some(song("a"))
+    );
+    assert_eq!(
+        events.try_recv()?,
+        Event::TrackFinished {
+            song_id: song("b").id,
+            reason: FinishReason::Skip,
+        }
+    );
+    assert!(events.is_empty());
     Ok(())
 }
 

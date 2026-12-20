@@ -4,6 +4,7 @@ use std::sync::atomic::Ordering;
 
 use mineral_model::{Song, SongId};
 use mineral_protocol::{AdvanceKind, PlayCursor, PlaybackOrigin};
+use mineral_stats::FinishReason as StatsFinishReason;
 use mineral_task::{ChannelFetchKind, Priority, TaskKind};
 
 use super::PlayerCore;
@@ -146,11 +147,7 @@ impl PlayerCore {
             return;
         };
         let position_ms = self.inner.audio.snapshot().position_ms;
-        self.spawn_on_played(
-            old.id.clone(),
-            mineral_stats::FinishReason::Skip,
-            position_ms,
-        );
+        self.record_play_end(StatsFinishReason::Skip, position_ms);
         self.inner
             .notify
             .track_finished(&old, mineral_protocol::FinishReason::Skip);
@@ -180,32 +177,10 @@ impl PlayerCore {
         );
     }
 
-    /// 异步上报一次播放打点(fire-and-forget,不阻塞播放)。
-    ///
-    /// # Params:
-    ///   - `id`: 歌曲
-    ///   - `reason`: 结束原因(自然播完 eof / 被切 skip;stop / error 走各自站点)
-    ///   - `listen_ms`: 本次收听毫秒
-    pub(crate) fn spawn_on_played(
-        &self,
-        id: SongId,
-        reason: mineral_stats::FinishReason,
-        listen_ms: u64,
-    ) {
-        // 埋点:结算在播行(起播被 gate 掉时 actor 无 pending、自动忽略)。
+    /// 在下一首起播前结算当前播放；未采集的起播由 recorder 忽略。
+    pub(crate) fn record_play_end(&self, reason: StatsFinishReason, listen_ms: u64) {
         self.inner
             .stats
             .play_ended(reason, i64::try_from(listen_ms).unwrap_or(i64::MAX));
-        let Some(channel) = self.channel_for(id.namespace()) else {
-            return;
-        };
-        let channel = channel.clone();
-        // channel 契约的上报语义是完成布尔:eof 视为完整播完,其余为中断。
-        let completed = matches!(reason, mineral_stats::FinishReason::Eof);
-        tokio::spawn(async move {
-            if let Err(e) = channel.on_played(&id, completed, listen_ms).await {
-                mineral_log::warn!(target: "player", error = mineral_log::chain(&e), "on_played 打点失败");
-            }
-        });
     }
 }

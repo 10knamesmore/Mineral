@@ -8,30 +8,25 @@ use mineral_channel_core::MusicChannel;
 use mineral_model::{AlbumId, AlbumRef, BitRate, PlaybackMediaInfo, Song, SongId, SourceKind};
 use mineral_playback::{PlaybackProvider, PlaybackRegistry};
 use mineral_protocol::{PlayCursor, PlaybackOrigin, PlayerVersions};
+use mineral_stats::FinishReason as StatsFinishReason;
 use mineral_test::mock::{UrlChannel, serve_once};
 use mineral_test::song;
-use parking_lot::Mutex;
 use pretty_assertions::assert_eq;
 
 use super::backends::{RecordingChannel, test_playback_registry};
-use super::fixtures::{core_with, core_with_events_stats, core_with_events_stats_playback};
+use super::fixtures::{core_with_events_stats, core_with_events_stats_playback, test_core};
 use super::waiting::wait_until;
 use crate::download::download_song;
 use crate::media_cache::MediaCache;
 
-/// 端到端:play_song → play_started、spawn_on_played → play_ended,真 recorder 把一次
-/// 播放写进 stats.db —— 证明埋点接线真产数据(非仅编译通过)。
+/// 从起播到自然结束，recorder 将一次完整播放和收听时长写入 stats.db。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn play_records_to_stats_db() -> color_eyre::Result<()> {
     let dir = tempfile::tempdir()?;
     let store = mineral_stats::StatsStore::open(&dir.path().join("stats.db")).await?;
     let params = crate::params_from_config(crate::config::DaemonConfig::defaults()?.stats());
     let (recorder, _actor) = crate::StatsRecorder::spawn(store.clone(), params);
-    let channels: Vec<Arc<dyn MusicChannel>> = vec![Arc::new(RecordingChannel {
-        calls: Arc::default(),
-        liked_ids: None,
-        playlists: None,
-    })];
+    let channels: Vec<Arc<dyn MusicChannel>> = vec![Arc::new(RecordingChannel::default())];
     let core = core_with_events_stats(
         channels,
         ServerStore::disabled(),
@@ -46,8 +41,8 @@ async fn play_records_to_stats_db() -> color_eyre::Result<()> {
         &target,
         mineral_stats::PlayOrigin::Explicit,
         mineral_stats::Actor::User,
-    ); // → play_started
-    core.spawn_on_played(target.id.clone(), mineral_stats::FinishReason::Eof, 60_000); // → play_ended(eof)
+    );
+    core.record_play_end(StatsFinishReason::Eof, 60_000);
     // actor 异步落库,poll 到出现(带超时兜底)。
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while store.totals(0..i64::MAX).await?.plays == 0 {
@@ -58,7 +53,7 @@ async fn play_records_to_stats_db() -> color_eyre::Result<()> {
     }
     let totals = store.totals(0..i64::MAX).await?;
     assert_eq!(totals.plays, 1);
-    assert_eq!(totals.completed, 1, "completed=true → eof");
+    assert_eq!(totals.completed, 1, "自然结束应计一次完播");
     assert_eq!(totals.listen_ms, 60_000);
     Ok(())
 }
@@ -71,11 +66,7 @@ async fn insert_next_override_does_not_pollute_queue_context() -> color_eyre::Re
     let store = mineral_stats::StatsStore::open(&dir.path().join("stats.db")).await?;
     let params = crate::params_from_config(crate::config::DaemonConfig::defaults()?.stats());
     let (recorder, _actor) = crate::StatsRecorder::spawn(store.clone(), params);
-    let channels: Vec<Arc<dyn MusicChannel>> = vec![Arc::new(RecordingChannel {
-        calls: Arc::default(),
-        liked_ids: None,
-        playlists: None,
-    })];
+    let channels: Vec<Arc<dyn MusicChannel>> = vec![Arc::new(RecordingChannel::default())];
     let core = core_with_events_stats(
         channels,
         ServerStore::disabled(),
@@ -101,7 +92,7 @@ async fn insert_next_override_does_not_pollute_queue_context() -> color_eyre::Re
         mineral_stats::PlayOrigin::Explicit,
         mineral_stats::Actor::User,
     );
-    core.spawn_on_played(queued.id.clone(), mineral_stats::FinishReason::Eof, 60_000);
+    core.record_play_end(StatsFinishReason::Eof, 60_000);
     // 插队散曲带 Manual 覆盖:播它的行应记 manual 而非 playlist。
     let inserted = song("ins");
     assert!(core.queue_insert_next(vec![inserted.clone()], mineral_stats::QueueContext::Manual));
@@ -110,11 +101,7 @@ async fn insert_next_override_does_not_pollute_queue_context() -> color_eyre::Re
         mineral_stats::PlayOrigin::Explicit,
         mineral_stats::Actor::User,
     );
-    core.spawn_on_played(
-        inserted.id.clone(),
-        mineral_stats::FinishReason::Eof,
-        30_000,
-    );
+    core.record_play_end(StatsFinishReason::Eof, 30_000);
 
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while store.totals(0..i64::MAX).await?.plays < 2 {
@@ -146,11 +133,7 @@ async fn direct_play_settles_interrupted_song() -> color_eyre::Result<()> {
     let store = mineral_stats::StatsStore::open(&dir.path().join("stats.db")).await?;
     let params = crate::params_from_config(crate::config::DaemonConfig::defaults()?.stats());
     let (recorder, _actor) = crate::StatsRecorder::spawn(store.clone(), params);
-    let channels: Vec<Arc<dyn MusicChannel>> = vec![Arc::new(RecordingChannel {
-        calls: Arc::default(),
-        liked_ids: None,
-        playlists: None,
-    })];
+    let channels: Vec<Arc<dyn MusicChannel>> = vec![Arc::new(RecordingChannel::default())];
     let core = core_with_events_stats(
         channels,
         ServerStore::disabled(),
@@ -178,7 +161,7 @@ async fn direct_play_settles_interrupted_song() -> color_eyre::Result<()> {
         mineral_stats::PlayOrigin::Explicit,
         mineral_stats::Actor::User,
     );
-    core.spawn_on_played(b.id.clone(), mineral_stats::FinishReason::Eof, 60_000);
+    core.record_play_end(StatsFinishReason::Eof, 60_000);
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while store.totals(0..i64::MAX).await?.plays < 2 {
         if std::time::Instant::now() > deadline {
@@ -196,8 +179,7 @@ async fn direct_play_settles_interrupted_song() -> color_eyre::Result<()> {
 /// 队列清空全部覆盖(未播插队曲的陈旧覆盖不得泄漏到新队列的同 id 起播)。
 #[tokio::test(flavor = "multi_thread")]
 async fn context_override_consumed_once_and_cleared_on_replace_queue() -> color_eyre::Result<()> {
-    let calls = Arc::new(Mutex::new(Vec::<(SongId, bool, u64)>::new()));
-    let core = core_with(calls)?;
+    let core = test_core()?;
     let playlist_context = || mineral_stats::QueueContext::Playlist {
         id: mineral_model::PlaylistId::new(SourceKind::NETEASE, "pl"),
         name: None,
@@ -241,13 +223,8 @@ async fn context_override_consumed_once_and_cleared_on_replace_queue() -> color_
 #[tokio::test(flavor = "multi_thread")]
 async fn play_stream_resolve_failure_notifies_error() -> color_eyre::Result<()> {
     use mineral_protocol::{Event, FinishReason};
-    let calls = Arc::new(Mutex::new(Vec::<(SongId, bool, u64)>::new()));
     let (events_tx, mut events_rx) = tokio::sync::broadcast::channel(/*capacity*/ 8);
-    let channels: Vec<Arc<dyn MusicChannel>> = vec![Arc::new(RecordingChannel {
-        calls,
-        liked_ids: None,
-        playlists: None,
-    })];
+    let channels: Vec<Arc<dyn MusicChannel>> = vec![Arc::new(RecordingChannel::default())];
     let playback = test_playback_registry(
         &channels,
         Duration::ZERO,
@@ -293,13 +270,8 @@ async fn play_stream_resolve_failure_notifies_error() -> color_eyre::Result<()> 
 #[tokio::test(flavor = "multi_thread")]
 async fn stale_url_failure_does_not_notify() -> color_eyre::Result<()> {
     use mineral_protocol::Event;
-    let calls = Arc::new(Mutex::new(Vec::<(SongId, bool, u64)>::new()));
     let (events_tx, mut events_rx) = tokio::sync::broadcast::channel(/*capacity*/ 8);
-    let channels: Vec<Arc<dyn MusicChannel>> = vec![Arc::new(RecordingChannel {
-        calls,
-        liked_ids: None,
-        playlists: None,
-    })];
+    let channels: Vec<Arc<dyn MusicChannel>> = vec![Arc::new(RecordingChannel::default())];
     let playback = test_playback_registry(
         &channels,
         Duration::from_millis(200),
@@ -343,11 +315,7 @@ async fn url_resolution_error_records_to_stats_db() -> color_eyre::Result<()> {
     let store = mineral_stats::StatsStore::open(&dir.path().join("stats.db")).await?;
     let params = crate::params_from_config(crate::config::DaemonConfig::defaults()?.stats());
     let (recorder, _actor) = crate::StatsRecorder::spawn(store.clone(), params);
-    let channels: Vec<Arc<dyn MusicChannel>> = vec![Arc::new(RecordingChannel {
-        calls: Arc::default(),
-        liked_ids: None,
-        playlists: None,
-    })];
+    let channels: Vec<Arc<dyn MusicChannel>> = vec![Arc::new(RecordingChannel::default())];
     let playback = test_playback_registry(
         &channels,
         Duration::ZERO,
@@ -390,11 +358,7 @@ async fn prefetch_resolve_failure_records_failed() -> color_eyre::Result<()> {
     let store = mineral_stats::StatsStore::open(&dir.path().join("stats.db")).await?;
     let params = crate::params_from_config(crate::config::DaemonConfig::defaults()?.stats());
     let (recorder, _actor) = crate::StatsRecorder::spawn(store.clone(), params);
-    let channels: Vec<Arc<dyn MusicChannel>> = vec![Arc::new(RecordingChannel {
-        calls: Arc::default(),
-        liked_ids: None,
-        playlists: None,
-    })];
+    let channels: Vec<Arc<dyn MusicChannel>> = vec![Arc::new(RecordingChannel::default())];
     let playback = test_playback_registry(
         &channels,
         Duration::ZERO,
@@ -440,11 +404,7 @@ async fn lyrics_fetch_records_to_stats_db() -> color_eyre::Result<()> {
     let store = mineral_stats::StatsStore::open(&dir.path().join("stats.db")).await?;
     let params = crate::params_from_config(crate::config::DaemonConfig::defaults()?.stats());
     let (recorder, _actor) = crate::StatsRecorder::spawn(store.clone(), params);
-    let channels: Vec<Arc<dyn MusicChannel>> = vec![Arc::new(RecordingChannel {
-        calls: Arc::default(),
-        liked_ids: None,
-        playlists: None,
-    })];
+    let channels: Vec<Arc<dyn MusicChannel>> = vec![Arc::new(RecordingChannel::default())];
     let core = core_with_events_stats(
         channels,
         ServerStore::disabled(),
@@ -477,8 +437,7 @@ async fn lyrics_fetch_records_to_stats_db() -> color_eyre::Result<()> {
 /// play_song(手动切歌)应清掉过期的 gapless 预排(`queued`),防止跨切歌泄漏预排状态。
 #[tokio::test]
 async fn play_song_clears_stale_queued() -> color_eyre::Result<()> {
-    let calls = Arc::new(Mutex::new(Vec::<(SongId, bool, u64)>::new()));
-    let core = core_with(calls)?;
+    let core = test_core()?;
     {
         let mut st = core.inner.state.lock();
         st.queue = vec![song("a"), song("b")];
@@ -518,8 +477,7 @@ async fn play_song_clears_stale_queued() -> color_eyre::Result<()> {
 /// snapshot.play_origin == Remote(验证 play_song → State → snapshot 接线)。
 #[tokio::test]
 async fn play_song_without_local_marks_remote() -> color_eyre::Result<()> {
-    let calls = Arc::new(Mutex::new(Vec::<(SongId, bool, u64)>::new()));
-    let core = core_with(calls)?;
+    let core = test_core()?;
     core.play_song(
         &song("a"),
         mineral_stats::PlayOrigin::Explicit,
@@ -654,12 +612,7 @@ async fn downloads_then_plays_from_download() -> color_eyre::Result<()> {
     assert!(downloaded_path.starts_with(music_dir.join("netease/lossless")));
 
     // 2. 用同一 music_dir + media_cache 起 core,播放。
-    let calls = Arc::new(Mutex::new(Vec::<(SongId, bool, u64)>::new()));
-    let channels: Vec<Arc<dyn MusicChannel>> = vec![Arc::new(RecordingChannel {
-        calls,
-        liked_ids: None,
-        playlists: None,
-    })];
+    let channels: Vec<Arc<dyn MusicChannel>> = vec![Arc::new(RecordingChannel::default())];
     let playback = test_playback_registry(
         &channels,
         Duration::ZERO,

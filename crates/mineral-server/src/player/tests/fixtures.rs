@@ -11,7 +11,7 @@ use crate::persistence::ServerStore;
 use mineral_audio::{AudioHandle, AudioMode};
 use mineral_channel_core::MusicChannel;
 use mineral_channel_core::store::NamespaceStore;
-use mineral_model::{SongId, SourceKind};
+use mineral_model::SourceKind;
 use mineral_playback::PlaybackRegistry;
 use mineral_task::Scheduler;
 use parking_lot::Mutex;
@@ -22,38 +22,15 @@ use crate::media_cache::MediaCache;
 use crate::player::{Inner, PlayerCore};
 use crate::state::State;
 
-/// 造一个不 spawn 后台 loop 的 [`PlayerCore`],注入记录型 channel。
-///
-/// # Params:
-///   - `calls`: 共享的 on_played 调用记录。
-///
-/// # Return:
-///   组装好的 [`PlayerCore`]。
-pub(super) fn core_with(
-    calls: Arc<Mutex<Vec<(SongId, bool, u64)>>>,
-) -> color_eyre::Result<PlayerCore> {
-    core_with_persist(calls, ServerStore::disabled())
+/// 组装禁用持久化的 [`PlayerCore`]，由测试自行推进后台循环。
+pub(super) fn test_core() -> color_eyre::Result<PlayerCore> {
+    core_with_persist(ServerStore::disabled())
 }
 
-/// 同 [`core_with`],但允许注入指定 [`ServerStore`](会话持久化测试用真库)。
-///
-/// # Params:
-///   - `calls`: 共享的 on_played 调用记录。
-///   - `persist`: 注入的持久化句柄。
-///
-/// # Return:
-///   组装好的 [`PlayerCore`]。
-pub(super) fn core_with_persist(
-    calls: Arc<Mutex<Vec<(SongId, bool, u64)>>>,
-    persist: ServerStore,
-) -> color_eyre::Result<PlayerCore> {
-    let channels: Vec<Arc<dyn MusicChannel>> = vec![Arc::new(RecordingChannel {
-        calls,
-        liked_ids: None,
-        playlists: None,
-    })];
+/// 同 [`test_core`]，允许注入会话持久化测试用的 [`ServerStore`]。
+pub(super) fn core_with_persist(persist: ServerStore) -> color_eyre::Result<PlayerCore> {
     core_with_channels(
-        channels,
+        vec![Arc::new(RecordingChannel::default())],
         persist,
         /*music_dir*/ None,
         MediaCache::disabled(),
@@ -193,11 +170,7 @@ fn core_with_script_playback_persist(
         .hard_wall(Duration::from_secs(1))
         .build();
     let runtime = ScriptRuntime::spawn(lua, host, watchdog, &sender)?;
-    let channels: Vec<Arc<dyn MusicChannel>> = vec![Arc::new(RecordingChannel {
-        calls: Arc::default(),
-        liked_ids: None,
-        playlists: None,
-    })];
+    let channels: Vec<Arc<dyn MusicChannel>> = vec![Arc::new(RecordingChannel::default())];
     let playback = test_playback_registry(&channels, delay, fail, direct)?;
     let core = core_with_events_stats_playback(
         channels,

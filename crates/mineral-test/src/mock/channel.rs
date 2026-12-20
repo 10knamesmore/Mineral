@@ -52,15 +52,6 @@ impl MusicChannel for UrlChannel {
     async fn artist_detail(&self, _id: &ArtistId) -> ChannelResult<Artist> {
         Err(Error::NotSupported)
     }
-
-    async fn on_played(
-        &self,
-        _id: &SongId,
-        _completed: bool,
-        _listen_ms: u64,
-    ) -> ChannelResult<()> {
-        Ok(())
-    }
 }
 
 #[async_trait]

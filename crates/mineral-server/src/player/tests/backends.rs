@@ -1,4 +1,4 @@
-//! 记录收听上报并提供确定性的媒体解析，用于控制测试中的延迟、失败和直连能力。
+//! 提供预设歌单、收藏和可控制延迟、失败及直连能力的媒体解析。
 
 use std::io::Cursor;
 use std::sync::Arc;
@@ -12,15 +12,10 @@ use mineral_playback::{
     DirectMedia, MediaReader, OpenOptions, OpenedMedia, PlaybackProvider, PlaybackRegistry,
     PlaybackRequest, PreparedPlayback,
 };
-use parking_lot::Mutex;
 
-/// 记录型 mock channel:on_played 调用进 `calls`,其余方法返回 `NotSupported`。
-/// `source()` 报 `NETEASE`,与 [`mineral_test::song`] 的来源对齐,确保被路由命中。
+/// 与 [`mineral_test::song`] 使用相同来源的测试 channel。
 #[derive(Default)]
 pub(super) struct RecordingChannel {
-    /// 已记录的 on_played 调用:(歌曲 id、是否完播、收听毫秒)。
-    pub(super) calls: Arc<Mutex<Vec<(SongId, bool, u64)>>>,
-
     /// `liked_song_ids` 返回的远端红心集;`None` → NotSupported(favorite 导入测试用 `Some`)。
     pub(super) liked_ids: Option<rustc_hash::FxHashSet<SongId>>,
 
@@ -195,16 +190,6 @@ impl MusicChannel for RecordingChannel {
         _id: &mineral_model::ArtistId,
     ) -> mineral_channel_core::Result<Artist> {
         Err(Error::NotSupported)
-    }
-
-    async fn on_played(
-        &self,
-        id: &SongId,
-        completed: bool,
-        listen_ms: u64,
-    ) -> mineral_channel_core::Result<()> {
-        self.calls.lock().push((id.clone(), completed, listen_ms));
-        Ok(())
     }
 
     async fn liked_song_ids(&self) -> mineral_channel_core::Result<rustc_hash::FxHashSet<SongId>> {

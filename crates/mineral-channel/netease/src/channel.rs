@@ -62,7 +62,7 @@ impl NeteaseChannel {
     /// # Params:
     ///   - `config`: HTTP 客户端配置
     ///   - `music_u`: 网易云核心登录 cookie 值
-    ///   - `user_id`: 登录用户 uid(`my_playlists` 内部转发给 `user_playlists`)
+    ///   - `user_id`: 拉取「我的歌单」时使用的登录用户 uid
     ///   - `persist`: 持久化句柄;传 `None` 可跳过本地落盘
     pub fn with_credential(
         config: &NeteaseConfig,
@@ -331,24 +331,17 @@ impl MusicChannel for NeteaseChannel {
             .map_err(map_err)
     }
 
-    async fn user_playlists(&self, uid: &UserId) -> Result<Vec<Playlist>> {
-        let dto = api::playlist::user_playlists(&self.transport, uid)
-            .await
-            .map_err(map_err)?;
-        // 列表项只有元信息,无曲目(曲目按需走 playlist_detail)。
-        dto.playlist
-            .iter()
-            .map(|info| convert::playlist_info_to_model(info, Vec::new()))
-            .collect::<NeteaseResult<Vec<_>>>()
-            .map_err(map_err)
-    }
-
     fn my_playlists(&self, cache: CachePolicy) -> CollectionStream<'_, Playlist> {
-        playlists_with_cache(
-            self.persist.as_deref(),
-            cache,
-            self.user_playlists(&self.user_id),
-        )
+        playlists_with_cache(self.persist.as_deref(), cache, async {
+            let dto = api::playlist::user_playlists(&self.transport, &self.user_id)
+                .await
+                .map_err(map_err)?;
+            dto.playlist
+                .iter()
+                .map(|info| convert::playlist_info_to_model(info, Vec::new()))
+                .collect::<NeteaseResult<Vec<_>>>()
+                .map_err(map_err)
+        })
     }
 
     fn my_albums(&self, cache: CachePolicy) -> CollectionStream<'_, Album> {

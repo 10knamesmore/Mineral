@@ -3,6 +3,7 @@
 use mineral_channel_core::ChannelCaps;
 use mineral_model::{Song, SourceKind};
 use mineral_protocol::{PlayCursor, PlayMode, PlayQueueError, QueueEditOutcome, QueueOp};
+use mineral_stats::FinishReason as StatsFinishReason;
 use rand::seq::SliceRandom;
 
 use super::PlayerCore;
@@ -267,7 +268,7 @@ impl PlayerCore {
         };
         if let Some(s) = prev {
             if let Some(old) = old {
-                self.spawn_on_played(old.id.clone(), mineral_stats::FinishReason::Skip, pos);
+                self.record_play_end(StatsFinishReason::Skip, pos);
                 self.inner
                     .notify
                     .track_finished(&old, mineral_protocol::FinishReason::Skip);
@@ -289,11 +290,7 @@ impl PlayerCore {
         };
         if let Some(s) = next {
             if let Some(old) = old {
-                self.spawn_on_played(
-                    old.id.clone(),
-                    mineral_stats::FinishReason::Skip,
-                    position_ms,
-                );
+                self.record_play_end(StatsFinishReason::Skip, position_ms);
                 self.inner
                     .notify
                     .track_finished(&old, mineral_protocol::FinishReason::Skip);

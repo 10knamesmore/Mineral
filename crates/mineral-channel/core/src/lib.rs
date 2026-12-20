@@ -24,7 +24,7 @@ pub use playlist::{PlaylistDetail, finish_playlist};
 use async_trait::async_trait;
 use mineral_model::{
     Album, AlbumId, Artist, ArtistId, CachePolicy, Lyrics, Playlist, PlaylistId, Song, SongId,
-    SourceKind, UserId,
+    SourceKind,
 };
 use rustc_hash::FxHashSet;
 
@@ -158,17 +158,10 @@ pub trait MusicChannel: Send + Sync {
     }
 
     // ---------- 用户歌单(可选) ----------
-    /// 拉取指定 uid 用户的歌单列表(可选)。
-    ///
-    /// 用于"看其他人的歌单"等需要显式 uid 的场景;TUI 默认走 [`Self::my_playlists`]。
-    async fn user_playlists(&self, _uid: &UserId) -> Result<Vec<Playlist>> {
-        Err(Error::NotSupported)
-    }
-
     /// 拉取**该 channel 实例自身上下文中**的"我的歌单"。
     ///
-    /// 这是跨 channel 聚合当前用户歌单的入口。实例已绑定用户身份时可转发给
-    /// [`Self::user_playlists`];没有当前用户歌单能力或未登录时返回 [`Error::NotSupported`]。
+    /// 这是跨 channel 聚合当前用户歌单的入口。没有当前用户歌单能力或未登录时返回
+    /// [`Error::NotSupported`]。
     ///
     /// `UseCache` 可先产出缓存，再刷新并产出新列表；`Reload` 只产出新列表。
     /// 消费到流结束才完成请求；丢弃流会取消后续读取。错误后流结束。
@@ -221,18 +214,5 @@ pub trait MusicChannel: Send + Sync {
     ///   远端累计播放次数;不支持 / 未登录返回 [`Error::NotSupported`]。
     async fn remote_play_count(&self, _id: &SongId) -> Result<u32> {
         Err(Error::NotSupported)
-    }
-
-    /// 通知 channel 一首歌已经结束播放，不阻塞播放链路。
-    ///
-    /// daemon 的 stats recorder 独立记录本地播放事实；channel 只处理来源服务特有的上报，
-    /// 例如远端听歌打卡。默认 no-op，不支持的 channel 静默忽略。
-    ///
-    /// # Params:
-    ///   - `id`: 歌曲
-    ///   - `completed`: 是否完整播完(`false` = 被跳过)
-    ///   - `listen_ms`: 本次收听毫秒
-    async fn on_played(&self, _id: &SongId, _completed: bool, _listen_ms: u64) -> Result<()> {
-        Ok(())
     }
 }

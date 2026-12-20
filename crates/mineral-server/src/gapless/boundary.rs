@@ -5,6 +5,7 @@
 //! 不重新 `play_song`，音频没有中断。
 
 use mineral_protocol::PlaybackOrigin;
+use mineral_stats::FinishReason as StatsFinishReason;
 use mineral_task::{ChannelFetchKind, Priority, TaskKind};
 
 use super::{Advance, adopt_queued, decide_advance};
@@ -27,7 +28,7 @@ pub(crate) fn check_advance(player: &PlayerCore) {
     // 自然播完 = 听了整首;duration 未知时退用 position。
     if let Some(old) = old {
         let listen_ms = old.duration_ms.unwrap_or(snap.position_ms);
-        player.spawn_on_played(old.id.clone(), mineral_stats::FinishReason::Eof, listen_ms);
+        player.record_play_end(StatsFinishReason::Eof, listen_ms);
         player
             .notify()
             .track_finished(&old, mineral_protocol::FinishReason::Eof);
@@ -76,7 +77,7 @@ pub(crate) fn check_advance(player: &PlayerCore) {
             if let Some(s) = new {
                 // 埋点:无缝续播的新曲也是一次起播——adopt 不走 play_song,这里补起播快照,
                 // 否则该曲只在下个边界拿到 play_ended(无匹配 pending)而彻底漏记。actor 单
-                // 消费者按 FIFO 先消化前面 spawn_on_played 的 play_ended(old),再收本条。
+                // 消费者按 FIFO 先结算上一首，再记录本次起播。
                 // context 经 take_play_context 与 play_song 同规矩:先消费 per-song 覆盖
                 // (插队散曲经无缝接续也要记它自己的语境),否则继承队列级语境。
                 let context = player.take_play_context(&s.id);

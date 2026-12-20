@@ -147,8 +147,7 @@ impl PlayerCore {
         self.inner.audio.stop();
         if let Some(song) = current {
             self.inner.notify.track_finished(&song, FinishReason::Stop);
-            // 埋点:结算被停的在播行(stop 不走 spawn_on_played,单独结算防 pending 被下次
-            // 起播覆盖丢失)。actor 无 pending 时自动忽略。
+            // 立即结算被停的在播行，防止下次起播覆盖它。
             let listen = i64::try_from(position).unwrap_or(i64::MAX);
             self.inner
                 .stats

@@ -1,23 +1,19 @@
 //! session 快照 · save/load 往返 · restore play_mode · 周期保存。
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use crate::persistence::ServerStore;
-use mineral_model::SongId;
 use mineral_protocol::PlayMode;
 use mineral_test::song;
-use parking_lot::Mutex;
 use pretty_assertions::assert_eq;
 
-use super::fixtures::{core_with, core_with_persist};
+use super::fixtures::{core_with_persist, test_core};
 use super::waiting::drain_spawned;
 
 /// volume_pct(u8 0..=100)→ f64 0.0..=1.0:80 → 0.8。
 #[tokio::test]
 async fn snapshot_session_converts_volume() -> color_eyre::Result<()> {
-    let calls = Arc::new(Mutex::new(Vec::<(SongId, bool, u64)>::new()));
-    let core = core_with(calls)?;
+    let core = test_core()?;
     core.audio().set_volume(80);
     let snap = core.snapshot_session();
     assert!((snap.volume - 0.8).abs() < 1e-9, "80% 应映射到 0.8");
@@ -32,8 +28,7 @@ async fn snapshot_session_converts_volume() -> color_eyre::Result<()> {
 async fn save_then_load_roundtrips_queue_and_current() -> color_eyre::Result<()> {
     let dir = tempfile::tempdir()?;
     let persist = ServerStore::open(&dir.path().join("t.db")).await?;
-    let calls = Arc::new(Mutex::new(Vec::<(SongId, bool, u64)>::new()));
-    let core = core_with_persist(calls, persist.clone())?;
+    let core = core_with_persist(persist.clone())?;
 
     core.cycle_play_mode(mineral_stats::Actor::User); // Sequential → Shuffle
     let queue = vec![song("a"), song("b"), song("c")];
@@ -64,16 +59,14 @@ async fn save_then_load_roundtrips_queue_and_current() -> color_eyre::Result<()>
 async fn restore_play_mode_sets_flag_without_shuffle_side_effects() -> color_eyre::Result<()> {
     let dir = tempfile::tempdir()?;
     let persist = ServerStore::open(&dir.path().join("t.db")).await?;
-    let calls = Arc::new(Mutex::new(Vec::<(SongId, bool, u64)>::new()));
-    let core = core_with_persist(calls, persist.clone())?;
+    let core = core_with_persist(persist.clone())?;
 
     // 模拟上一次会话:Shuffle 模式落盘。
     core.cycle_play_mode(mineral_stats::Actor::User); // Sequential → Shuffle
     persist.session().save(&core.snapshot_session()).await?;
 
     // 模拟下一次启动:新 core 读回会话,解析模式名并恢复。
-    let calls2 = Arc::new(Mutex::new(Vec::<(SongId, bool, u64)>::new()));
-    let fresh = core_with_persist(calls2, persist)?;
+    let fresh = core_with_persist(persist)?;
     let snap = fresh
         .load_session()
         .await?
@@ -99,8 +92,7 @@ async fn periodic_save_skips_empty_state_preserving_last_session() -> color_eyre
     let dir = tempfile::tempdir()?;
     let persist = ServerStore::open(&dir.path().join("t.db")).await?;
     // 上次会话:真实队列同步落盘。
-    let calls = Arc::new(Mutex::new(Vec::<(SongId, bool, u64)>::new()));
-    let core = core_with_persist(calls, persist.clone())?;
+    let core = core_with_persist(persist.clone())?;
     core.replace_queue(
         vec![song("a"), song("b")],
         0,
@@ -109,8 +101,7 @@ async fn periodic_save_skips_empty_state_preserving_last_session() -> color_eyre
     persist.session().save(&core.snapshot_session()).await?;
 
     // 模拟新启动:空态 core,把节流窗口拨到已过期再触发周期检查。
-    let calls2 = Arc::new(Mutex::new(Vec::<(SongId, bool, u64)>::new()));
-    let fresh = core_with_persist(calls2, persist)?;
+    let fresh = core_with_persist(persist)?;
     if let Some(past) = std::time::Instant::now().checked_sub(Duration::from_secs(60)) {
         *fresh.inner.last_session_save.lock() = past;
     }
@@ -130,8 +121,7 @@ async fn periodic_save_skips_empty_state_preserving_last_session() -> color_eyre
 async fn batch_enqueue_saves_only_accepted_changes() -> color_eyre::Result<()> {
     let dir = tempfile::tempdir()?;
     let persist = ServerStore::open(&dir.path().join("t.db")).await?;
-    let calls = Arc::new(Mutex::new(Vec::<(SongId, bool, u64)>::new()));
-    let core = core_with_persist(calls, persist)?;
+    let core = core_with_persist(persist)?;
 
     assert!(core.queue_append(
         vec![song("a"), song("b"), song("a")],

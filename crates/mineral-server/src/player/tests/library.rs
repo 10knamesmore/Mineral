@@ -12,7 +12,7 @@ use pretty_assertions::assert_eq;
 
 use super::backends::RecordingChannel;
 use super::fixtures::{
-    core_with, core_with_channels, core_with_events, core_with_events_stats, core_with_persist,
+    core_with_channels, core_with_events, core_with_events_stats, core_with_persist, test_core,
 };
 use crate::media_cache::MediaCache;
 use crate::player::PlayerCore;
@@ -195,7 +195,6 @@ fn core_with_curate(
     let runtime = ScriptRuntime::spawn(lua, host, watchdog, &sender)?;
     let core = core_with_events(
         vec![Arc::new(RecordingChannel {
-            calls: Arc::default(),
             liked_ids: None,
             playlists: Some(playlists),
         })],
@@ -213,7 +212,6 @@ fn core_with_curate(
 async fn library_snapshot_identity_without_script() -> color_eyre::Result<()> {
     let core = core_with_channels(
         vec![Arc::new(RecordingChannel {
-            calls: Arc::default(),
             liked_ids: None,
             playlists: Some(vec![
                 named_playlist("p1", "日常"),
@@ -279,7 +277,7 @@ async fn library_snapshot_applies_curate_functions() -> color_eyre::Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn library_failure_concludes_with_empty_snapshot() -> color_eyre::Result<()> {
     // RecordingChannel playlists: None → my_playlists NotSupported → 任务 Failed。
-    let core = core_with(Arc::default())?;
+    let core = test_core()?;
     let mut rx = core.notify().subscribe();
     core.submit_my_playlists(SourceKind::NETEASE);
     let snapshot = wait_snapshot(&core, &mut rx).await?;
@@ -317,7 +315,6 @@ async fn library_playlists_query_parks_until_complete() -> color_eyre::Result<()
         .hard_wall(Duration::from_secs(1))
         .build();
     let channels: Vec<Arc<dyn MusicChannel>> = vec![Arc::new(RecordingChannel {
-        calls: Arc::default(),
         liked_ids: None,
         playlists: Some(vec![named_playlist("p1", "日常")]),
     })];
@@ -356,7 +353,7 @@ async fn toggle_favorite_persists_locally_even_when_remote_unsupported() -> colo
     let dir = tempfile::tempdir()?;
     let persist = ServerStore::open(&dir.path().join("t.db")).await?;
     // RecordingChannel(源 NETEASE)的 set_loved 用 trait 默认 → NotSupported。
-    let core = core_with_persist(Arc::default(), persist.clone())?;
+    let core = core_with_persist(persist.clone())?;
     let track = song("42");
     let id = track.id.clone();
     let scope = persist.scope(SourceKind::NETEASE);
@@ -413,11 +410,7 @@ async fn toggle_favorite_repushes_aggregate_playlist() -> color_eyre::Result<()>
         .create_user_playlist("Saved", std::slice::from_ref(&track))
         .await?;
     let channels: Vec<Arc<dyn MusicChannel>> = vec![
-        Arc::new(RecordingChannel {
-            calls: Arc::default(),
-            liked_ids: None,
-            playlists: None,
-        }),
+        Arc::new(RecordingChannel::default()),
         Arc::new(mineral_channel_mineral::MineralChannel::new(Arc::new(
             persist.clone(),
         ))),
@@ -497,11 +490,7 @@ async fn set_favorite_same_state_is_event_idempotent() -> color_eyre::Result<()>
     let stats = mineral_stats::StatsStore::open(&dir.path().join("stats.db")).await?;
     let params = crate::params_from_config(crate::config::DaemonConfig::defaults()?.stats());
     let (recorder, _actor) = crate::StatsRecorder::spawn(stats.clone(), params);
-    let channel: Arc<dyn MusicChannel> = Arc::new(RecordingChannel {
-        calls: Arc::default(),
-        liked_ids: None,
-        playlists: None,
-    });
+    let channel: Arc<dyn MusicChannel> = Arc::new(RecordingChannel::default());
     let core = core_with_events_stats(
         vec![channel],
         persist,
@@ -663,7 +652,6 @@ async fn sync_favorites_imports_remote_add_only_and_emits() -> color_eyre::Resul
     let remote_only = SongId::new(SourceKind::NETEASE, "A");
     let remote: rustc_hash::FxHashSet<SongId> = [remote_only.clone()].into_iter().collect();
     let channel: Arc<dyn MusicChannel> = Arc::new(RecordingChannel {
-        calls: Arc::default(),
         liked_ids: Some(remote),
         playlists: None,
     });
