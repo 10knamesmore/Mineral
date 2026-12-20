@@ -198,7 +198,7 @@ impl LibraryStore for ServerStore {
         Self::loved_songs(self).await.map_err(Into::into)
     }
 
-    async fn loved_count(&self) -> StoreResult<u64> {
-        Self::loved_count(self).await.map_err(Into::into)
+    async fn loved_summary(&self) -> StoreResult<(u64, Option<u64>)> {
+        Self::loved_summary(self).await.map_err(Into::into)
     }
 }

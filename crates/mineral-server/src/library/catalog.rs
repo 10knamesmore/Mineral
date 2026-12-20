@@ -43,7 +43,7 @@ pub(super) struct Inner {
     /// 启动、收藏变更和自建歌单写入都可能重读同一份 Mineral 目录。
     pub(super) aggregate_rebuild: AsyncMutex<()>,
 
-    /// 两次脚本变换之间不能插入另一份来源更新。
+    /// 串行发布目录，避免脚本变换或本地查询期间被另一份来源更新插队。
     pipeline: AsyncMutex<()>,
 
     pub(super) catalog: Mutex<Catalog>,
@@ -58,7 +58,7 @@ pub(super) struct Catalog {
 
     pub(super) favorites_generation: CancellationToken,
 
-    pub(super) saved_albums: FxHashMap<SourceKind, Vec<Album>>,
+    saved_albums: FxHashMap<SourceKind, Vec<Album>>,
 
     playlists: FxHashMap<SourceKind, SourcePlaylists>,
 
@@ -144,23 +144,23 @@ impl Library {
             .map(|channel| channel.source())
     }
 
-    /// 在同一份目录快照上重放歌单和专辑，释放目录锁后从本地读取收藏。
+    /// 在同一份目录快照上重放歌单和专辑，释放目录锁后读取本地时长和收藏。
     pub(crate) async fn replay(&self) -> Vec<Event> {
         let mut events = Vec::new();
-        {
+        let (albums, playlists) = {
             let catalog = self.inner.catalog.lock();
-            if !catalog.saved_albums.is_empty() {
-                events.push(Event::Library(Box::new(
-                    LibraryEvent::SavedAlbumsSnapshot {
-                        albums: self.merged_albums(&catalog),
-                    },
-                )));
-            }
-            if let Some(playlists) = &catalog.snapshot {
-                events.push(Event::Library(Box::new(LibraryEvent::LibrarySnapshot {
-                    playlists: playlists.clone(),
-                })));
-            }
+            (
+                (!catalog.saved_albums.is_empty()).then(|| self.merged_albums(&catalog)),
+                catalog.snapshot.clone(),
+            )
+        };
+        if let Some(albums) = albums {
+            events.push(Event::Library(Box::new(self.album_snapshot(albums).await)));
+        }
+        if let Some(playlists) = playlists {
+            events.push(Event::Library(Box::new(
+                self.playlist_snapshot(playlists).await,
+            )));
         }
         for source in self.sources() {
             if let Some(ids) = self.load_favorited_ids(source).await {
@@ -172,12 +172,55 @@ impl Library {
         events
     }
 
-    pub(super) fn merged_albums(&self, catalog: &Catalog) -> Vec<Album> {
+    // 详情缓存可独立于目录更新。只给发出的快照补时长，避免重放或其他来源刷新时带回旧值。
+    async fn playlist_snapshot(&self, mut playlists: Vec<Playlist>) -> LibraryEvent {
+        for source in self.sources() {
+            self.inner
+                .persist
+                .fill_playlist_durations(source, &mut playlists)
+                .await;
+        }
+        LibraryEvent::LibrarySnapshot { playlists }
+    }
+
+    async fn album_snapshot(&self, mut albums: Vec<Album>) -> LibraryEvent {
+        for source in self.sources() {
+            self.inner
+                .persist
+                .fill_album_durations(source, &mut albums)
+                .await;
+        }
+        LibraryEvent::SavedAlbumsSnapshot { albums }
+    }
+
+    fn merged_albums(&self, catalog: &Catalog) -> Vec<Album> {
         self.sources()
             .filter_map(|source| catalog.saved_albums.get(&source))
             .flatten()
             .cloned()
             .collect()
+    }
+
+    pub(super) async fn publish_albums(
+        &self,
+        source: SourceKind,
+        albums: Vec<Album>,
+        generation: &CancellationToken,
+    ) {
+        let _serial = self.inner.pipeline.lock().await;
+        let merged = {
+            let mut catalog = self.inner.catalog.lock();
+            if generation.is_cancelled() {
+                return;
+            }
+            catalog.saved_albums.insert(source, albums);
+            self.merged_albums(&catalog)
+        };
+        let event = self.album_snapshot(merged).await;
+        let _publication = self.inner.catalog.lock();
+        if !generation.is_cancelled() {
+            self.inner.notify.library_event(event);
+        }
     }
 
     /// 所有来源均已给出结果时立即返回，否则在最后一次提交时回复脚本。
@@ -229,16 +272,13 @@ impl Library {
                 .collect::<Vec<_>>()
         };
         let snapshot = self.curate(None, &merged).await.unwrap_or(merged);
+        let event = self.playlist_snapshot(snapshot.clone()).await;
         let mut catalog = self.inner.catalog.lock();
         if generation.is_cancelled() {
             return;
         }
-        let parked = catalog.conclude(source, update, snapshot.clone());
-        self.inner
-            .notify
-            .library_event(LibraryEvent::LibrarySnapshot {
-                playlists: snapshot,
-            });
+        let parked = catalog.conclude(source, update, snapshot);
+        self.inner.notify.library_event(event);
         if !parked.is_empty()
             && let Some(sender) = self.inner.notify.script_sender()
         {

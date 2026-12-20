@@ -48,6 +48,7 @@ fn long_playlists() -> color_eyre::Result<(App, Arc<TestClient>)> {
     app.state.models.library.tracks.insert(
         id,
         CollectionTracks {
+            duration_ms: None,
             fresh: true,
             revision: Revision::default(),
             entries: entry_views(
@@ -181,6 +182,7 @@ fn clearing_track_filter_preserves_exact_occurrence() -> color_eyre::Result<()> 
     app.state.models.library.tracks.insert(
         id,
         CollectionTracks {
+            duration_ms: None,
             fresh: true,
             revision: app.state.models.library.tracks_generation.next(),
             entries: entry_views(entries),
@@ -272,6 +274,7 @@ fn deep_search_updates_keep_selection_during_navigation() -> color_eyre::Result<
         app.state.models.library.tracks.insert(
             target.clone(),
             CollectionTracks {
+                duration_ms: None,
                 fresh: true,
                 revision: app.state.models.library.tracks_generation.next(),
                 entries: entry_views(vec![with_name(song("spaced"), "a-b-c")]),

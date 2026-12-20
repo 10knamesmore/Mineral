@@ -14,6 +14,9 @@ pub struct CollectionTracks {
     /// 按歌单原始位置排列的已加载条目。
     pub entries: Vec<CollectionTrackView>,
 
+    /// 完整详情的总时长。在曲目到达时计算一次，供列表和预览共用。
+    pub duration_ms: Option<u64>,
+
     /// channel 是否已检查整个集合的内容。
     pub complete: bool,
 

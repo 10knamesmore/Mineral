@@ -50,7 +50,7 @@ impl MineralChannel {
     /// # Return:
     ///   聚合收藏歌单。
     async fn build_favorites(&self, with_songs: bool) -> Result<Playlist> {
-        let (track_count, songs) = if with_songs {
+        let (track_count, duration_ms, songs) = if with_songs {
             let songs = self
                 .library
                 .loved_songs()
@@ -61,21 +61,26 @@ impl MineralChannel {
             let count = u64::try_from(songs.len()).map_err(|source| Error::Parse {
                 source: Box::new(source),
             })?;
-            (count, songs)
+            (
+                count,
+                songs.iter().map(|song| song.duration_ms).sum(),
+                songs,
+            )
         } else {
-            let count = self
-                .library
-                .loved_count()
-                .await
-                .map_err(|source| Error::Storage {
-                    source: Box::new(source),
-                })?;
-            (count, Vec::new())
+            let (count, duration_ms) =
+                self.library
+                    .loved_summary()
+                    .await
+                    .map_err(|source| Error::Storage {
+                        source: Box::new(source),
+                    })?;
+            (count, duration_ms, Vec::new())
         };
         Ok(Playlist::builder()
             .id(favorites_playlist_id())
             .name("Favorites".to_owned())
             .track_count(track_count)
+            .duration_ms(duration_ms)
             .entries(PlaylistEntry::enumerate(songs))
             .build())
     }

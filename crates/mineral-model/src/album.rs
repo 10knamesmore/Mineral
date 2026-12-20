@@ -40,6 +40,10 @@ pub struct Album {
     #[builder(default)]
     pub track_count: Option<u64>,
 
+    /// 整张专辑的总时长；目录可以只携带时长而不携带曲目。
+    #[builder(default)]
+    pub duration_ms: Option<u64>,
+
     /// 封面 URL,无封面给 `None`。
     #[builder(default)]
     pub cover_url: Option<MediaUrl>,

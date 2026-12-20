@@ -399,9 +399,8 @@ fn build_row(
     }
     if columns.length {
         let length = item
-            .id()
-            .tracks(view.input.library)
-            .map(|_| view.duration_ms(&item.id()) / 60_000)
+            .duration_ms(item.id().tracks(view.input.library))
+            .map(|ms| ms / 60_000)
             .map_or_else(
                 || "—".to_owned(),
                 |min| {

@@ -310,15 +310,19 @@ fn table(
     );
 
     let tracks = view.rows();
-    // 未知时长的曲目不计入合计(只反映已知部分)。
-    let total_min = tracks.total_duration_ms() / 60_000;
     let playlist_tracks = view.input.tracks;
     let has_more = playlist_tracks.is_some_and(|tracks| !tracks.complete);
-    let duration_status = if playlist_tracks.is_some_and(|tracks| tracks.complete) {
-        "total"
+    let duration_ms = if view.list.search.query().is_empty() {
+        view.input
+            .collection
+            .and_then(|item| item.duration_ms(playlist_tracks))
+    } else if playlist_tracks.is_some_and(|tracks| tracks.complete) {
+        tracks.total_duration_ms()
     } else {
-        "more"
+        None
     };
+    let duration =
+        duration_ms.map_or_else(|| "—".to_owned(), |ms| format!("{}m total", ms / 60_000));
     let pos = position_label(view.list.scroll.sel(), tracks.len(), has_more);
 
     // 左上角 source 徽标:标出当前歌单挂靠的来源(聚合面挂靠 mineral,单源面挂靠其真实
@@ -348,7 +352,7 @@ fn table(
         .title(Line::from(title_spans))
         .title_bottom(Line::from(pos).style(Style::new().fg(theme.overlay)))
         .title_bottom(
-            Line::from(format!("{total_min}m {duration_status}"))
+            Line::from(duration)
                 .right_aligned()
                 .style(Style::new().fg(theme.overlay)),
         );
@@ -639,6 +643,7 @@ mod tests {
         state.models.library.tracks.insert(
             PlaylistId::new(SourceKind::NETEASE, "p1"),
             crate::runtime::state::CollectionTracks {
+                duration_ms: None,
                 fresh: true,
                 revision: Revision::default(),
                 entries: vec![entry(9, "spread", "A distant B"), entry(2, "exact", "AB")],

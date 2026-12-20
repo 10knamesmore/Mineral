@@ -181,6 +181,6 @@ pub trait LibraryStore: Send + Sync {
     /// Lists favorites with available song metadata, newest first, retaining each song’s source.
     async fn loved_songs(&self) -> StoreResult<Vec<Song>>;
 
-    /// Counts the same metadata-backed favorites returned by `loved_songs`.
-    async fn loved_count(&self) -> StoreResult<u64>;
+    /// Count and complete duration of the metadata-backed favorites returned by `loved_songs`.
+    async fn loved_summary(&self) -> StoreResult<(u64, Option<u64>)>;
 }

@@ -8,7 +8,7 @@ use mineral_channel_core::{
     CollectionStream, Error, FetchSnapshot, MusicChannel, Result, finish_playlist,
 };
 use mineral_channel_mineral::favorites_playlist_id;
-use mineral_model::{Album, CachePolicy, CollectionCategory, RefreshScope, SourceKind};
+use mineral_model::{CachePolicy, CollectionCategory, RefreshScope, SourceKind};
 use mineral_protocol::{LibraryEvent, ReadIntent, ReadKind};
 use tokio_util::sync::CancellationToken;
 
@@ -118,12 +118,12 @@ impl Library {
                     ReadKind::MyAlbums,
                     None,
                     ReadIntent::Foreground,
-                    read_list(channel.my_albums(policy), |cached| async {
-                        library.publish_albums(source, cached, &generation);
+                    read_list(channel.my_albums(policy), |cached| {
+                        library.publish_albums(source, cached, &generation)
                     }),
                 );
                 match generation.run_until_cancelled(read).await {
-                    Some(Ok(albums)) => library.publish_albums(source, albums, &generation),
+                    Some(Ok(albums)) => library.publish_albums(source, albums, &generation).await,
                     Some(Err(error)) => {
                         mineral_log::debug!(target: "library", source = source.name(), error = mineral_log::chain(&error), "读取收藏专辑失败");
                     }
@@ -131,24 +131,6 @@ impl Library {
                 }
             });
         }
-    }
-
-    fn publish_albums(
-        &self,
-        source: SourceKind,
-        albums: Vec<Album>,
-        generation: &CancellationToken,
-    ) {
-        let mut catalog = self.inner.catalog.lock();
-        if generation.is_cancelled() {
-            return;
-        }
-        catalog.saved_albums.insert(source, albums);
-        self.inner
-            .notify
-            .library_event(LibraryEvent::SavedAlbumsSnapshot {
-                albums: self.merged_albums(&catalog),
-            });
     }
 
     /// 串行重建，防止较早的收藏状态晚到，覆盖后续更改。

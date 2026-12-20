@@ -177,6 +177,25 @@ impl<'a> CollectionRef<'a> {
         }
     }
 
+    /// 分页期间保留目录中的总时长。完整详情到达后，以该次读取为准。
+    pub(crate) fn duration_ms(self, tracks: Option<&CollectionTracks>) -> Option<u64> {
+        if let Some(tracks) = tracks
+            && tracks.complete
+        {
+            if let Self::Album(album) = self
+                && let Some(count) = album.data.track_count
+                && usize::try_from(count).ok()? != tracks.len()
+            {
+                return None;
+            }
+            return tracks.duration_ms;
+        }
+        match self {
+            Self::Playlist(p) => p.data.duration_ms,
+            Self::Album(a) => a.data.duration_ms,
+        }
+    }
+
     /// 来源提供的封面，歌单拼贴由图片层另行处理。
     pub(crate) fn cover_url(self) -> Option<&'a MediaUrl> {
         match self {

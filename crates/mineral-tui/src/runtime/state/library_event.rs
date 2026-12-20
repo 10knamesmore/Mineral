@@ -6,8 +6,21 @@ use mineral_protocol::LibraryEvent;
 use rustc_hash::FxHashSet;
 
 use super::{AlbumDetail, AppState, CollectionTracks, DetailFetch, LibraryUpdate};
-use crate::runtime::collection::{CollectionGroup, CollectionId};
-use crate::runtime::view_model::{AlbumView, PlaylistView, album_header};
+use crate::runtime::collection::{CollectionGroup, CollectionId, CollectionRef};
+use crate::runtime::view_model::{AlbumView, CollectionTrackView, PlaylistView, album_header};
+
+/// 来源检查完全部位置后，仍可能缺少某些曲目或时长。
+fn total_duration(entries: &[CollectionTrackView], count: Option<u64>) -> Option<u64> {
+    if let Some(count) = count
+        && usize::try_from(count).ok()? != entries.len()
+    {
+        return None;
+    }
+    entries
+        .iter()
+        .map(|entry| entry.data.song.duration_ms)
+        .sum()
+}
 
 impl AppState {
     /// 单条事件也经过相同的批量提交边界。
@@ -113,19 +126,25 @@ impl AppState {
                             })
                     })
                     .flatten();
-                let decorated = playlist
+                let entries = playlist
                     .entries
                     .iter()
                     .cloned()
                     .map(|data| self.decorate_entry(data))
-                    .collect();
+                    .collect::<Vec<_>>();
+                let duration_ms = if detail.complete {
+                    total_duration(&entries, Some(playlist.track_count))
+                } else {
+                    None
+                };
                 self.models.library.tracks_generation =
                     self.models.library.tracks_generation.next();
                 self.models.library.tracks.insert(
                     id.clone(),
                     CollectionTracks {
                         revision: self.models.library.tracks_generation,
-                        entries: decorated,
+                        entries,
+                        duration_ms,
                         complete: detail.complete,
                         fresh: *fresh,
                     },
@@ -206,7 +225,8 @@ impl AppState {
                     .iter()
                     .cloned()
                     .map(|entry| self.decorate_entry(entry))
-                    .collect();
+                    .collect::<Vec<_>>();
+                let duration_ms = total_duration(&entries, album.track_count);
                 self.models.library.tracks_generation =
                     self.models.library.tracks_generation.next();
                 let detail = AlbumDetail {
@@ -214,6 +234,7 @@ impl AppState {
                     tracks: CollectionTracks {
                         revision: self.models.library.tracks_generation,
                         entries,
+                        duration_ms,
                         complete: true,
                         fresh: *fresh,
                     },
@@ -228,7 +249,12 @@ impl AppState {
                     .iter_mut()
                     .find(|a| a.data.id == *id)
                 {
+                    let count = listed.data.track_count.or(detail.header.track_count);
                     listed.data = detail.header.clone();
+                    listed.data.track_count = count;
+                    // 刷新会先丢弃曲目。保留目录中最近一次核实的时长，直到新快照到达。
+                    listed.data.duration_ms =
+                        CollectionRef::Album(listed).duration_ms(Some(&detail.tracks));
                 }
                 self.ui.channel_search.apply_album_detail(id, &detail);
                 self.models.library.album_details.insert(id.clone(), detail);

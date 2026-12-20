@@ -198,17 +198,12 @@ impl ServerStore {
             .collect()
     }
 
-    /// 跨源 loved 歌曲计数,与 [`Self::loved_songs`] **严格同口径**(只计 join 到 meta 的
-    /// 收藏,缺 meta 的行不计)——聚合歌单列表面只要计数时走它,免为拿个数字重建整个
-    /// `Vec<Song>`。降级句柄返回 0。
-    ///
-    /// # Return:
-    ///   有 meta 的跨源收藏数。
-    pub async fn loved_count(&self) -> crate::persistence::Result<u64> {
+    /// 与 [`Self::loved_songs`] 同样只计有元数据的收藏，缺失任一时长时不显示合计。
+    pub(crate) async fn loved_summary(&self) -> crate::persistence::Result<(u64, Option<u64>)> {
         let Some(db) = self.pool() else {
-            return Ok(0);
+            return Ok((0, None));
         };
-        song_meta::Entity::find()
+        let summary = song_meta::Entity::find()
             .join(
                 JoinType::InnerJoin,
                 song_meta::Entity::belongs_to(song_favorites::Entity)
@@ -219,12 +214,26 @@ impl ServerStore {
                     ))
                     .into(),
             )
-            .count(db)
+            .select_only()
+            .column_as(song_meta::Column::SongValue.count(), "tracks")
+            .column_as(song_meta::Column::DurationMs.count(), "known")
+            .column_as(song_meta::Column::DurationMs.sum(), "total")
+            .into_tuple::<(i64, i64, Option<i64>)>()
+            .one(db)
             .await
             .map_err(|source| crate::persistence::Error::Database {
-                operation: "统计跨源 loved 计数",
+                operation: "统计跨源收藏曲目数和时长",
                 source,
-            })
+            })?;
+        let Some((count, known, total)) = summary else {
+            return Ok((0, None));
+        };
+        let duration = if count == known {
+            Some(u64::try_from(total.unwrap_or_default())?)
+        } else {
+            None
+        };
+        Ok((u64::try_from(count)?, duration))
     }
 
     /// 全部源里 loved 但**缺 meta** 的歌 id(sync 导入的远端红心先只有 id、无 meta)。
@@ -517,7 +526,7 @@ mod tests {
         Ok(())
     }
 
-    /// loved_count 与 loved_songs 同口径:只计 join 到 meta 的收藏(ghost 无 meta 不计,
+    /// loved_summary 与 loved_songs 同口径:只计 join 到 meta 的收藏(ghost 无 meta 不计,
     /// unloved 的 meta 不计)。
     #[tokio::test]
     async fn loved_count_matches_loved_songs() -> color_eyre::Result<()> {
@@ -539,19 +548,19 @@ mod tests {
             .set_loved(&SongId::new(SourceKind::NETEASE, "ghost"), true)
             .await?;
 
-        assert_eq!(p.loved_count().await?, 1, "只计有 meta 的收藏");
+        assert_eq!(p.loved_summary().await?.0, 1, "只计有 meta 的收藏");
         assert_eq!(
-            p.loved_count().await?,
+            p.loved_summary().await?.0,
             u64::try_from(p.loved_songs().await?.len())?,
             "count 与 songs 长度同口径"
         );
         Ok(())
     }
 
-    /// 降级句柄:loved_count 返回 0 不报错。
+    /// 降级句柄的收藏数量为 0。
     #[tokio::test]
     async fn loved_count_disabled_is_zero() -> color_eyre::Result<()> {
-        assert_eq!(ServerStore::disabled().loved_count().await?, 0);
+        assert_eq!(ServerStore::disabled().loved_summary().await?.0, 0);
         Ok(())
     }
 

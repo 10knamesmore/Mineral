@@ -30,6 +30,7 @@ Album {
     track_count: Some(
         2,
     ),
+    duration_ms: None,
     cover_url: Some(
         Remote(
             Url {

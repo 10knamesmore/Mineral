@@ -5,7 +5,7 @@ use super::state::CollectionRows;
 use super::window::CollectionWindow;
 use crate::components::frame::FrameEnv;
 use crate::image::ReadyImages;
-use crate::runtime::collection::{CollectionId, CollectionRef};
+use crate::runtime::collection::CollectionRef;
 use crate::runtime::cover_collage;
 use crate::runtime::state::LibraryData;
 use mineral_model::MediaUrl;
@@ -123,15 +123,5 @@ impl<'a> CollectionView<'a> {
     pub(super) fn indexing_count(&self) -> Option<usize> {
         let count = self.input.library.completing_collections();
         (*self.frame.config.search().deep().enabled() && count > 0).then_some(count)
-    }
-
-    /// 当前已经知道的歌单或专辑时长，未知曲目不加入合计。
-    pub(super) fn duration_ms(&self, id: &CollectionId) -> u64 {
-        id.tracks(self.input.library).map_or(0, |tracks| {
-            tracks
-                .iter()
-                .filter_map(|entry| entry.data.song.duration_ms)
-                .sum()
-        })
     }
 }

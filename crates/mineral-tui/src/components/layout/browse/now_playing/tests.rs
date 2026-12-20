@@ -40,6 +40,7 @@ fn state_with_covers(cache_playlist: bool, cache_track: bool) -> color_eyre::Res
     state.models.library.tracks.insert(
         playlist_id,
         crate::runtime::state::CollectionTracks {
+            duration_ms: None,
             fresh: true,
             revision: Revision::default(),
             entries: entry_views(vec![song("entry"), selected]),

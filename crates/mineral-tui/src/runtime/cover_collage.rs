@@ -304,6 +304,7 @@ mod tests {
         s.models.library.tracks.insert(
             pid,
             crate::runtime::state::CollectionTracks {
+                duration_ms: None,
                 fresh: true,
                 revision: Revision::default(),
                 entries: tracks,

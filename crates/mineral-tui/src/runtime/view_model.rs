@@ -26,6 +26,7 @@ pub(crate) fn album_header(album: &Album) -> Album {
         .company(album.company.clone())
         .publish_time_ms(album.publish_time_ms)
         .track_count(album.track_count)
+        .duration_ms(album.duration_ms)
         .cover_url(album.cover_url.clone())
         .web_url(album.web_url.clone())
         .build()

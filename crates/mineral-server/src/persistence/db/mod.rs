@@ -3,6 +3,7 @@
 pub(crate) mod schema;
 
 mod album_cache;
+mod durations;
 mod envelope;
 mod library_lists;
 mod namespace;

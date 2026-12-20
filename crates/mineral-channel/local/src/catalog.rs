@@ -65,6 +65,13 @@ impl Catalog {
             .name(playlist.name.clone())
             .description(String::new())
             .track_count(playlist.songs.len().try_into().unwrap_or(u64::MAX))
+            .duration_ms(
+                playlist
+                    .songs
+                    .iter()
+                    .map(|id| self.file(id)?.song.duration_ms)
+                    .sum(),
+            )
             .cover_url(
                 playlist
                     .songs

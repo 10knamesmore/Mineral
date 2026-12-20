@@ -44,12 +44,7 @@ fn input<'a>(
         upcoming_cover: tracks
             .and_then(|tracks| tracks.first())
             .and_then(|entry| entry.data.song.cover_url.clone()),
-        duration_ms: tracks.and_then(|tracks| {
-            tracks
-                .iter()
-                .filter_map(|entry| entry.data.song.duration_ms)
-                .reduce(|total, duration| total + duration)
-        }),
+        duration_ms: collection.and_then(|item| item.duration_ms(tracks)),
         switch: browse.view,
     }
 }

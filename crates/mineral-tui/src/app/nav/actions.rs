@@ -952,6 +952,7 @@ mod tests {
         app.state.models.library.tracks.insert(
             pid,
             crate::runtime::state::CollectionTracks {
+                duration_ms: None,
                 fresh: true,
                 revision: Revision::default().next(),
                 entries: views,
@@ -1014,6 +1015,7 @@ mod tests {
         app.state.models.library.tracks.insert(
             pid,
             crate::runtime::state::CollectionTracks {
+                duration_ms: None,
                 fresh: true,
                 revision: Revision::default().next(),
                 entries: views,
@@ -1109,6 +1111,7 @@ mod tests {
         app.state.models.library.tracks.insert(
             id.clone(),
             crate::runtime::state::CollectionTracks {
+                duration_ms: None,
                 fresh: true,
                 revision: Revision::default(),
                 entries: crate::test_support::entry_views(vec![mineral_test::song("1")]),
@@ -1302,6 +1305,7 @@ mod tests {
         app.state.models.library.tracks.insert(
             pid.clone(),
             crate::runtime::state::CollectionTracks {
+                duration_ms: None,
                 fresh: true,
                 revision: Revision::default().next(),
                 entries: views,

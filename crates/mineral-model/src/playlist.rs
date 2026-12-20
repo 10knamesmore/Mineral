@@ -47,6 +47,10 @@ pub struct Playlist {
     #[builder(default)]
     pub track_count: u64,
 
+    /// 整张歌单的总时长；没有完整时长时为 `None`，与当前页曲目数无关。
+    #[builder(default)]
+    pub duration_ms: Option<u64>,
+
     /// 播放量,拿不到给 `None`。
     #[builder(default)]
     pub play_count: Option<u64>,

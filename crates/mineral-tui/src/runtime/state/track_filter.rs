@@ -30,8 +30,8 @@ struct CachedTracks {
     /// 按得分稳定排序的原列表下标；空词直接使用原顺序。
     order: RowOrder,
 
-    /// 当前结果中已知时长的合计，空集合为零。
-    total_duration_ms: u64,
+    /// 任一匹配项缺时长时，合计未知。
+    total_duration_ms: Option<u64>,
 }
 
 /// 借用原始曲目的过滤视图；复制视图只共享行顺序，不复制歌曲。
@@ -42,8 +42,8 @@ pub(crate) struct FilteredTracks<'a> {
     /// 有查询时的可见行顺序；无查询时直接按原始下标访问。
     order: RowOrder,
 
-    /// 已知时长合计。
-    total_duration_ms: u64,
+    /// 当前匹配项的完整时长。
+    total_duration_ms: Option<u64>,
 }
 
 impl<'a> FilteredTracks<'a> {
@@ -52,7 +52,7 @@ impl<'a> FilteredTracks<'a> {
         Self {
             entries: &[],
             order: RowOrder::All(0),
-            total_duration_ms: 0,
+            total_duration_ms: None,
         }
     }
 
@@ -84,8 +84,8 @@ impl<'a> FilteredTracks<'a> {
         (0..self.len()).filter_map(|index| self.get(index))
     }
 
-    /// 当前结果的已知时长合计，随曲目或查询变化更新。
-    pub(crate) fn total_duration_ms(&self) -> u64 {
+    /// 当前结果的时长合计，随曲目或查询变化更新。
+    pub(crate) fn total_duration_ms(&self) -> Option<u64> {
         self.total_duration_ms
     }
 }
@@ -135,7 +135,7 @@ impl TrackFilterCache {
         let order = search.song_order(entries.iter().map(|entry| &entry.data.song));
         let total_duration_ms = order
             .iter()
-            .filter_map(|index| entries.get(index)?.data.song.duration_ms)
+            .map(|index| entries.get(index)?.data.song.duration_ms)
             .sum();
         mineral_log::debug!(
             target: "filter",
@@ -230,7 +230,7 @@ mod tests {
             vec![4, 12],
             "同分重复歌曲保留各自 relation 和原序"
         );
-        assert_eq!(state.filtered_tracks().total_duration_ms(), 120_000);
+        assert_eq!(state.filtered_tracks().total_duration_ms(), Some(120_000));
         state.apply_loved(matching.id.clone(), true);
         assert!(
             state.filtered_tracks().iter().all(|entry| entry.loved),
@@ -252,7 +252,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["other"]
         );
-        assert_eq!(state.filtered_tracks().total_duration_ms(), 120_000);
+        assert_eq!(state.filtered_tracks().total_duration_ms(), Some(120_000));
         state.ui.browse.tracks.test_search_mut().set_query("冬天");
         assert_eq!(
             state
@@ -264,7 +264,7 @@ mod tests {
         );
         state.ui.browse.tracks.reset_query();
         assert_eq!(state.filtered_tracks().len(), 2);
-        assert_eq!(state.filtered_tracks().total_duration_ms(), 180_000);
+        assert_eq!(state.filtered_tracks().total_duration_ms(), Some(180_000));
         Ok(())
     }
 }
