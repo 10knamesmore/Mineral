@@ -4,19 +4,24 @@
 //! 在此外置;默认值即规范参数,一般不需要动。参数变更只影响之后计算的包络,
 //! 已落库的不会自动重算(只有算法版本 bump 才触发重算)。
 
+use std::num::{NonZeroU32, NonZeroUsize};
+
 use mineral_config_macros::config_section;
 
 /// 响度包络计算，修改后不重算已有包络
 #[config_section]
 pub struct EnvelopeConfig {
-    /// 包络采样点数
-    points: usize,
+    /// 包络采样点数，至少 1
+    #[lua_type("integer")]
+    points: NonZeroUsize,
 
-    /// 响度分块时长
-    block_ms: u32,
+    /// 响度分块时长，毫秒，至少 1
+    #[lua_type("integer")]
+    block_ms: NonZeroU32,
 
-    /// 响度滑窗时长
-    window_ms: u32,
+    /// 响度滑窗时长，毫秒，至少 1
+    #[lua_type("integer")]
+    window_ms: NonZeroU32,
 
     /// 高频搁架滤波
     shelf: ShelfConfig,

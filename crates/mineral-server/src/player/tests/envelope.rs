@@ -85,10 +85,11 @@ async fn local_hit_computes_and_pushes_envelope() -> color_eyre::Result<()> {
     assert_eq!(id, s.id);
     assert_eq!(
         envelope.points.len(),
-        *crate::config::DaemonConfig::defaults()?
+        crate::config::DaemonConfig::defaults()?
             .audio()
             .envelope()
-            .points(),
+            .points()
+            .get(),
         "现算包络应为配置的点数"
     );
     assert_eq!(

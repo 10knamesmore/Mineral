@@ -1,8 +1,6 @@
 //! daemon 启动所需的配置切片([`ServerConfig`]),从 daemon 私有配置派生;
 //! 以及 env > config 的音频后端 resolve([`resolve_audio_mode`])。
 
-use std::num::{NonZeroU32, NonZeroUsize};
-
 use crate::config::{BackendKind, DownloadConfig};
 use mineral_audio::{AudioMode, EngineParams, EnvelopeParams, HighpassParams, ShelfParams};
 use mineral_model::BitRate;
@@ -56,7 +54,7 @@ impl ServerConfig {
         Self {
             engine: EngineParams::builder()
                 .initial_volume(*audio.volume())
-                .tick_ms(*audio.engine_tick_ms())
+                .tick_ms(audio.engine_tick_ms().get())
                 .pcm_buffer_ms(*audio.pcm_buffer_ms())
                 .prefetch_bytes(*audio.prefetch_bytes())
                 .tap_capacity(*audio.tap_capacity())
@@ -64,15 +62,15 @@ impl ServerConfig {
             envelope: envelope_params_from(audio.envelope()),
             playback_quality: *audio.playback_quality(),
             audio_cache_capacity: *cfg.cache().audio_capacity(),
-            channel_workers_per: *cfg.channel_workers_per(),
+            channel_workers_per: cfg.channel_workers_per().get(),
             download: cfg.download().clone(),
             timing: ServerTiming {
                 gapless_prefetch_ms: *cfg.gapless_prefetch_ms(),
                 prev_restart_threshold_ms: *cfg.prev_restart_threshold_ms(),
-                player_tick_ms: *cfg.player_tick_ms(),
+                player_tick_ms: cfg.player_tick_ms().get(),
                 session_save_secs: *cfg.session_save_secs(),
-                heartbeat_secs: *cfg.heartbeat_secs(),
-                report_interval_ms: *cfg.report_interval_ms(),
+                heartbeat_secs: cfg.heartbeat_secs().get(),
+                report_interval_ms: cfg.report_interval_ms().get(),
                 seek_threshold_ms: *cfg.seek_threshold_ms(),
                 download_speed_tick_ms: *cfg.download_speed_tick_ms(),
             },
@@ -116,19 +114,12 @@ pub(crate) struct ServerTiming {
     download_speed_tick_ms: u64,
 }
 
-/// `audio.envelope` 配置 → 包络计算参数。粒度字段的 0 值无意义,一律兜底为 1
-/// (类型层 NonZero 强制,坏配置不该让 daemon 起不来)。
-///
-/// # Params:
-///   - `cfg`: 包络配置段
-///
-/// # Return:
-///   计算参数切片。
+/// 从已校验的 `audio.envelope` 构造包络计算参数。
 fn envelope_params_from(cfg: &crate::config::EnvelopeConfig) -> EnvelopeParams {
     EnvelopeParams::builder()
-        .point_count(NonZeroUsize::new(*cfg.points()).unwrap_or(NonZeroUsize::MIN))
-        .block_ms(NonZeroU32::new(*cfg.block_ms()).unwrap_or(NonZeroU32::MIN))
-        .window_ms(NonZeroU32::new(*cfg.window_ms()).unwrap_or(NonZeroU32::MIN))
+        .point_count(*cfg.points())
+        .block_ms(*cfg.block_ms())
+        .window_ms(*cfg.window_ms())
         .shelf(
             ShelfParams::builder()
                 .f0_hz(*cfg.shelf().f0_hz())
