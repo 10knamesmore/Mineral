@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use mineral_channel_core::ChannelCaps;
 use mineral_client::connection::Bootstrap;
 use mineral_client::operation::{Outcome, SubmitError};
-use mineral_client::state::{PlaybackMirror, PlayerMirror};
+use mineral_client::state::{DownloadsDetailMirror, PlaybackMirror, PlayerMirror};
 use mineral_common::revision::Revision;
 use mineral_model::{
     Album, MediaUrl, Playlist, PlaylistEntry, PlaylistId, RefreshScope, SearchKind, Song, SongId,
@@ -361,9 +361,7 @@ impl Backend for TestClient {
         self.downloads_summary.clone()
     }
 
-    fn downloads_detail(&self) -> Option<mineral_client::state::DownloadsDetailMirror> {
-        None
-    }
+    fn with_downloads_detail(&self, _f: &mut dyn FnMut(&DownloadsDetailMirror)) {}
 
     fn subscribe(&self, topic: SubscriptionTopic) -> Result<SubscriptionId, SubmitError> {
         if let Some(error) = self.control_error {

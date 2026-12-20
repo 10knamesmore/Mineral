@@ -11,7 +11,7 @@ use mineral_test::song;
 use pretty_assertions::assert_eq;
 
 use super::backends::RecordingChannel;
-use super::fixtures::{core_with_events, core_with_events_stats, test_core};
+use super::fixtures::{config_and_downloads, core_with_events, core_with_events_stats, test_core};
 use crate::client::ClientHandle;
 use crate::media_cache::MediaCache;
 use crate::player::PlayerCore;
@@ -52,10 +52,11 @@ async fn rpc_failure_categories_follow_operation_state() -> color_eyre::Result<(
     use mineral_protocol::{DownloadId, FailureKind, OperationResult};
 
     let (core, _events_rx) = core_with_hub()?;
-    let client = ClientHandle::new(core, 1);
+    let (config, downloads) = config_and_downloads(&core)?;
+    let client = ClientHandle::new(core, config, 1);
 
     let stop = crate::ipc::dispatch::execute_stop_download(
-        &client,
+        &downloads,
         &DownloadId::new("missing".to_owned()),
     )
     .await;
@@ -83,7 +84,8 @@ async fn rpc_failure_categories_follow_operation_state() -> color_eyre::Result<(
 async fn service_info_request_matches_subscription_replay() -> color_eyre::Result<()> {
     use mineral_protocol::{Event, OperationResult, Request, Response, Subscription};
     let (core, _events_rx) = core_with_hub()?;
-    let client = ClientHandle::new(core, 1);
+    let (config, _) = config_and_downloads(&core)?;
+    let client = ClientHandle::new(core, config, 1);
     let OperationResult::Query(response) =
         crate::ipc::dispatch::execute_sync(&client, Request::ServiceInfo)
     else {
@@ -106,14 +108,15 @@ async fn service_info_request_matches_subscription_replay() -> color_eyre::Resul
 async fn daemon_policy_overrides_publish_only_capability_changes() -> color_eyre::Result<()> {
     use mineral_protocol::BusValue;
     let (core, mut events_rx) = core_with_hub()?;
-    core.apply_config_overrides(vec![
+    let (config, _) = config_and_downloads(&core)?;
+    config.apply_config_overrides(vec![
         override_op("audio.volume", Some(BusValue::Int(42))),
         override_op("heartbeat_secs", Some(BusValue::Int(7))),
         override_op("prev_restart_threshold_ms", Some(BusValue::Int(1000))),
     ]);
     assert!(events_rx.try_recv().is_err());
     let excluded = BusValue::Array(vec![BusValue::Str("netease".to_owned())]);
-    core.apply_config_overrides(vec![override_op(
+    config.apply_config_overrides(vec![override_op(
         "stats.exclude_sources",
         Some(excluded.clone()),
     )]);
@@ -121,19 +124,19 @@ async fn daemon_policy_overrides_publish_only_capability_changes() -> color_eyre
         service_update(&mut events_rx)?.play_counts.excluded_sources,
         vec!["netease"]
     );
-    core.apply_config_overrides(vec![override_op("stats.exclude_sources", Some(excluded))]);
-    core.apply_config_overrides(vec![override_op("stats.collect.searches", None)]);
+    config.apply_config_overrides(vec![override_op("stats.exclude_sources", Some(excluded))]);
+    config.apply_config_overrides(vec![override_op("stats.collect.searches", None)]);
     assert!(events_rx.try_recv().is_err());
-    core.set_config_base(mineral_config::merge_tree(
+    config.set_config_base(mineral_config::merge_tree(
         crate::config::default_daemon_tree()?,
         serde_json::json!({"stats": {"exclude_sources": ["qqmusic"]}}),
     ));
     assert_eq!(
-        core.service_info().play_counts.excluded_sources,
+        config.service_info().play_counts.excluded_sources,
         vec!["netease"]
     );
     assert!(events_rx.try_recv().is_err());
-    core.apply_config_overrides(vec![override_op("stats.exclude_sources", None)]);
+    config.apply_config_overrides(vec![override_op("stats.exclude_sources", None)]);
     assert_eq!(
         service_update(&mut events_rx)?.play_counts.excluded_sources,
         vec!["qqmusic"]
@@ -158,7 +161,8 @@ fn override_op(
 async fn daemon_override_batch_rejects_invalid_and_client_fields() -> color_eyre::Result<()> {
     use mineral_protocol::{BusValue, Event, FailureNotice};
     let (core, mut events_rx) = core_with_hub()?;
-    core.apply_config_overrides(vec![
+    let (config, _) = config_and_downloads(&core)?;
+    config.apply_config_overrides(vec![
         override_op(
             "stats.exclude_sources",
             Some(BusValue::Array(vec![BusValue::Str("netease".to_owned())])),
@@ -177,12 +181,13 @@ async fn daemon_override_batch_rejects_invalid_and_client_fields() -> color_eyre
     );
     assert!(events_rx.try_recv().is_err());
     let (core, mut events_rx) = core_with_hub()?;
+    let (config, _) = config_and_downloads(&core)?;
     for rejected in [
         "behavior.volume_step",
         "tui.behavior.volume_step",
         "daemon.heartbeat_secs",
     ] {
-        core.apply_config_overrides(vec![override_op(rejected, Some(BusValue::Int(5)))]);
+        config.apply_config_overrides(vec![override_op(rejected, Some(BusValue::Int(5)))]);
         assert!(
             matches!(events_rx.try_recv()?, Event::Failure(FailureNotice::ConfigOverrideRejected { path }) if path == rejected)
         );
@@ -444,10 +449,11 @@ async fn config_reapply_hot_swaps_stats_level() -> color_eyre::Result<()> {
         /*script*/ None,
         recorder,
     )?;
-    assert!(core.service_info().play_counts.enabled);
+    let (config, _) = config_and_downloads(&core)?;
+    assert!(config.service_info().play_counts.enabled);
     let mut events_rx = core.notify().subscribe();
     // 覆盖 off → 播 A 被门掉。
-    core.apply_config_overrides(vec![override_op(
+    config.apply_config_overrides(vec![override_op(
         "stats.level",
         Some(mineral_protocol::BusValue::Str("off".to_owned())),
     )]);
@@ -456,7 +462,7 @@ async fn config_reapply_hot_swaps_stats_level() -> color_eyre::Result<()> {
     core.play_song(&gated);
     core.record_play_end(StatsFinishReason::Eof, 30_000);
     // 撤覆盖 → 回 base(full)→ 播 B 记。
-    core.apply_config_overrides(vec![override_op("stats.level", None)]);
+    config.apply_config_overrides(vec![override_op("stats.level", None)]);
     let enabled = events_rx.try_recv()?;
     assert!(
         matches!(enabled, mineral_protocol::Event::ServiceInfoChanged { info } if info.play_counts.enabled)
@@ -515,7 +521,8 @@ async fn config_reload_records_system_event() -> color_eyre::Result<()> {
         crate::config::default_daemon_tree()?,
         serde_json::json!({ "audio": { "volume": 42 } }),
     );
-    core.set_config_base(new_base);
+    let (config, _) = config_and_downloads(&core)?;
+    config.set_config_base(new_base);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while store.status().await?.events == 0 {
         if std::time::Instant::now() > deadline {

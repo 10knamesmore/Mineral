@@ -12,8 +12,10 @@ use pretty_assertions::assert_eq;
 
 use super::backends::RecordingChannel;
 use super::fixtures::{
-    core_with_channels, core_with_events, core_with_events_stats, core_with_persist, test_core,
+    config_and_downloads, core_with_channels, core_with_events, core_with_events_stats,
+    core_with_persist, test_core,
 };
+use crate::complete_playlist::CompletePlaylists;
 use crate::media_cache::MediaCache;
 use crate::player::PlayerCore;
 
@@ -329,7 +331,14 @@ async fn library_playlists_query_parks_until_complete() -> color_eyre::Result<()
         hub_tx.clone(),
         Some(sender),
     )?;
-    let _reload = pumps.start(core.clone(), hub_tx);
+    let (config, downloads) = config_and_downloads(&core)?;
+    let _reload = pumps.start(
+        core.clone(),
+        downloads,
+        CompletePlaylists::new(core.channels()),
+        config,
+        hub_tx,
+    );
     core.submit_my_playlists(SourceKind::NETEASE);
     // 测试 core 不跑 background loop,手动 tick 驱动事件消化。
     let deadline = std::time::Instant::now() + Duration::from_secs(5);

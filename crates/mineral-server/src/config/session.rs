@@ -9,12 +9,20 @@ use mineral_protocol::{BusValue, PlayCountAvailability, ServiceInfo};
 use mineral_script::ConfigOverrideOp;
 use parking_lot::Mutex;
 
-use crate::player::PlayerCore;
+use crate::StatsRecorder;
+use crate::download::DownloadManager;
+use crate::notify::Notifier;
 
 /// Daemon 配置底树、session 覆盖与已校验的有效配置。
 pub(crate) struct ConfigHost {
     /// 文件重载与脚本覆盖共用的配置状态。
     state: Mutex<HostState>,
+
+    notify: Notifier,
+
+    stats: StatsRecorder,
+
+    downloads: DownloadManager,
 }
 
 /// 配置宿主的内部状态；有效树与落型结果始终成对替换。
@@ -48,11 +56,19 @@ impl ConfigHost {
     /// 校验 daemon 底树并创建宿主；非法底树不能成为运行时配置。
     pub(crate) fn new(
         base: serde_json::Value,
-        script_available: bool,
+        notify: Notifier,
+        stats: StatsRecorder,
+        downloads: DownloadManager,
     ) -> Result<Self, mineral_config::ConfigWarning> {
         let config = crate::config::daemon_from_tree(&base)?;
+        let script_available = notify
+            .script_sender()
+            .is_some_and(|sender| sender.is_attached());
         let queue_transforms = available_transforms(&config, script_available);
         Ok(Self {
+            notify,
+            stats,
+            downloads,
             state: Mutex::new(HostState {
                 effective: base.clone(),
                 base,
@@ -136,18 +152,19 @@ fn segment_prefix_of(short: &str, long: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('.') || rest.starts_with('['))
 }
 
-impl PlayerCore {
+impl ConfigHost {
     /// 文件重载成功后替换底树，保留 session 覆盖，重配 daemon 策略。
     pub(crate) fn set_config_base(&self, tree: serde_json::Value) {
-        self.inner.stats.event(mineral_stats::StatsEvent::System(
+        self.stats.event(mineral_stats::StatsEvent::System(
             mineral_stats::SystemEvent::ConfigReload,
         ));
         let previous_info = self.service_info();
         let script_available = self
+            .notify
             .script_sender()
             .is_some_and(|sender| sender.is_attached());
         let result = {
-            let mut guard = self.inner.config_host.state.lock();
+            let mut guard = self.state.lock();
             let state = &mut *guard;
             recompute(&tree, &mut state.overlay).map(|(effective, config, evicted)| {
                 let changed = effective != state.effective;
@@ -165,10 +182,11 @@ impl PlayerCore {
     pub(crate) fn apply_config_overrides(&self, ops: Vec<ConfigOverrideOp>) {
         let previous_info = self.service_info();
         let script_available = self
+            .notify
             .script_sender()
             .is_some_and(|sender| sender.is_attached());
         let result = {
-            let mut guard = self.inner.config_host.state.lock();
+            let mut guard = self.state.lock();
             let state = &mut *guard;
             let mut touched = false;
             for ConfigOverrideOp { path, value } in ops {
@@ -178,7 +196,7 @@ impl PlayerCore {
                         .is_some()
                 }) {
                     mineral_log::warn!(target: "config", path, "队列变换须随 daemon.lua 的函数定义一起加载,拒绝覆盖描述表");
-                    self.notify()
+                    self.notify
                         .failure(mineral_protocol::FailureNotice::ConfigOverrideRejected { path });
                     continue;
                 }
@@ -217,11 +235,11 @@ impl PlayerCore {
 
     /// 当前 daemon 可执行的队列变换与统计采集策略，供请求与订阅重放使用。
     pub(crate) fn service_info(&self) -> ServiceInfo {
-        let guard = self.inner.config_host.state.lock();
+        let guard = self.state.lock();
         ServiceInfo {
             queue_transforms: guard.queue_transforms.clone(),
             play_counts: PlayCountAvailability {
-                enabled: self.inner.stats.play_counts_enabled(),
+                enabled: self.stats.play_counts_enabled(),
                 excluded_sources: guard.config.stats().exclude_sources().clone(),
             },
         }
@@ -242,10 +260,9 @@ impl PlayerCore {
         };
         self.report_evicted_overrides(&evicted);
         if changed {
-            self.inner
-                .stats
+            self.stats
                 .set_params(crate::params_from_config(config.stats()));
-            self.inner.downloads.set_config(
+            self.downloads.set_config(
                 *config.download().quality(),
                 *config.download().max_concurrent(),
             );
@@ -253,7 +270,7 @@ impl PlayerCore {
         }
         let info = self.service_info();
         if &info != previous_info {
-            self.notify().service_info_changed(info);
+            self.notify.service_info_changed(info);
         }
     }
 
@@ -266,7 +283,7 @@ impl PlayerCore {
                 error = mineral_log::chain(e.warning.as_ref()),
                 "daemon 配置覆盖无效,已撤销"
             );
-            self.notify()
+            self.notify
                 .failure(mineral_protocol::FailureNotice::ConfigOverrideRejected {
                     path: e.path.clone(),
                 });

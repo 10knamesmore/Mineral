@@ -72,9 +72,13 @@ impl Wire for SocketWire {
     }
 
     fn split(self: Box<Self>) -> (Box<dyn WireSink>, Box<dyn WireSource>) {
+        let max_frame_length = self.conn.codec().max_frame_length();
         let (sink, stream) = self.conn.split();
         (
-            Box::new(SocketSink { sink }),
+            Box::new(SocketSink {
+                sink,
+                max_frame_length,
+            }),
             Box::new(SocketSource { stream }),
         )
     }
@@ -84,15 +88,26 @@ impl Wire for SocketWire {
 struct SocketSink {
     /// framed 写半。
     sink: SplitSink<Framed<UnixStream>, bytes::Bytes>,
+
+    max_frame_length: usize,
 }
 
 #[async_trait]
 impl WireSink for SocketSink {
     async fn send(&mut self, batch: MessageBatch) -> Result<(), WireError> {
-        self.sink
-            .send(encode_batch(&batch)?)
-            .await
-            .map_err(send_wire_error)
+        let frame = encode_batch(&batch)?;
+        if frame.len() <= self.max_frame_length || batch.messages.len() == 1 {
+            return self.sink.send(frame).await.map_err(send_wire_error);
+        }
+        // 慢连接恢复时，多条已分片的更新可能被合并成超过帧上限的一批。
+        drop(frame);
+        for message in batch.messages {
+            self.sink
+                .send(encode_batch(&MessageBatch::one(message))?)
+                .await
+                .map_err(send_wire_error)?;
+        }
+        Ok(())
     }
 
     async fn close(&mut self) -> Result<(), WireError> {

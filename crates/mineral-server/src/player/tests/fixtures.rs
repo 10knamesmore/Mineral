@@ -18,13 +18,48 @@ use parking_lot::Mutex;
 use tokio::sync::Mutex as AsyncMutex;
 
 use super::backends::{RecordingChannel, test_playback_registry};
+use crate::complete_playlist::CompletePlaylists;
+use crate::config::{ConfigHost, DaemonConfig, ServerConfig, default_daemon_tree};
+use crate::download::{DownloadManager, DownloadRuntime};
+use crate::hook_bridge::HookGate;
 use crate::media_cache::MediaCache;
 use crate::player::{Inner, PlayerCore};
 use crate::state::State;
+use crate::tagging::TaggingQueue;
 
 /// 组装禁用持久化的 [`PlayerCore`]，由测试自行推进后台循环。
 pub(super) fn test_core() -> color_eyre::Result<PlayerCore> {
     core_with_persist(ServerStore::disabled())
+}
+
+pub(super) fn config_and_downloads(
+    core: &PlayerCore,
+) -> color_eyre::Result<(Arc<ConfigHost>, DownloadManager)> {
+    let cfg = ServerConfig::from_config(&DaemonConfig::defaults()?);
+    let downloads = DownloadManager::spawn(
+        DownloadRuntime {
+            music_dir: core.music_dir().map(Path::to_path_buf),
+            playlists: CompletePlaylists::new(core.channels()),
+            playback: core.playback().clone(),
+            hooks: HookGate::new(
+                core.script_sender(),
+                Duration::from_millis(*cfg.hook_timeout_ms()),
+            ),
+            tagging: core.tagging().clone(),
+            notify: core.notify().clone(),
+            stats: core.inner.stats.clone(),
+            speed_tick: Duration::from_millis(*cfg.timing().download_speed_tick_ms()),
+        },
+        *cfg.download().quality(),
+        *cfg.download().max_concurrent(),
+    );
+    let config = ConfigHost::new(
+        default_daemon_tree()?,
+        core.notify().clone(),
+        core.inner.stats.clone(),
+        downloads.clone(),
+    )?;
+    Ok((Arc::new(config), downloads))
 }
 
 /// 同 [`test_core`]，允许注入会话持久化测试用的 [`ServerStore`]。
@@ -282,27 +317,9 @@ pub(super) fn core_with_events_stats_playback(
             .collect::<Vec<SourceKind>>(),
     );
     // 测试不起打标 worker(关闭态 null-object)。
-    let tagging =
-        crate::tagging::TaggingQueue::spawn(/*enabled*/ false, &[], None, /*workers*/ 1);
+    let tagging = TaggingQueue::default();
     let notify = crate::notify::Notifier::new(events, script);
     let music_dir = music_dir.map(Path::to_path_buf);
-    let downloads = crate::download::DownloadManager::spawn(
-        crate::download::DownloadRuntime {
-            music_dir: music_dir.clone(),
-            channels: channels.clone(),
-            playback: playback.clone(),
-            hooks: crate::hook_bridge::HookGate::new(
-                notify.script_sender(),
-                Duration::from_millis(*cfg.hook_timeout_ms()),
-            ),
-            tagging: tagging.clone(),
-            notify: notify.clone(),
-            stats: stats.clone(),
-            speed_tick: Duration::from_millis(*cfg.timing().download_speed_tick_ms()),
-        },
-        *cfg.download().quality(),
-        *cfg.download().max_concurrent(),
-    );
     let inner = Arc::new(Inner {
         collection_publication: Mutex::new(()),
         state_changes: crate::state::StatePublisher::new().1,
@@ -313,15 +330,12 @@ pub(super) fn core_with_events_stats_playback(
         persist,
         media_cache: Arc::new(media_cache),
         music_dir,
-        downloads,
         tagging,
         // 多数测试无脚本;hook 拦截测试经 `core_with_script` 注入。
         notify,
         stats,
         props: crate::props::PropsWatch::default(),
         ui_state: Mutex::new(crate::props::TerminalStates::default()),
-        // 真实默认树:覆盖类测试要经它过落型校验,空树会把一切覆盖判坏。
-        config_host: crate::config::ConfigHost::new(crate::config::default_daemon_tree()?, false)?,
         state: Mutex::new(State::empty()),
         last_seen_finished_seq: AtomicU64::new(0),
         envelope_inflight: Mutex::new(rustc_hash::FxHashSet::default()),

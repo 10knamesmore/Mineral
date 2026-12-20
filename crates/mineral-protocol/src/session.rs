@@ -574,7 +574,8 @@ pub fn fragment_download_detail(
         index: 0,
         payload: UpdatePayload::DownloadsDetailHead { total },
     }));
-    for (chunk_index, chunk) in rows.chunks(DOWNLOAD_DETAIL_PART_ROWS).enumerate() {
+    let mut rows = rows.into_iter();
+    for chunk_index in 0..part_count {
         let index = u32::try_from(chunk_index.saturating_add(1)).unwrap_or(u32::MAX);
         let offset = u32::try_from(chunk_index.saturating_mul(DOWNLOAD_DETAIL_PART_ROWS))
             .unwrap_or(u32::MAX);
@@ -585,7 +586,7 @@ pub fn fragment_download_detail(
             index,
             payload: UpdatePayload::DownloadsDetailPart {
                 offset,
-                rows: chunk.to_vec(),
+                rows: rows.by_ref().take(DOWNLOAD_DETAIL_PART_ROWS).collect(),
             },
         }));
     }

@@ -1,8 +1,6 @@
 //! 领域状态发布器:daemon 侧一次构造、多订阅者共享的版本化快照源。
 //!
-//! 每个领域一条采样 / 通知链路,产物进 `watch`(只保留最新值)或 `broadcast`
-//! (增量包)。订阅会话各自转发,不按连接重建整份领域快照;没有订阅者时采样仍然
-//! 廉价(单次读 + 比较),但不会构造 per-connection 数据。
+//! 状态用 `watch` 保留最新值，事件经 `broadcast` 转发。每个会话按自己的进度读取。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,6 +14,7 @@ use mineral_task::Snapshot;
 use rustc_hash::FxHashMap;
 use tokio::sync::{broadcast, watch};
 
+use crate::download::DownloadManager;
 use crate::pcm_relay::PcmRelay;
 use crate::player::PlayerCore;
 
@@ -44,12 +43,6 @@ pub(crate) struct DomainPublishers {
     /// 下载摘要最新值。
     downloads_summary: watch::Receiver<Arc<DownloadSummary>>,
 
-    /// 下载明细完整快照最新值(新订阅者首帧)。
-    downloads_detail: watch::Receiver<Option<Arc<Vec<SongDownloadView>>>>,
-
-    /// 下载明细增量包。
-    downloads_delta: broadcast::Sender<Arc<DownloadDetailDelta>>,
-
     /// PCM 中继。
     pcm: PcmRelay,
 
@@ -73,16 +66,6 @@ impl DomainPublishers {
         self.downloads_summary.clone()
     }
 
-    /// 下载明细完整快照(新订阅首帧)。
-    pub(crate) fn downloads_detail(&self) -> watch::Receiver<Option<Arc<Vec<SongDownloadView>>>> {
-        self.downloads_detail.clone()
-    }
-
-    /// 订阅下载明细增量。
-    pub(crate) fn downloads_delta(&self) -> broadcast::Receiver<Arc<DownloadDetailDelta>> {
-        self.downloads_delta.subscribe()
-    }
-
     /// PCM 中继。
     pub(crate) fn pcm(&self) -> &PcmRelay {
         &self.pcm
@@ -97,23 +80,23 @@ impl DomainPublishers {
 /// 起全部领域发布链路。
 ///
 /// # Params:
-///   - `player`: 业务核心(读播放状态 / 任务 / 下载)
+///   - `player`: 播放状态和任务摘要
+///   - `downloads`: 下载摘要来源
 ///   - `events`: 事件 hub(已有生产者)
 ///   - `pcm`: PCM 中继
 pub(crate) fn spawn(
     player: &PlayerCore,
+    downloads: &DownloadManager,
     events: broadcast::Sender<Event>,
     pcm: PcmRelay,
 ) -> DomainPublishers {
     let playback = spawn_playback_publisher(player.audio().clone());
     let tasks = spawn_tasks_publisher(player.clone());
-    let (downloads_summary, downloads_detail, downloads_delta) = spawn_downloads_publishers(player);
+    let downloads_summary = spawn_downloads_summary(downloads);
     DomainPublishers {
         playback,
         tasks,
         downloads_summary,
-        downloads_detail,
-        downloads_delta,
         pcm,
         events,
     }
@@ -237,128 +220,84 @@ fn spawn_tasks_publisher(player: PlayerCore) -> watch::Receiver<Arc<Snapshot>> {
     rx
 }
 
-/// 下载订阅流集合:摘要 watch + 明细快照 watch + 明细增量广播。
-type DownloadStreams = (
-    watch::Receiver<Arc<DownloadSummary>>,
-    watch::Receiver<Option<Arc<Vec<SongDownloadView>>>>,
-    broadcast::Sender<Arc<DownloadDetailDelta>>,
-);
-
-/// 下载摘要变化才发布；明细使用管理任务已合并的快照生成增量包。
-fn spawn_downloads_publishers(player: &PlayerCore) -> DownloadStreams {
-    let snapshots = player.download_snapshots();
+/// 下载摘要变化才发布；明细订阅直接读取管理任务合并后的快照。
+fn spawn_downloads_summary(downloads: &DownloadManager) -> watch::Receiver<Arc<DownloadSummary>> {
+    let snapshots = downloads.snapshots();
     let (summary_tx, summary_rx) = watch::channel(Arc::new(snapshots.borrow().summary.clone()));
-    let (detail_tx, detail_rx) = watch::channel(None);
-    let (delta_tx, _delta_rx) =
-        broadcast::channel::<Arc<DownloadDetailDelta>>(/*capacity*/ 64);
-
-    {
-        let snapshots = snapshots.clone();
-        tokio::spawn(async move {
-            let mut tick =
-                tokio::time::interval(Duration::from_millis(DOWNLOADS_SUMMARY_SAMPLE_MS));
-            let mut last = DownloadSummary::default();
-            loop {
-                tick.tick().await;
-                let summary = snapshots.borrow().summary.clone();
-                if summary != last {
-                    last = summary.clone();
-                    let _ = summary_tx.send(Arc::new(summary));
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_millis(DOWNLOADS_SUMMARY_SAMPLE_MS));
+        loop {
+            tick.tick().await;
+            let current = snapshots.borrow();
+            summary_tx.send_if_modified(|last| {
+                if **last == current.summary {
+                    return false;
                 }
-            }
-        });
-    }
-    {
-        let delta_tx = delta_tx.clone();
-        tokio::spawn(async move {
-            let mut snapshots = snapshots;
-            let mut published = Arc::new(Vec::new());
-            let mut initialized = false;
-            loop {
-                if snapshots.changed().await.is_err() {
-                    return;
-                }
-                let rows = Arc::clone(&snapshots.borrow_and_update().rows);
-                let delta = diff_downloads(&published, &rows, initialized);
-                initialized = true;
-                published = Arc::clone(&rows);
-                if delta.order.is_some() || !delta.changes.is_empty() {
-                    let _ = detail_tx.send(Some(rows));
-                    let _ = delta_tx.send(Arc::new(delta));
-                }
-            }
-        });
-    }
-    (summary_rx, detail_rx, delta_tx)
+                *last = Arc::new(current.summary.clone());
+                true
+            });
+        }
+    });
+    summary_rx
 }
 
-/// 计算下载明细增量(静态字段变化走 Upsert,连续进度走 Progress,缺行走 Remove)。
-///
-/// # Params:
-///   - `previous`: 上次发布的完整列表
-///   - `current`: 本次权威列表
-///   - `initialized`: 是否已有基线(首帧不发增量,由完整快照承担)
-fn diff_downloads(
+/// 仅在顺序改变时按 ID 重新定位，连续进度直接比较相邻快照的同一行。
+pub(crate) fn diff_downloads(
     previous: &[SongDownloadView],
     current: &[SongDownloadView],
-    initialized: bool,
 ) -> DownloadDetailDelta {
-    let current_order = current.iter().map(|row| row.id.clone()).collect::<Vec<_>>();
-    let previous_order = previous
-        .iter()
-        .map(|row| row.id.clone())
-        .collect::<Vec<_>>();
-    let order = (initialized && previous_order != current_order).then(|| current_order.clone());
-    if !initialized {
-        return DownloadDetailDelta {
-            order: Some(current_order),
-            changes: Vec::new(),
-        };
-    }
-    let previous_by_id = previous
-        .iter()
-        .map(|row| (row.id.clone(), row))
-        .collect::<FxHashMap<_, _>>();
-    let current_ids = current_order
-        .iter()
-        .cloned()
-        .collect::<rustc_hash::FxHashSet<_>>();
     let mut changes = Vec::new();
-    for row in current {
-        match previous_by_id.get(&row.id) {
-            None => changes.push(DownloadDetailUpdate::Upsert(Box::new(row.clone()))),
-            Some(old) => {
-                let static_changed = old.song.id != row.song.id
-                    || old.origin != row.origin
-                    || old.quality != row.quality;
-                if static_changed {
-                    changes.push(DownloadDetailUpdate::Upsert(Box::new(row.clone())));
-                    continue;
-                }
-                let dynamic_changed = old.status != row.status
-                    || old.bytes_done != row.bytes_done
-                    || old.bytes_total != row.bytes_total
-                    || old.speed_bps != row.speed_bps
-                    || old.failure != row.failure;
-                if dynamic_changed {
-                    changes.push(DownloadDetailUpdate::Progress {
-                        id: row.id.clone(),
-                        status: row.status,
-                        bytes_done: row.bytes_done,
-                        bytes_total: row.bytes_total,
-                        speed_bps: row.speed_bps,
-                        failure: row.failure,
-                    });
-                }
+    let mut order = None;
+    if previous
+        .iter()
+        .map(|row| &row.id)
+        .eq(current.iter().map(|row| &row.id))
+    {
+        for (old, row) in previous.iter().zip(current) {
+            if let Some(change) = row_change(old, row) {
+                changes.push(change);
             }
         }
-    }
-    for old in previous {
-        if !current_ids.contains(&old.id) {
-            changes.push(DownloadDetailUpdate::Remove(old.id.clone()));
+    } else {
+        order = Some(current.iter().map(|row| row.id.clone()).collect());
+        let mut remaining = previous
+            .iter()
+            .map(|row| (&row.id, row))
+            .collect::<FxHashMap<_, _>>();
+        for row in current {
+            match remaining.remove(&row.id) {
+                Some(old) => changes.extend(row_change(old, row)),
+                None => changes.push(DownloadDetailUpdate::Upsert(Box::new(row.clone()))),
+            }
         }
+        changes.extend(
+            remaining
+                .into_keys()
+                .cloned()
+                .map(DownloadDetailUpdate::Remove),
+        );
     }
     DownloadDetailDelta { order, changes }
+}
+
+fn row_change(old: &SongDownloadView, row: &SongDownloadView) -> Option<DownloadDetailUpdate> {
+    // 歌曲和来源在入队时固定，实际音质可以由 hook 改写。
+    if old.quality != row.quality {
+        return Some(DownloadDetailUpdate::Upsert(Box::new(row.clone())));
+    }
+    (old.status != row.status
+        || old.bytes_done != row.bytes_done
+        || old.bytes_total != row.bytes_total
+        || old.speed_bps != row.speed_bps
+        || old.failure != row.failure)
+        .then(|| DownloadDetailUpdate::Progress {
+            id: row.id.clone(),
+            status: row.status,
+            bytes_done: row.bytes_done,
+            bytes_total: row.bytes_total,
+            speed_bps: row.speed_bps,
+            failure: row.failure,
+        })
 }
 
 #[cfg(test)]
@@ -411,19 +350,15 @@ mod tests {
         }
     }
 
-    /// 首帧只给顺序;连续进度只发轻字段;新增走 Upsert;缺行走 Remove。
+    /// 连续进度只发轻字段;新增走 Upsert;缺行走 Remove。
     #[test]
     fn diff_separates_static_and_progress() {
         let first = vec![row("a", DownloadStatus::Downloading, 10)];
-        let initial = diff_downloads(&[], &first, /*initialized*/ false);
-        assert!(initial.order.is_some());
-        assert!(initial.changes.is_empty(), "首帧由完整快照承担行内容");
-
         let mut progressed = first.clone();
         if let Some(item) = progressed.first_mut() {
             item.bytes_done = 20;
         }
-        let delta = diff_downloads(&first, &progressed, /*initialized*/ true);
+        let delta = diff_downloads(&first, &progressed);
         assert!(delta.order.is_none(), "顺序未变不该重发");
         assert!(
             matches!(
@@ -436,7 +371,7 @@ mod tests {
 
         let mut with_new = progressed.clone();
         with_new.insert(0, row("b", DownloadStatus::Queued, 0));
-        let delta = diff_downloads(&progressed, &with_new, /*initialized*/ true);
+        let delta = diff_downloads(&progressed, &with_new);
         assert!(delta.order.is_some(), "顺序变化应显式下发");
         assert!(
             delta
@@ -447,7 +382,7 @@ mod tests {
             delta.changes
         );
 
-        let delta = diff_downloads(&with_new, &progressed, /*initialized*/ true);
+        let delta = diff_downloads(&with_new, &progressed);
         assert!(
             delta
                 .changes

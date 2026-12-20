@@ -8,7 +8,7 @@ use color_eyre::eyre::eyre;
 use lofty::file::TaggedFileExt as _;
 use lofty::tag::Accessor as _;
 use mineral_channel_core::{ChannelCaps, MusicChannel, Result as ChannelResult};
-use mineral_model::{AlbumRef, ArtistRef, BitRate, CachePolicy, Lyrics, Song, SongId, SourceKind};
+use mineral_model::{AlbumRef, ArtistRef, CachePolicy, Lyrics, Song, SongId, SourceKind};
 use mineral_test::mock::{CannedChannel, serve_once};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
@@ -73,11 +73,7 @@ async fn enqueue_tags_file_end_to_end() -> color_eyre::Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("tone.mp3");
     tokio::fs::write(&path, include_bytes!("fixtures/tone.mp3")).await?;
-    queue.enqueue(
-        song("186016", Some(cover_url)),
-        path.clone(),
-        BitRate::Lossless,
-    );
+    drop(queue.enqueue(song("186016", Some(cover_url)), path.clone()));
     wait_until(|| file_has_title(&path), Duration::from_secs(10)).await;
     // 读回标题与封面(罐头专辑 / 歌词为 None,对应字段缺省)。
     let mut f = std::fs::File::open(&path)?;
@@ -140,17 +136,9 @@ async fn enqueue_dedups_inflight() -> color_eyre::Result<()> {
     tokio::fs::write(&path, include_bytes!("fixtures/tone.mp3")).await?;
     tokio::fs::write(&next_path, include_bytes!("fixtures/tone.mp3")).await?;
     for _ in 0..3 {
-        queue.enqueue(
-            song("186016", /*cover*/ None),
-            path.clone(),
-            BitRate::Lossless,
-        );
+        drop(queue.enqueue(song("186016", /*cover*/ None), path.clone()));
     }
-    queue.enqueue(
-        song("186017", /*cover*/ None),
-        next_path.clone(),
-        BitRate::Lossless,
-    );
+    drop(queue.enqueue(song("186017", /*cover*/ None), next_path.clone()));
     // 单线程运行时：调度任务接收上述请求后，停在未放行的歌词请求上。
     let (id, finish) = timeout(Duration::from_secs(10), received.recv())
         .await?
@@ -167,11 +155,7 @@ async fn enqueue_dedups_inflight() -> color_eyre::Result<()> {
 
     // 下一首开始意味着前一首已完成；恢复无 tag 文件后重投，验证再次写回。
     tokio::fs::write(&path, include_bytes!("fixtures/tone.mp3")).await?;
-    queue.enqueue(
-        song("186016", /*cover*/ None),
-        path.clone(),
-        BitRate::Lossless,
-    );
+    drop(queue.enqueue(song("186016", /*cover*/ None), path.clone()));
     drop(queue);
     assert!(finish.send(()).is_ok());
 
@@ -204,11 +188,7 @@ async fn disabled_queue_is_noop() -> color_eyre::Result<()> {
     let path = dir.path().join("tone.mp3");
     let bytes = include_bytes!("fixtures/tone.mp3");
     tokio::fs::write(&path, bytes).await?;
-    queue.enqueue(
-        song("186016", /*cover*/ None),
-        path.clone(),
-        BitRate::Lossless,
-    );
+    drop(queue.enqueue(song("186016", /*cover*/ None), path.clone()));
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(tokio::fs::read(&path).await?, bytes, "关闭时文件不应被改写");
     Ok(())
@@ -229,16 +209,8 @@ async fn failure_does_not_poison_queue() -> color_eyre::Result<()> {
     tokio::fs::write(&garbage, b"NOT-AUDIO").await?;
     let good = dir.path().join("tone.mp3");
     tokio::fs::write(&good, include_bytes!("fixtures/tone.mp3")).await?;
-    queue.enqueue(
-        song("186016", /*cover*/ None),
-        garbage.clone(),
-        BitRate::Lossless,
-    );
-    queue.enqueue(
-        song("186017", /*cover*/ None),
-        good.clone(),
-        BitRate::Lossless,
-    );
+    drop(queue.enqueue(song("186016", /*cover*/ None), garbage.clone()));
+    drop(queue.enqueue(song("186017", /*cover*/ None), good.clone()));
     wait_until(|| file_has_title(&good), Duration::from_secs(10)).await;
     assert_eq!(
         tokio::fs::read(&garbage).await?,

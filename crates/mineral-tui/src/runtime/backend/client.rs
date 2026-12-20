@@ -145,8 +145,12 @@ impl Backend for ClientBackend {
             .read_downloads_summary(mineral_protocol::DownloadSummary::clone)
     }
 
-    fn downloads_detail(&self) -> Option<DownloadsDetailMirror> {
-        self.client.mirror().downloads_detail_snapshot()
+    fn with_downloads_detail(&self, f: &mut dyn FnMut(&DownloadsDetailMirror)) {
+        self.client.mirror().read_downloads_detail(|detail| {
+            if let Some(detail) = detail {
+                f(detail);
+            }
+        });
     }
 
     fn subscribe(&self, topic: SubscriptionTopic) -> Result<SubscriptionId, SubmitError> {

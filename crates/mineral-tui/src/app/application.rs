@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use mineral_client::connection::Bootstrap;
+use mineral_common::revision::Revision;
 use ratatui::layout::Position;
 use rustc_hash::FxHashMap;
 
@@ -90,6 +91,8 @@ pub struct App {
 
     /// Downloads 明细订阅是否处于打开状态(浮层生命周期驱动)。
     pub(super) downloads_subscribed: bool,
+
+    pub(super) downloads_revision: Option<Revision>,
 
     /// Server client:所有「调命令 / 读镜像 / 取事件」都走它。
     /// 实现是 [`crate::runtime::backend::ClientBackend`](经 [`Backend`] 抽象);
@@ -201,6 +204,7 @@ impl App {
             last_tick: Instant::now(),
             completions,
             downloads_subscribed: false,
+            downloads_revision: None,
             client,
             notifications,
             download_notifier: DownloadNotifier::new(),

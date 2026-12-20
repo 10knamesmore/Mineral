@@ -15,7 +15,6 @@ use mineral_task::{ChannelFetchKind, Priority, Scheduler, Snapshot, TaskKind};
 use parking_lot::Mutex;
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
-use crate::download;
 use crate::media_cache::MediaCache;
 use crate::state::State;
 
@@ -52,10 +51,7 @@ pub(crate) struct Inner {
     /// 永久下载导出根目录；播放与幂等检查按歌曲元数据派生路径。
     pub(super) music_dir: Option<std::path::PathBuf>,
 
-    /// Session-only Song download lifecycle owner。
-    pub(crate) downloads: download::DownloadManager,
-
-    /// 打标队列投递端:下载 / 缓存落盘后投一曲(开关关闭为 null-object,见 [`crate::tagging`])。
+    /// 播放 capture 入库前使用的打标队列。
     pub(super) tagging: crate::tagging::TaggingQueue,
 
     /// 事件通知双路出口(event hub + 脚本线程)。
@@ -71,9 +67,6 @@ pub(crate) struct Inner {
     /// check_props 每 tick 采样灌 `terminal` 属性,last-wins 裁决见
     /// [`TerminalStates`](crate::props::TerminalStates))。
     pub(crate) ui_state: Mutex<crate::props::TerminalStates>,
-
-    /// Daemon 私有配置宿主(文件底树与 session 覆盖),不传给客户端。
-    pub(crate) config_host: crate::config::ConfigHost,
 
     /// 播放上下文(队列/当前歌/歌词/预拉状态)。
     pub(crate) state: Mutex<State>,
@@ -194,7 +187,7 @@ impl PlayerCore {
         self.inner.music_dir.as_deref()
     }
 
-    /// 打标队列投递端(下载 / 缓存落盘后投一曲;开关关闭为 null-object)。
+    /// 播放 capture 的打标队列。
     pub(crate) fn tagging(&self) -> &crate::tagging::TaggingQueue {
         &self.inner.tagging
     }

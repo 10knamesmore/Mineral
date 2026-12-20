@@ -2,9 +2,7 @@
 //!
 //! 只依赖 lofty,不发起网络请求、不关心字段来源。写盘协议是「同目录临时副本 +
 //! rename 原子替换」:lofty 各格式的 save 全是原地 splice + `truncate(0)` 重写,
-//! 中途崩溃会损坏文件;且缓存文件落盘时可能正被解码器持有 fd 读取,前置 ID3v2
-//! 的全文件移位会让读者拿到错位字节。副本 + rename 后旧读者继续持有旧 inode
-//! 读到 EOF,新路径指向打好 tag 的文件。
+//! 失败时保留原始媒体，调用方仍可将其导出或放入缓存。
 
 use std::io::Seek as _;
 use std::path::Path;
@@ -85,11 +83,11 @@ pub(crate) enum WriteOutcome {
 
 /// 把 `tags` 写进 `path` 指向的音频文件(同目录副本 + rename 原子替换)。
 ///
-/// 任何结局都保证:失败 / 跳过时原文件字节不变、无残留副本。本函数是阻塞 I/O
+/// 失败或跳过时原文件字节不变。本函数是阻塞 I/O
 /// (整文件 copy + lofty 全量重写),async 调用方应下沉 `spawn_blocking`。
 ///
 /// # Params:
-///   - `path`: 目标音频文件
+///   - `path`: 提交前独占的下载或 capture 临时文件
 ///   - `tags`: 要写的 tag 集合
 ///
 /// # Return:

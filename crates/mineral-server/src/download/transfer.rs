@@ -193,7 +193,11 @@ pub(crate) async fn download_song(
     reporter: TransferReporter,
     speed_tick: Duration,
 ) -> Result<DownloadOutcome, Error> {
-    let DownloadEnv { music_dir, hooks } = *env;
+    let DownloadEnv {
+        music_dir,
+        hooks,
+        tagging,
+    } = *env;
     if crate::resolve::probe_export(music_dir, song, quality).is_some() {
         mineral_log::debug!(target: "download", song_id = song.id.as_str(), "已下载,跳过");
         return Ok(DownloadOutcome::Skipped {
@@ -292,6 +296,8 @@ pub(crate) async fn download_song(
         return Err(error);
     }
     reporter(TransferUpdate::Finalizing);
+    // 只修改本次尝试独占的文件。之后用 hard_link 提交，保留同时出现的目标文件。
+    let _ = tagging.enqueue(song.clone(), part.clone()).await;
     if let Err(error) = ensure_not_cancelled(attempt.cancellation) {
         remove_owned_partial(&part).await;
         return Err(error);
@@ -417,6 +423,7 @@ mod tests {
 
     use super::{DownloadAttempt, DownloadEnv, DownloadOutcome, download_song};
     use crate::media_cache::MediaCache;
+    use crate::tagging::TaggingQueue;
 
     /// 一首带专辑的测试歌曲。
     fn song() -> Song {
@@ -481,6 +488,7 @@ mod tests {
             &DownloadEnv {
                 music_dir: &music_dir,
                 hooks: &crate::hook_bridge::HookGate::disabled(),
+                tagging: &TaggingQueue::default(),
             },
             &s,
             BitRate::Lossless,
@@ -548,6 +556,7 @@ mod tests {
             &DownloadEnv {
                 music_dir: &music_dir,
                 hooks: &gate,
+                tagging: &TaggingQueue::default(),
             },
             &song(),
             BitRate::Lossless,
@@ -588,6 +597,7 @@ mod tests {
             &DownloadEnv {
                 music_dir: &music_dir,
                 hooks: &gate,
+                tagging: &TaggingQueue::default(),
             },
             &song(),
             BitRate::Lossless,

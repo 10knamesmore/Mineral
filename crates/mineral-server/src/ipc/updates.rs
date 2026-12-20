@@ -1,18 +1,20 @@
 //! 按订阅转发领域状态与事件，维护版本、分片和重同步快照。
 //!
 //! 每个订阅消费共享发布器的 watch 或 broadcast，按自己的版本发送增量。
-//! 事件积压后补发可重放快照；下载明细积压后重新发送完整列表。
+//! 事件积压后补发可重放快照；下载明细按本订阅上次发送的内容计算变化。
 
 use std::sync::Arc;
 
 use mineral_common::revision::Revision;
 use mineral_protocol::{
-    DownloadDetailDelta, PlayerVersions, SessionMessage, SubscriptionId, UpdateEnvelope,
-    UpdatePayload, fragment_download_detail, fragment_player_update,
+    DOWNLOAD_DETAIL_PART_ROWS, PlayerVersions, SessionMessage, SongDownloadView, SubscriptionId,
+    UpdateEnvelope, UpdatePayload, fragment_download_detail, fragment_player_update,
 };
 use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 
 use crate::client::ClientHandle;
+use crate::download::DownloadSnapshot;
+use crate::publisher::diff_downloads;
 
 /// 播放订阅泵:订阅即发一帧(版本门控),之后按领域变更推增量。
 pub(super) async fn pump_player(
@@ -114,70 +116,53 @@ pub(super) async fn pump_downloads_summary(
     .await;
 }
 
-/// 下载明细泵:先发完整快照,再转发增量;Lagged / Resync 时重发快照。
+/// watch 可合并多次变化。每次以上一份已入本连接发送队列的列表为基线。
 pub(super) async fn pump_downloads_detail(
-    mut snapshot: watch::Receiver<Option<Arc<Vec<mineral_protocol::SongDownloadView>>>>,
-    mut deltas: broadcast::Receiver<Arc<DownloadDetailDelta>>,
+    mut snapshots: watch::Receiver<DownloadSnapshot>,
     id: SubscriptionId,
     resync: Arc<Notify>,
     out: mpsc::Sender<SessionMessage>,
 ) {
     let mut version = Revision::default();
+    let mut previous: Option<Arc<Vec<SongDownloadView>>> = None;
     loop {
-        let rows = snapshot
-            .borrow_and_update()
+        let rows = Arc::clone(&snapshots.borrow_and_update().rows);
+        // 大歌单入队时直接走快照分片，避免单个增量携带整张歌单。
+        let delta = previous
             .as_ref()
-            .map_or_else(Vec::new, |rows| rows.as_ref().clone());
-        version = version.next();
-        for message in fragment_download_detail(id, version, rows) {
-            if out.send(message).await.is_err() {
-                return;
+            .filter(|old| old.len().abs_diff(rows.len()) <= DOWNLOAD_DETAIL_PART_ROWS)
+            .map(|old| diff_downloads(old, &rows))
+            .filter(|delta| delta.changes.len() <= DOWNLOAD_DETAIL_PART_ROWS);
+        if let Some(delta) = delta {
+            if delta.order.is_some() || !delta.changes.is_empty() {
+                version = version.next();
+                let message = SessionMessage::Update(UpdateEnvelope {
+                    subscription: id,
+                    version,
+                    parts: 1,
+                    index: 0,
+                    payload: UpdatePayload::DownloadsDetailDelta(delta),
+                });
+                if out.send(message).await.is_err() {
+                    return;
+                }
+            }
+        } else {
+            version = version.next();
+            for message in fragment_download_detail(id, version, rows.as_ref().clone()) {
+                if out.send(message).await.is_err() {
+                    return;
+                }
             }
         }
-        let reason = tokio::select! {
-            result = deltas.recv() => match result {
-                Ok(delta) => {
-                    version = version.next();
-                    let message = SessionMessage::Update(UpdateEnvelope {
-                        subscription: id,
-                        version,
-                        parts: 1,
-                        index: 0,
-                        payload: UpdatePayload::DownloadsDetailDelta(delta.as_ref().clone()),
-                    });
-                    if out.send(message).await.is_err() {
-                        return;
-                    }
-                    None
-                }
-                Err(broadcast::error::RecvError::Lagged(_skipped)) => Some(ResyncSource::Daemon),
-                Err(broadcast::error::RecvError::Closed) => return,
+        previous = Some(rows);
+        tokio::select! {
+            changed = snapshots.changed() => if changed.is_err() {
+                return;
             },
-            changed = snapshot.changed() => {
-                if changed.is_err() { return; }
-                Some(ResyncSource::Daemon)
-            }
-            () = resync.notified() => Some(ResyncSource::Client),
-        };
-        if let Some(source) = reason {
-            // 仅 client 请求重同步时重置版本基线(它同步清空了已应用版本);
-            // daemon 侧重建快照继续递增,client 以非增量载荷直接采纳。
-            if matches!(source, ResyncSource::Client) {
-                version = Revision::default();
-            }
-            continue;
+            () = resync.notified() => previous = None,
         }
     }
-}
-
-/// 下载明细泵重发完整快照的触发方。
-#[derive(Clone, Copy)]
-enum ResyncSource {
-    /// client 显式请求(版本基线由 client 同步重置)。
-    Client,
-
-    /// daemon 侧增量积压 / 快照重建(版本继续递增)。
-    Daemon,
 }
 
 /// PCM 订阅泵:把中继切好的块转发到会话出口(有界)。
