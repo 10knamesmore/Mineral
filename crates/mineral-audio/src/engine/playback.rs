@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mineral_common::revision::Revision;
+use mineral_model::{AudioBackend, AudioSnapshot, Bps};
 use mineral_playback::{BufferedPrefix, OpenedMedia};
 use parking_lot::Mutex;
 
@@ -12,8 +13,7 @@ use super::output::Output;
 use super::render::{Decoding, SharedPlayback, Track, TrackSlot};
 use super::worker;
 use crate::command::{AudioCommand, SeekRequest};
-use crate::snapshot::{AudioBackend, AudioSnapshot};
-use crate::{Bps, Error, Result};
+use crate::{Error, Result};
 
 pub(crate) fn pct_to_gain(percent: u8) -> f32 {
     let ratio = f32::from(percent.min(100)) / 100.0;

@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use mineral_client::Client;
 use mineral_client::operation::{Outcome, Pending, SubmitError, UnknownReason};
-use mineral_client::state::{DownloadsDetailMirror, PlaybackMirror, PlayerMirror};
-use mineral_model::{RefreshScope, Song, SongId};
+use mineral_client::state::{DownloadsDetailMirror, PcmBatch, PlaybackMirror, PlayerMirror};
+use mineral_model::{AudioSnapshot, OutputTarget, RefreshScope, Song, SongId};
 use mineral_protocol::{
     AdvanceSubscription, DownloadId, DownloadTarget, Event, QueueContextWire, QueueOp, Request,
     SubscriptionId, SubscriptionTopic,
@@ -104,7 +104,7 @@ impl Backend for ClientBackend {
         self.spawn_pending(self.client.audio_outputs(), Completion::AudioOutputs);
     }
 
-    fn set_audio_output(&self, target: mineral_audio::OutputTarget) {
+    fn set_audio_output(&self, target: OutputTarget) {
         self.spawn_pending(
             self.client.set_audio_output(target),
             Completion::AudioOutputSelected,
@@ -131,8 +131,10 @@ impl Backend for ClientBackend {
         self.client.mirror().read_player(|player| f(player));
     }
 
-    fn with_playback(&self, f: &mut dyn FnMut(&PlaybackMirror)) {
-        self.client.mirror().read_playback(|playback| f(playback));
+    fn display_snapshot(&self) -> AudioSnapshot {
+        self.client
+            .mirror()
+            .read_playback(PlaybackMirror::display_snapshot)
     }
 
     fn tasks(&self) -> Option<Snapshot> {
@@ -165,16 +167,8 @@ impl Backend for ClientBackend {
         self.client.advance(request)
     }
 
-    fn drain_pcm(&self) -> Vec<f32> {
+    fn drain_pcm(&self) -> PcmBatch {
         self.client.drain_pcm()
-    }
-
-    fn pcm_sample_rate(&self) -> Option<u32> {
-        self.client.mirror().pcm_sample_rate()
-    }
-
-    fn take_pcm_discontinuity(&self) -> bool {
-        self.client.mirror().take_pcm_discontinuity()
     }
 
     fn pause(&self) {

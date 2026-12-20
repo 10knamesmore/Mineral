@@ -1,5 +1,7 @@
 //! 把应用模型投影为各浮层需要的数据。
 
+use mineral_model::AudioOutput;
+
 use crate::components::frame::FrameEnv;
 use crate::components::popup::{DownloadInput, OverlayEnv, QueueInput, dock_full_rect};
 use crate::render::theme::Theme;
@@ -57,7 +59,7 @@ pub(crate) struct OverlayInputs<'a> {
     pub(crate) downloads: DownloadInput<'a>,
 
     /// 当前音频输出。
-    pub(crate) output: Option<&'a mineral_audio::AudioOutput>,
+    pub(crate) output: Option<&'a AudioOutput>,
 
     /// 当前行为配置。
     pub(crate) behavior: &'a crate::config::BehaviorConfig,

@@ -7,6 +7,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
+use mineral_model::{AudioSnapshot, OutputDevice, OutputTarget};
 use mineral_playback::OpenedMedia;
 use parking_lot::Mutex;
 use ringbuf::traits::{Consumer, Split};
@@ -15,7 +16,6 @@ use tokio::sync::Notify;
 
 use crate::command::{AudioCommand, SeekRequest};
 use crate::engine;
-use crate::snapshot::AudioSnapshot;
 use crate::tap::TapWriter;
 use crate::{Error, Result};
 
@@ -228,7 +228,7 @@ impl AudioHandle {
     }
 
     /// Enumerates output devices on the audio engine's host.
-    pub async fn output_devices(&self) -> Result<Vec<crate::OutputDevice>> {
+    pub async fn output_devices(&self) -> Result<Vec<OutputDevice>> {
         let (reply, result) = tokio::sync::oneshot::channel();
         self.inner
             .cmd_tx
@@ -244,7 +244,7 @@ impl AudioHandle {
     ///
     /// # Params:
     ///   - `target`: System default routing or a stable CPAL device identifier.
-    pub async fn select_output(&self, target: crate::OutputTarget) -> Result<()> {
+    pub async fn select_output(&self, target: OutputTarget) -> Result<()> {
         let (reply, result) = tokio::sync::oneshot::channel();
         self.inner
             .cmd_tx
@@ -286,10 +286,9 @@ mod tests {
     use mineral_playback::OpenedMedia;
     use tokio_util::sync::CancellationToken;
 
-    use crate::handle::AudioMode;
-    use crate::snapshot::AudioBackend;
+    use mineral_model::AudioBackend;
 
-    use super::{AudioHandle, EngineParams};
+    use super::{AudioHandle, AudioMode, EngineParams};
 
     /// Creates deterministic already-opened media for null-mode command tests.
     fn test_media() -> OpenedMedia {

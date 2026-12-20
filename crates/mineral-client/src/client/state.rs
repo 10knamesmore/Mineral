@@ -3,11 +3,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use mineral_audio::AudioSnapshot;
+use mineral_model::AudioSnapshot;
 use mineral_task::Snapshot;
 
 use super::Client;
-use crate::state::PlayerMirror;
+use crate::state::{PcmBatch, PlayerMirror};
 
 impl Client {
     /// 等待播放镜像就绪(首个 Player 快照到达;断连立即返回)。
@@ -48,9 +48,9 @@ impl Client {
         self.mirror().tasks_snapshot()
     }
 
-    /// 取走 PCM 近期窗口样本。
+    /// 一次取走 PCM 近期窗口、对应的采样率和断续标记。
     #[must_use]
-    pub fn drain_pcm(&self) -> Vec<f32> {
+    pub fn drain_pcm(&self) -> PcmBatch {
         self.mirror().drain_pcm()
     }
 }

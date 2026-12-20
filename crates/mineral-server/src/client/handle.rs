@@ -2,9 +2,12 @@
 
 use std::sync::Arc;
 
+use mineral_audio::Error as AudioError;
 use mineral_channel_core::ChannelCaps;
 use mineral_common::revision::Revision;
-use mineral_model::{RefreshScope, SearchKind, Song, SongId, SourceKind};
+use mineral_model::{
+    OutputDevice, OutputTarget, RefreshScope, SearchKind, Song, SongId, SourceKind,
+};
 use mineral_protocol::{
     Event, PlayMode, PlayQueueError, PlayerSync, PlayerVersions, QueueContextWire,
     QueueEditOutcome, QueueOp, SongStatsWire,
@@ -38,17 +41,12 @@ impl ClientHandle {
     }
 
     /// Queries devices on the dedicated audio thread.
-    pub(crate) async fn audio_outputs(
-        &self,
-    ) -> Result<Vec<mineral_audio::OutputDevice>, mineral_audio::Error> {
+    pub(crate) async fn audio_outputs(&self) -> Result<Vec<OutputDevice>, AudioError> {
         self.player.audio().output_devices().await
     }
 
     /// Applies the requested route and awaits successful stream creation.
-    pub(crate) async fn set_audio_output(
-        &self,
-        target: mineral_audio::OutputTarget,
-    ) -> Result<(), mineral_audio::Error> {
+    pub(crate) async fn set_audio_output(&self, target: OutputTarget) -> Result<(), AudioError> {
         self.player.audio().select_output(target).await
     }
 

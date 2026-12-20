@@ -8,7 +8,7 @@ use crate::persistence::ServerStore;
 use mineral_audio::AudioHandle;
 use mineral_channel_core::MusicChannel;
 use mineral_common::revision::Revision;
-use mineral_model::{BitRate, SourceKind};
+use mineral_model::{AudioSnapshot, BitRate, SourceKind};
 use mineral_playback::PlaybackRegistry;
 use mineral_protocol::{PlayerSync, PlayerVersions};
 use mineral_task::{ChannelFetchKind, Priority, Scheduler, Snapshot, TaskKind};
@@ -258,7 +258,7 @@ impl PlayerCore {
     }
 
     /// 底层 audio handle 的播放状态快照(gapless 编排读 finished_seq / playing / 下完标记)。
-    pub(crate) fn audio_snapshot(&self) -> mineral_audio::AudioSnapshot {
+    pub(crate) fn audio_snapshot(&self) -> AudioSnapshot {
         self.inner.audio.snapshot()
     }
 

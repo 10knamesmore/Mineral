@@ -10,8 +10,7 @@ use mineral_common::revision::Revision;
 use std::collections::VecDeque;
 use std::time::Instant;
 
-use mineral_audio::AudioSnapshot;
-use mineral_model::RefreshScope;
+use mineral_model::{AudioSnapshot, RefreshScope};
 use mineral_protocol::{
     DownloadDetailUpdate, DownloadId, DownloadStatus, DownloadSummary, Event, PlayCursor, PlayMode,
     PlaybackOrigin, PlayerSync, PlayerVersions, SongDownloadView, SubscriptionId,
@@ -21,7 +20,7 @@ use mineral_task::Snapshot;
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 
-use super::pcm::PcmWindow;
+use super::pcm::{PcmBatch, PcmWindow};
 
 /// 订阅更新在镜像上的应用结论。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,13 +144,22 @@ impl PlaybackMirror {
         &self.anchor
     }
 
+    /// 按本地单调时钟外推位置，其他字段取自同一播放锚点。
+    #[must_use]
+    pub fn display_snapshot(&self) -> AudioSnapshot {
+        AudioSnapshot {
+            position_ms: self.position_ms(Instant::now()),
+            ..self.anchor.clone()
+        }
+    }
+
     /// 展示用播放位置:连续播放时外推，暂停、缓冲或停止时冻结在锚点值。
     ///
     /// # Params:
     ///   - `now`: 当前本地单调时刻
     #[must_use]
     pub fn position_ms(&self, now: Instant) -> u64 {
-        if !self.anchor.playing || self.anchor.buffering {
+        if !self.anchor.position_advances() {
             return self.anchor.position_ms;
         }
         let elapsed_ms = now.saturating_duration_since(self.received_at).as_millis();
@@ -445,22 +453,10 @@ impl Mirror {
         );
     }
 
-    /// 取走 PCM 近期窗口；断续标记须另行调用 [`Self::take_pcm_discontinuity`] 消费。
+    /// 一次取走 PCM 近期窗口、对应的采样率和断续标记。
     #[must_use]
-    pub fn drain_pcm(&self) -> Vec<f32> {
+    pub fn drain_pcm(&self) -> PcmBatch {
         self.state.write().pcm.drain()
-    }
-
-    /// Sample rate of the rendered PCM window.
-    #[must_use]
-    pub fn pcm_sample_rate(&self) -> Option<u32> {
-        self.state.read().pcm.sample_rate()
-    }
-
-    /// 是否有待处理的 PCM 断续 / 换代(取后清除)。
-    #[must_use]
-    pub fn take_pcm_discontinuity(&self) -> bool {
-        self.state.write().pcm.take_discontinuity()
     }
 
     /// 请求重同步后清空该订阅的版本基线:下一次完整快照重新建立基准。
@@ -612,7 +608,7 @@ impl Mirror {
                     }
                 }
             }
-            UpdatePayload::Pcm(chunk) => state.pcm.push(&chunk),
+            UpdatePayload::Pcm(chunk) => state.pcm.push(chunk),
             UpdatePayload::Event(event) => {
                 if let Event::ServiceInfoChanged { info } = event.as_ref() {
                     state.service_info = Some(info.clone());

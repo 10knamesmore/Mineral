@@ -1,9 +1,8 @@
 //! 端到端 codec 测试:在 in-memory `DuplexStream` 上 framed → send → recv → 反序列化。
 
 use color_eyre::eyre::eyre;
-use mineral_audio::AudioSnapshot;
 use mineral_common::revision::Revision;
-use mineral_model::{BitRate, PlaylistId, SongId, SourceKind};
+use mineral_model::{AudioBackend, AudioSnapshot, BitRate, Bps, PlaylistId, SongId, SourceKind};
 use mineral_protocol::{
     AdvanceKind, CurrentSync, DownloadId, DownloadOrigin, DownloadStatus, DownloadSummary,
     DownloadTarget, DownloadWave, FailureKind, OperationFailure, PlayMode, PlayerSync,
@@ -113,12 +112,12 @@ async fn round_trip_response_playback_payload() -> color_eyre::Result<()> {
         duration_ms: Some(200_000),
         volume_pct: 77,
         track_finished_seq: 3,
-        backend: mineral_audio::AudioBackend::Null,
-        buffered_bps: mineral_audio::Bps::new(4_200),
+        backend: AudioBackend::Null,
+        buffered_bps: Bps::new(4_200),
         // gapless 字段给辨识度非默认值,roundtrip 等值断言覆盖到它们(bincode 位置式,守住没被 skip)。
         current_track_token: Revision::default().next(),
         next_duration_ms: Some(180_000),
-        next_buffered_bps: mineral_audio::Bps::new(6_000),
+        next_buffered_bps: Bps::new(6_000),
         next_ready: true,
         sample_rate_hz: 44_100,
     };

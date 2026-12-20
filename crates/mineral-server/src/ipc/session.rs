@@ -18,6 +18,7 @@ use super::subscriptions::Subscriptions;
 use crate::client::ClientHandle;
 use crate::config::ConfigHost;
 use crate::download::DownloadManager;
+use crate::pcm_relay::{PcmRelay, PcmSubscription};
 use crate::player::PlayerCore;
 use crate::publisher::DomainPublishers;
 
@@ -34,6 +35,9 @@ const OUTBOUND_CAPACITY: usize = 512;
 
 /// daemon writer 单批最多合并的消息数。
 const OUTBOUND_BATCH: usize = 64;
+
+/// 每条连接只排 PCM 订阅令牌，样本不占用有序应答队列。
+const PCM_READY_CAPACITY: usize = 8;
 
 /// 会话处理所需的服务集合。
 pub(crate) struct SessionServices {
@@ -84,8 +88,14 @@ async fn handle_connection(
     connection.identity = Some(info);
     let (sink, source) = wire.split();
     let (out_tx, out_rx) = mpsc::channel(OUTBOUND_CAPACITY);
-    let writer = tokio::spawn(writer_loop(sink, out_rx));
-    read_loop(source, &connection.client, services, &out_tx).await;
+    let (pcm_tx, pcm_rx) = mpsc::channel(PCM_READY_CAPACITY);
+    let writer = tokio::spawn(writer_loop(
+        sink,
+        out_rx,
+        services.publishers.pcm().clone(),
+        pcm_rx,
+    ));
+    read_loop(source, &connection.client, services, &out_tx, &pcm_tx).await;
     drop(out_tx);
     // writer 在全部发送端放掉后自行排空退出;不无限等待(慢 client 的写可能阻塞)。
     writer.abort();
@@ -146,13 +156,25 @@ async fn handshake(
     Ok(Some(info))
 }
 
-/// 唯一 writer:从有界队列取当前可用的消息合成一批,一次 sink send。
-async fn writer_loop(mut sink: Box<dyn WireSink>, mut rx: mpsc::Receiver<SessionMessage>) {
+/// 前一批写完才取 PCM，慢连接恢复后直接读取中继的最新窗口。
+async fn writer_loop(
+    mut sink: Box<dyn WireSink>,
+    mut rx: mpsc::Receiver<SessionMessage>,
+    pcm: PcmRelay,
+    mut ready: mpsc::Receiver<PcmSubscription>,
+) {
     let mut buf = Vec::with_capacity(OUTBOUND_BATCH);
     loop {
-        let count = rx.recv_many(&mut buf, OUTBOUND_BATCH).await;
-        if count == 0 {
-            break;
+        tokio::select! {
+            count = rx.recv_many(&mut buf, OUTBOUND_BATCH) => {
+                if count == 0 {
+                    break;
+                }
+            }
+            Some(token) = ready.recv() => {
+                let Some(update) = pcm.take(token) else { continue };
+                buf.push(SessionMessage::Update(update));
+            }
         }
         let batch = MessageBatch {
             messages: std::mem::take(&mut buf),
@@ -171,6 +193,7 @@ async fn read_loop(
     client: &ClientHandle,
     services: &SessionServices,
     out: &mpsc::Sender<SessionMessage>,
+    pcm_ready: &mpsc::Sender<PcmSubscription>,
 ) {
     let mut subscriptions = Subscriptions::default();
     loop {
@@ -190,7 +213,7 @@ async fn read_loop(
                     }
                 }
                 SessionMessage::Subscribe(request) => {
-                    subscriptions.subscribe(&request, client, services, out);
+                    subscriptions.subscribe(&request, client, services, out, pcm_ready);
                 }
                 SessionMessage::Unsubscribe(id) => {
                     subscriptions.unsubscribe(id, services.publishers.pcm());

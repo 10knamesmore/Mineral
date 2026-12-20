@@ -25,7 +25,7 @@ pub struct OutputDevice {
     pub is_default: bool,
 }
 
-/// 当前已成功打开并启动的输出流；不是设备默认配置或文件编码格式。
+/// 当前已成功打开并启动的输出流及其实际格式。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioOutput {
     /// 产生当前输出流的选择目标。

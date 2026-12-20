@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use mineral_client::operation::SubmitError;
-use mineral_client::state::{DownloadsDetailMirror, PlaybackMirror, PlayerMirror};
-use mineral_model::{RefreshScope, Song, SongId};
+use mineral_client::state::{DownloadsDetailMirror, PcmBatch, PlayerMirror};
+use mineral_model::{AudioSnapshot, OutputTarget, RefreshScope, Song, SongId};
 use mineral_protocol::{
     AdvanceSubscription, DownloadId, DownloadTarget, Event, QueueContextWire, QueueOp,
     SubscriptionId, SubscriptionTopic,
@@ -26,7 +26,7 @@ pub(crate) trait Backend: Send + Sync {
     fn audio_outputs(&self);
 
     /// Selects a route and delivers the result through the completion queue.
-    fn set_audio_output(&self, target: mineral_audio::OutputTarget);
+    fn set_audio_output(&self, target: OutputTarget);
 
     /// 完成事件队列。
     fn completions(&self) -> &Arc<CompletionQueue>;
@@ -46,11 +46,8 @@ pub(crate) trait Backend: Send + Sync {
     ///   - `f`: 读取闭包
     fn with_player(&self, f: &mut dyn FnMut(&PlayerMirror));
 
-    /// 只读访问播放锚点镜像。
-    ///
-    /// # Params:
-    ///   - `f`: 读取闭包
-    fn with_playback(&self, f: &mut dyn FnMut(&PlaybackMirror));
+    /// 读取带本地展示位置的播放快照。
+    fn display_snapshot(&self) -> AudioSnapshot;
 
     /// 任务摘要;尚未就绪为 `None`。
     fn tasks(&self) -> Option<Snapshot>;
@@ -76,14 +73,8 @@ pub(crate) trait Backend: Send + Sync {
     /// 推进现有订阅，更新仍通过 drain_events 交付。
     fn advance(&self, request: AdvanceSubscription) -> Result<(), SubmitError>;
 
-    /// 取走 PCM 近期窗口样本。
-    fn drain_pcm(&self) -> Vec<f32>;
-
-    /// 渲染 PCM 的采样率，可能与音源采样率不同。
-    fn pcm_sample_rate(&self) -> Option<u32>;
-
-    /// 取走 PCM 断续标记(换代 / 缺口)。
-    fn take_pcm_discontinuity(&self) -> bool;
+    /// 取走同一批 PCM 样本、输出采样率和断续标记。
+    fn drain_pcm(&self) -> PcmBatch;
 
     /// 暂停。
     fn pause(&self);

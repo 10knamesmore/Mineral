@@ -13,7 +13,6 @@ mineral-tui = { workspace = true }
 clap                    = { workspace = true }
 thiserror               = { workspace = true }
 comfy-table             = { workspace = true }
-mineral-audio           = { workspace = true }
 mineral-channel-netease = { workspace = true }
 mineral-channel-apple-music = { workspace = true }
 mineral-channel-bilibili = { workspace = true }

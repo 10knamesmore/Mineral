@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use mineral_common::revision::Revision;
+use mineral_model::AudioSnapshot;
 use mineral_protocol::{
     DOWNLOAD_DETAIL_PART_ROWS, PlayerVersions, SessionMessage, SongDownloadView, SubscriptionId,
     UpdateEnvelope, UpdatePayload, fragment_download_detail, fragment_player_update,
@@ -82,12 +83,12 @@ async fn pump_watch<T, F>(
 
 /// 播放锚点泵。
 pub(super) async fn pump_playback(
-    rx: watch::Receiver<Arc<mineral_audio::AudioSnapshot>>,
+    rx: watch::Receiver<AudioSnapshot>,
     id: SubscriptionId,
     out: mpsc::Sender<SessionMessage>,
 ) {
     pump_watch(rx, id, out, |snapshot| {
-        UpdatePayload::Playback(Box::new(snapshot.as_ref().clone()))
+        UpdatePayload::Playback(Box::new(snapshot))
     })
     .await;
 }
@@ -161,28 +162,6 @@ pub(super) async fn pump_downloads_detail(
                 return;
             },
             () = resync.notified() => previous = None,
-        }
-    }
-}
-
-/// PCM 订阅泵:把中继切好的块转发到会话出口(有界)。
-pub(super) async fn pump_pcm(
-    mut rx: mpsc::Receiver<mineral_protocol::PcmChunk>,
-    id: SubscriptionId,
-    out: mpsc::Sender<SessionMessage>,
-) {
-    let mut version = Revision::default();
-    while let Some(chunk) = rx.recv().await {
-        version = version.next();
-        let message = SessionMessage::Update(UpdateEnvelope {
-            subscription: id,
-            version,
-            parts: 1,
-            index: 0,
-            payload: UpdatePayload::Pcm(chunk),
-        });
-        if out.send(message).await.is_err() {
-            return;
         }
     }
 }

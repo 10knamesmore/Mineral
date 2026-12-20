@@ -3,8 +3,6 @@
 //! 每帧一次纯本地内存读,不产生 IPC;版本一致时连队列重段都不构造(直接跳过),
 //! UI 自有状态不被推送覆盖。
 
-use std::time::Instant;
-
 use mineral_client::operation::{Outcome, SubmitError};
 use mineral_model::{CollectionCategory, RefreshScope};
 use mineral_protocol::{QueueEditOutcome, SubscriptionTopic};
@@ -32,15 +30,10 @@ impl App {
 
     /// 把镜像当前状态灌进 App 状态(每帧调一次,纯本地读)。
     pub(super) fn sync_from_backend(&mut self) {
-        // 播放锚点:位置用本地单调钟推进,其余字段照抄权威值。
-        let mut anchor = mineral_audio::AudioSnapshot::default();
-        let mut position = 0_u64;
-        self.client.with_playback(&mut |playback| {
-            anchor = playback.anchor().clone();
-            position = playback.position_ms(Instant::now());
-        });
-        anchor.position_ms = position;
-        self.state.models.playback.apply_audio_snapshot(anchor);
+        self.state
+            .models
+            .playback
+            .apply_audio_snapshot(self.client.display_snapshot());
 
         self.sync_player();
 

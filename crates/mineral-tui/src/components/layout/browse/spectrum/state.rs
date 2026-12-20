@@ -269,6 +269,9 @@ struct TerrainHistory {
 /// 是显示位置(弹簧追目标)。SPRING_PEAK=false 时 peak_pos 直接锁到 peaks。
 #[derive(Clone, Debug)]
 pub struct SpectrumState {
+    /// 当前布局是否有可绘制的内区。隐藏时保留已准备的柱条和峰值。
+    visible: bool,
+
     /// 当前条高(ADSR 包络,f32 收敛精确无整数截断),0..=[`SPECTRUM_RES`]。
     /// 长度 = 当前 bar_count;渲染经 [`Self::bar_at`] 收整。
     bars: Vec<f32>,
@@ -359,6 +362,7 @@ impl SpectrumState {
     pub fn new(cfg: crate::config::SpectrumConfig, frame_tick_ms: u64) -> Self {
         let timing = Timing::derive(&cfg, frame_tick_ms);
         Self {
+            visible: false,
             bars: Vec::new(),
             peaks: Vec::new(),
             peak_hold: Vec::new(),
@@ -395,8 +399,19 @@ impl SpectrumState {
         }
     }
 
+    /// 搜索页和紧凑布局隐藏面板，下一次准备可见内区时恢复。
+    pub(crate) fn hide(&mut self) {
+        self.visible = false;
+    }
+
+    /// 当前布局需要更新的频谱列数。
+    pub(crate) fn visible_columns(&self) -> Option<usize> {
+        self.visible.then_some(self.bar_count())
+    }
+
     /// 布局准备时同步柱条与峰值状态：缩短截断，新增柱条从 baseline 开始。
     pub(super) fn resize_bars(&mut self, bar_count: usize) {
+        self.visible = true;
         if self.bars.len() == bar_count {
             return;
         }
@@ -475,7 +490,9 @@ impl SpectrumState {
     /// 暂停就是要停下来观察历史频段),只有配色环境继续走;释音塌线是 bars 专属。
     pub fn tick(&mut self, playing: bool, volume_pct: u8, bars: Option<&[u16]>) {
         let style = *self.cfg.style();
-        if !playing && matches!(style, SpectrumStyle::Waterfall | SpectrumStyle::Terrain) {
+        if !self.visible
+            || (!playing && matches!(style, SpectrumStyle::Waterfall | SpectrumStyle::Terrain))
+        {
             self.advance_color();
             return;
         }

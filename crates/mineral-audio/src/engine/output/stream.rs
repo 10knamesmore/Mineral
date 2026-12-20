@@ -7,11 +7,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use cpal::traits::{DeviceTrait, StreamTrait};
 use cpal::{FromSample, SizedSample, StreamError};
 use mineral_common::revision::{AtomicRevision, Revision};
+use mineral_model::{AudioOutput, OutputTarget};
 
 use super::devices;
 use crate::decoder::PcmFormat;
 use crate::engine::render::SharedPlayback;
-use crate::{AudioOutput, Error, OutputTarget, Result};
+use crate::{Error, Result};
 
 /// 缓冲请求以约 50 ms 音频时长为目标；帧数随后取最近的 2 的幂。
 const OUTPUT_BUFFERS_PER_SECOND: u32 = 20;

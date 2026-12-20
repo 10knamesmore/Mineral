@@ -12,7 +12,7 @@ pub(crate) struct ClientResources {
     /// 聚合歌单的封面成员选择与渐进拼贴记录。
     pub(crate) collages: CoverCollages,
 
-    /// 频谱 FFT 计算器:吃 PCM 样本,出 64 根条的目标高度。
+    /// 按频谱面板的实际内宽计算 PCM 窗口对应的目标条高。
     pub(crate) fft: SpectrumComputer,
 }
 

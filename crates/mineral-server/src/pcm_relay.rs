@@ -3,18 +3,20 @@
 //! 性质:
 //! - **主动推送**:音频线程只做 mono 旁路写 ring;中继 task 每 [`PCM_TICK_MS`] 取一次
 //!   并主动下发,不依赖 client 拉取。
-//! - **有界**:每个订阅者一条小容量通道;慢了就丢新块并给下一块打缺口标记,不追赶旧样本。
+//! - **有界**:每个订阅只排一条就绪通知。连接 writer 可以写时才复制样本；
+//!   等待期间落后超过一块就跳到最新样本，下一块标记缺口。
 //! - **可辨认断续**:播放代次(切歌 / seek / 格式变化)与上游缺口(ring 满丢样本)都会
 //!   体现为 `generation` 变化或 `gap = true`。
 //! - **无消费者停发**:没有订阅者时不构造任何块;重新订阅从当前近期窗口开始。
 
 use std::collections::VecDeque;
+use std::mem;
 use std::sync::Arc;
 use std::time::Duration;
 
 use mineral_audio::{AudioHandle, SpectrumTap};
 use mineral_common::revision::Revision;
-use mineral_protocol::PcmChunk;
+use mineral_protocol::{PcmChunk, SubscriptionId, UpdateEnvelope, UpdatePayload};
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use tokio::sync::mpsc;
@@ -26,10 +28,7 @@ pub(crate) const PCM_TICK_MS: u64 = 16;
 const MAX_HISTORY: usize = 16 * 1024;
 
 /// 单块最多样本数(约 46ms @44.1kHz;与 TUI 帧率解耦)。
-const MAX_CHUNK: usize = 2048;
-
-/// 每个订阅者可积压的块数。
-pub(crate) const SUBSCRIBER_QUEUE_CHUNKS: usize = 8;
+const MAX_CHUNK: u16 = 2048;
 
 /// 判定 seek 的位置跳变阈值(ms)。
 const POSITION_JUMP_MS: u64 = 1000;
@@ -48,17 +47,26 @@ impl PcmSubscription {
 
 /// 单个订阅者的有界游标。
 struct Subscriber {
+    /// 会话内订阅标识。
+    id: SubscriptionId,
+
+    /// 上次交给 writer 的版本。
+    version: Revision,
+
     /// 下一个要发送的绝对样本位置。
     next_position: u64,
 
     /// 下一块是否要带缺口标记(新订阅 / 丢块 / 上游缺口)。
     gap_pending: bool,
 
-    /// 有界发送端(容量 [`SUBSCRIBER_QUEUE_CHUNKS`])。
-    tx: mpsc::Sender<PcmChunk>,
+    /// 就绪通知从入队到 writer 取样期间只保留一份。
+    pending: bool,
+
+    ready: mpsc::Sender<PcmSubscription>,
 }
 
-/// 中继共享态(中继 task 与订阅 / 退订共用)。
+/// 中继共享态(中继 task、订阅管理和连接 writer 共用)。
+#[derive(Default)]
 struct RelayState {
     /// 已 drain 的绝对样本数(流位置尾)。
     consumed: u64,
@@ -79,7 +87,7 @@ struct RelayState {
     history: VecDeque<f32>,
 
     /// 各订阅者游标。
-    subscribers: FxHashMap<u64, Subscriber>,
+    subscribers: FxHashMap<PcmSubscription, Subscriber>,
 
     /// 下一个订阅令牌。
     next_subscription: u64,
@@ -144,61 +152,76 @@ impl PcmRelay {
     ///   - `tap`: audio 引擎的 mono 样本旁路
     ///   - `audio`: 音频句柄(读轨道令牌 / 位置以辨认换代)
     pub(crate) fn spawn(tap: SpectrumTap, audio: AudioHandle) -> Self {
-        let relay = Self {
-            inner: Arc::new(Mutex::new(RelayState {
-                consumed: 0,
-                generation: Revision::default().next(),
-                track_token: Revision::default(),
-                sample_rate: None,
-                expected_position_ms: 0,
-                history: VecDeque::new(),
-                subscribers: FxHashMap::default(),
-                next_subscription: 0,
-            })),
-        };
+        let relay = Self::new();
         let pump = relay.clone();
         tokio::spawn(async move { pump.run(audio, tap).await });
         relay
     }
 
-    /// 造一个不接 audio 的中继(测试直接注入脚本化取样,不起后台 task)。
-    #[cfg(test)]
-    pub(crate) fn detached_for_test() -> Self {
+    fn new() -> Self {
         Self {
             inner: Arc::new(Mutex::new(RelayState {
-                consumed: 0,
                 generation: Revision::default().next(),
-                track_token: Revision::default(),
-                sample_rate: None,
-                expected_position_ms: 0,
-                history: VecDeque::new(),
-                subscribers: FxHashMap::default(),
-                next_subscription: 0,
+                ..RelayState::default()
             })),
         }
     }
 
-    /// 建立一个订阅:从当前近期窗口开始,首块带缺口标记。
-    ///
-    /// # Return:
-    ///   (令牌, 有界接收端)。
-    pub(crate) fn subscribe(&self) -> (PcmSubscription, mpsc::Receiver<PcmChunk>) {
+    /// 从当前近期窗口开始；首块带缺口标记。
+    pub(crate) fn subscribe(
+        &self,
+        id: SubscriptionId,
+        ready: mpsc::Sender<PcmSubscription>,
+    ) -> PcmSubscription {
         let mut state = self.inner.lock();
-        let token = state.next_subscription;
+        let token = PcmSubscription(state.next_subscription);
         state.next_subscription = state.next_subscription.wrapping_add(1);
-        let (tx, rx) = mpsc::channel(SUBSCRIBER_QUEUE_CHUNKS);
         let window_start = state
             .consumed
             .saturating_sub(u64::try_from(state.history.len()).unwrap_or(u64::MAX));
         state.subscribers.insert(
             token,
             Subscriber {
+                id,
+                version: Revision::default(),
                 next_position: window_start,
                 gap_pending: true,
-                tx,
+                pending: false,
+                ready,
             },
         );
-        (PcmSubscription(token), rx)
+        token
+    }
+
+    /// writer 取到通知后才从共享历史切块。退订或换代清空窗口后，旧通知可直接丢弃。
+    pub(crate) fn take(&self, token: PcmSubscription) -> Option<UpdateEnvelope> {
+        let mut state = self.inner.lock();
+        let state = &mut *state;
+        let subscriber = state.subscribers.get_mut(&token)?;
+        subscriber.pending = false;
+        let position = subscriber.next_position;
+        let available = usize::try_from(state.consumed - position).ok()?;
+        if available == 0 {
+            return None;
+        }
+        let start = state.history.len() - available;
+        let len = available.min(usize::from(MAX_CHUNK));
+        let samples = state.history.range(start..start + len).copied().collect();
+        subscriber.next_position += u64::try_from(len).ok()?;
+        subscriber.version = subscriber.version.next();
+        Some(UpdateEnvelope {
+            subscription: subscriber.id,
+            version: subscriber.version,
+            parts: 1,
+            index: 0,
+            payload: UpdatePayload::Pcm(PcmChunk {
+                generation: state.generation,
+                position,
+                gap: mem::take(&mut subscriber.gap_pending),
+                sample_rate: state.sample_rate,
+                samples,
+            }),
+        })
     }
 
     /// 移除订阅游标(会话断开 / 退订)。
@@ -206,7 +229,7 @@ impl PcmRelay {
     /// # Params:
     ///   - `token`: 订阅令牌
     pub(crate) fn unsubscribe(&self, token: PcmSubscription) {
-        self.inner.lock().subscribers.remove(&token.0);
+        self.inner.lock().subscribers.remove(&token);
     }
 
     /// 当前订阅者数(测试 / 指标)。
@@ -221,7 +244,7 @@ impl PcmRelay {
         self.inner.lock().generation
     }
 
-    /// 后台节奏:取样 → 维护窗口 → 按订阅者切块推送。
+    /// 后台节奏:取样 → 维护窗口 → 通知 writer。
     async fn run(self, audio: AudioHandle, mut tap: SpectrumTap) {
         let mut tick = tokio::time::interval(Duration::from_millis(PCM_TICK_MS));
         let mut scratch = [0_f32; 4096];
@@ -290,98 +313,64 @@ impl PcmRelay {
                 subscriber.gap_pending = true;
             }
         }
-        if drained > 0 {
-            let rate = state.sample_rate.unwrap_or(0);
-            if rate > 0 {
-                state.expected_position_ms = state
-                    .expected_position_ms
-                    .saturating_add(drained.saturating_mul(1000) / u64::from(rate));
-            }
+        if let Some(rate) = state.sample_rate {
+            state.expected_position_ms = state
+                .expected_position_ms
+                .saturating_add(drained.saturating_mul(1000) / u64::from(rate));
         }
         // seek:实际位置与推算位置偏离超过阈值即换代。
         if input.playing
-            && rate_known(&state)
+            && state.sample_rate.is_some()
             && input.position_ms.abs_diff(state.expected_position_ms) > POSITION_JUMP_MS
         {
             state.expected_position_ms = input.position_ms;
             state.bump_generation();
         }
 
-        if state.subscribers.is_empty() {
-            return;
-        }
-        let sample_rate = state.sample_rate;
-        let generation = state.generation;
         let consumed = state.consumed;
-        // 取出窗口再迭代订阅者:两者同属 state,借用无法拆分。
-        let history = std::mem::take(&mut state.history);
         let window_start =
-            consumed.saturating_sub(u64::try_from(history.len()).unwrap_or(u64::MAX));
-        let mut to_drop = Vec::new();
-        for (token, subscriber) in state.subscribers.iter_mut() {
+            consumed.saturating_sub(u64::try_from(state.history.len()).unwrap_or(u64::MAX));
+        state.subscribers.retain(|token, subscriber| {
             if subscriber.next_position < window_start {
                 subscriber.next_position = window_start;
                 subscriber.gap_pending = true;
             }
-            let available = consumed.saturating_sub(subscriber.next_position);
-            if available == 0 {
-                continue;
-            }
-            let take = usize::try_from(available)
-                .unwrap_or(usize::MAX)
-                .min(MAX_CHUNK);
-            let offset =
-                usize::try_from(subscriber.next_position.saturating_sub(window_start)).unwrap_or(0);
-            let samples = history
-                .iter()
-                .skip(offset)
-                .take(take)
-                .copied()
-                .collect::<Vec<f32>>();
-            let chunk = PcmChunk {
-                generation,
-                position: subscriber.next_position,
-                gap: subscriber.gap_pending,
-                sample_rate,
-                samples,
-            };
-            let len = u64::try_from(chunk.samples.len()).unwrap_or(u64::MAX);
-            match subscriber.tx.try_send(chunk) {
-                Ok(()) => {
-                    subscriber.next_position = subscriber.next_position.saturating_add(len);
-                    subscriber.gap_pending = false;
-                }
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    // 订阅者慢:丢这一块,下一块带缺口,不追赶旧样本。
+            if subscriber.pending {
+                // writer 仍在写上一批消息。保留最多一块音频，避免恢复后追赶积压。
+                let latest = consumed.saturating_sub(u64::from(MAX_CHUNK));
+                if drained > 0 && subscriber.next_position < latest {
+                    subscriber.next_position = latest;
                     subscriber.gap_pending = true;
                 }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    to_drop.push(*token);
-                }
+                return !subscriber.ready.is_closed();
             }
-        }
-        for token in to_drop {
-            state.subscribers.remove(&token);
-        }
-        state.history = history;
+            if subscriber.next_position == consumed {
+                return true;
+            }
+            match subscriber.ready.try_send(*token) {
+                Ok(()) => subscriber.pending = true,
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    subscriber.next_position = consumed;
+                    subscriber.gap_pending = true;
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => return false,
+            }
+            true
+        });
     }
-}
-
-/// 采样率是否已就绪。
-fn rate_known(state: &RelayState) -> bool {
-    state.sample_rate.is_some_and(|rate| rate > 0)
 }
 
 #[cfg(test)]
 mod tests {
     use mineral_common::revision::Revision;
+    use mineral_protocol::{PcmChunk, SubscriptionId, UpdatePayload};
     use tokio::sync::mpsc;
 
-    use super::{MAX_CHUNK, MAX_HISTORY, PcmChunk, PcmRelay, RelayInput, SUBSCRIBER_QUEUE_CHUNKS};
+    use super::{MAX_CHUNK, MAX_HISTORY, PcmRelay, PcmSubscription, RelayInput};
 
-    /// 造一个不接 audio 的中继:直接 `pump` 脚本化取样。
-    fn relay() -> PcmRelay {
-        PcmRelay::detached_for_test()
+    fn subscribe(relay: &PcmRelay) -> (PcmSubscription, mpsc::Receiver<PcmSubscription>) {
+        let (tx, rx) = mpsc::channel(1);
+        (relay.subscribe(SubscriptionId::new(1), tx), rx)
     }
 
     /// 造一轮脚本化取样(默认 44.1kHz / 在播 / 轨道 1)。
@@ -396,11 +385,15 @@ mod tests {
         }
     }
 
-    /// 取出一批块,直到队列空。
-    fn drain(rx: &mut mpsc::Receiver<PcmChunk>) -> Vec<PcmChunk> {
+    /// 按连接 writer 的顺序，先取通知再读样本。
+    fn drain(relay: &PcmRelay, rx: &mut mpsc::Receiver<PcmSubscription>) -> Vec<PcmChunk> {
         let mut out = Vec::new();
-        while let Ok(chunk) = rx.try_recv() {
-            out.push(chunk);
+        while let Ok(token) = rx.try_recv() {
+            if let Some(update) = relay.take(token)
+                && let UpdatePayload::Pcm(chunk) = update.payload
+            {
+                out.push(chunk);
+            }
         }
         out
     }
@@ -408,10 +401,10 @@ mod tests {
     /// 无消费者时订阅数为 0;订阅后为 1;退订回落;令牌与代次可从外部读取。
     #[test]
     fn subscriber_lifecycle_is_balanced() {
-        let relay = relay();
+        let relay = PcmRelay::new();
         assert_eq!(relay.subscriber_count(), 0);
         assert_eq!(relay.generation(), Revision::default().next());
-        let (token, _rx) = relay.subscribe();
+        let (token, _rx) = subscribe(&relay);
         assert_eq!(token.value(), 0);
         assert_eq!(relay.subscriber_count(), 1);
         relay.unsubscribe(token);
@@ -421,11 +414,12 @@ mod tests {
     /// 新订阅从当前窗口开始,首块带缺口标记,后续块连续且位置递增。
     #[test]
     fn new_subscriber_starts_with_gap_then_streams() {
-        let relay = relay();
-        let (token, mut rx) = relay.subscribe();
+        let relay = PcmRelay::new();
+        let (token, mut rx) = subscribe(&relay);
         relay.pump(&input(/*samples*/ 3000));
+        let mut chunks = drain(&relay, &mut rx);
         relay.pump(&input(/*samples*/ 0));
-        let chunks = drain(&mut rx);
+        chunks.extend(drain(&relay, &mut rx));
         assert!(!chunks.is_empty(), "应收到样本块");
         assert!(
             chunks.first().is_some_and(|chunk| chunk.gap),
@@ -452,50 +446,62 @@ mod tests {
     /// 单块不超过 [`MAX_CHUNK`]。
     #[test]
     fn chunks_are_bounded() {
-        let relay = relay();
-        let (token, mut rx) = relay.subscribe();
-        relay.pump(&input(/*samples*/ MAX_CHUNK * 2));
-        let chunks = drain(&mut rx);
+        let relay = PcmRelay::new();
+        let (token, mut rx) = subscribe(&relay);
+        relay.pump(&input(/*samples*/ usize::from(MAX_CHUNK) * 2));
+        let chunks = drain(&relay, &mut rx);
         assert!(
-            chunks.iter().all(|chunk| chunk.samples.len() <= MAX_CHUNK),
+            chunks
+                .iter()
+                .all(|chunk| chunk.samples.len() <= usize::from(MAX_CHUNK)),
             "单块不应超过 {MAX_CHUNK}"
         );
         relay.unsubscribe(token);
     }
 
-    /// 慢订阅者不追赶旧样本:队列满后丢块,后续成功的块带缺口。
+    /// 慢连接恢复时只读取最新一块，其余连接保持连续。
     #[test]
     fn slow_subscriber_skips_and_marks_gap() {
-        let relay = relay();
-        let (token, mut rx) = relay.subscribe();
-        for _ in 0..SUBSCRIBER_QUEUE_CHUNKS.saturating_add(3) {
-            relay.pump(&input(/*samples*/ MAX_CHUNK));
+        let relay = PcmRelay::new();
+        let (token, mut rx) = subscribe(&relay);
+        let (other, mut fast) = subscribe(&relay);
+        relay.pump(&input(usize::from(MAX_CHUNK)));
+        let _ = drain(&relay, &mut rx);
+        let _ = drain(&relay, &mut fast);
+        for i in 1..=11 {
+            relay.pump(&input(usize::from(MAX_CHUNK)));
+            let chunks = drain(&relay, &mut fast);
+            assert!(
+                chunks
+                    .first()
+                    .is_some_and(|chunk| !chunk.gap && chunk.position == i * u64::from(MAX_CHUNK))
+            );
         }
-        let queued = drain(&mut rx);
-        assert_eq!(queued.len(), SUBSCRIBER_QUEUE_CHUNKS);
-        // 丢块不会推进游标:恢复消费后的下一块从丢块前的位置继续并标缺口。
-        relay.pump(&input(/*samples*/ MAX_CHUNK));
-        let resumed = drain(&mut rx);
+        let resumed = drain(&relay, &mut rx);
+        assert_eq!(resumed.len(), 1);
         assert!(
-            resumed.first().is_some_and(|chunk| chunk.gap),
-            "恢复后首块应标缺口"
+            resumed
+                .first()
+                .is_some_and(|chunk| chunk.gap && chunk.position == 11 * u64::from(MAX_CHUNK)),
+            "恢复后首块应紧贴当前窗口尾部并标缺口"
         );
         relay.unsubscribe(token);
+        relay.unsubscribe(other);
     }
 
     /// 切歌(轨道令牌变化)换代:窗口清空,订阅者下一块带缺口。
     #[test]
     fn track_change_bumps_generation() {
-        let relay = relay();
-        let (token, mut rx) = relay.subscribe();
+        let relay = PcmRelay::new();
+        let (token, mut rx) = subscribe(&relay);
         relay.pump(&input(/*samples*/ 100));
-        let _ = drain(&mut rx);
+        let _ = drain(&relay, &mut rx);
         let before = relay.generation();
         let mut next = input(/*samples*/ 100);
         next.track_token = next.track_token.next();
         relay.pump(&next);
         assert_eq!(relay.generation(), before.next());
-        let chunks = drain(&mut rx);
+        let chunks = drain(&relay, &mut rx);
         assert!(
             chunks
                 .first()
@@ -508,7 +514,7 @@ mod tests {
     /// 采样率变化换代(0 = 未知不算变化)。
     #[test]
     fn sample_rate_change_bumps_generation() {
-        let relay = relay();
+        let relay = PcmRelay::new();
         relay.pump(&input(/*samples*/ 10));
         let baseline = relay.generation();
         let mut same = input(/*samples*/ 10);
@@ -524,14 +530,14 @@ mod tests {
     /// 上游丢样本(写入数超过已消费数)让下一块带缺口。
     #[test]
     fn upstream_drop_marks_gap() {
-        let relay = relay();
-        let (token, mut rx) = relay.subscribe();
+        let relay = PcmRelay::new();
+        let (token, mut rx) = subscribe(&relay);
         relay.pump(&input(/*samples*/ 100));
-        let _ = drain(&mut rx);
+        let _ = drain(&relay, &mut rx);
         let mut lossy = input(/*samples*/ 100);
         lossy.pushed_total = 100 + 100 + 50;
         relay.pump(&lossy);
-        let chunks = drain(&mut rx);
+        let chunks = drain(&relay, &mut rx);
         assert!(
             chunks.first().is_some_and(|chunk| chunk.gap),
             "上游丢样本后应标缺口"
@@ -542,7 +548,7 @@ mod tests {
     /// 超过 1s 的位置跳变按 seek 换代。
     #[test]
     fn position_jump_bumps_generation() {
-        let relay = relay();
+        let relay = PcmRelay::new();
         relay.pump(&input(/*samples*/ 44_100));
         let baseline = relay.generation();
         let mut jumped = input(/*samples*/ 100);
@@ -554,13 +560,13 @@ mod tests {
     /// 窗口只保留近 [`MAX_HISTORY`] 样本:迟到订阅者从窗口头开始。
     #[test]
     fn window_is_bounded() {
-        let relay = relay();
-        for _ in 0..((MAX_HISTORY / MAX_CHUNK).saturating_add(2)) {
-            relay.pump(&input(/*samples*/ MAX_CHUNK));
+        let relay = PcmRelay::new();
+        for _ in 0..((MAX_HISTORY / usize::from(MAX_CHUNK)).saturating_add(2)) {
+            relay.pump(&input(/*samples*/ usize::from(MAX_CHUNK)));
         }
-        let (token, mut rx) = relay.subscribe();
+        let (token, mut rx) = subscribe(&relay);
         relay.pump(&input(/*samples*/ 10));
-        let chunks = drain(&mut rx);
+        let chunks = drain(&relay, &mut rx);
         let total: usize = chunks.iter().map(|chunk| chunk.samples.len()).sum();
         assert!(total <= MAX_HISTORY.saturating_add(10), "窗口应有界");
         let first = chunks.first();
