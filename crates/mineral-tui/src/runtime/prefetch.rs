@@ -471,7 +471,7 @@ fn request_detail(state: &mut AppState, client: &dyn Backend) {
         return;
     };
     let source = fetch.source();
-    mineral_log::debug!(target: "prefetch", ?source, key = %fetch.dedup_key(), "request detail");
+    mineral_log::debug!(target: "prefetch", ?fetch, "request detail");
     let priority = match &fetch {
         DetailFetch::AlbumDetail(_) => Priority::User,
         DetailFetch::PlaylistDetail(_) | DetailFetch::Artist(_) => Priority::Background,

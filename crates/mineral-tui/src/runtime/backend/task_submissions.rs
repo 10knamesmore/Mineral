@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 
 use mineral_client::operation::SubmitError;
 use mineral_model::RefreshScope;
-use mineral_task::{DedupKey, Priority, TaskKind};
+use mineral_task::{Priority, TaskKind};
 
 /// 后端持有的待提交任务；成功交给 client 后移除，不重发结果未知的请求。
 #[derive(Default)]
@@ -21,9 +21,6 @@ struct PendingTask {
     /// 任务及其业务参数。
     kind: TaskKind,
 
-    /// 与 daemon scheduler 一致的去重身份。
-    key: DedupKey,
-
     /// 用户需求优先于后台预热。
     priority: Priority,
 }
@@ -34,21 +31,17 @@ impl TaskSubmissions {
             |task| !matches!(&task.kind, TaskKind::ChannelFetch(kind) if kind.affected_by(scope)),
         );
     }
+
     /// 接收业务提交；同一待提交任务只保留一次，重复的用户请求提升其优先级。
     pub(super) fn enqueue(&mut self, kind: TaskKind, priority: Priority) {
         if self.blocked == Some(SubmitError::Disconnected) {
             return;
         }
-        let key = kind.dedup_key();
-        if let Some(task) = self.pending.iter_mut().find(|task| task.key == key) {
+        if let Some(task) = self.pending.iter_mut().find(|task| task.kind == kind) {
             task.priority = task.priority.max(priority);
             return;
         }
-        self.pending.push_back(PendingTask {
-            kind,
-            key,
-            priority,
-        });
+        self.pending.push_back(PendingTask { kind, priority });
     }
 
     /// 待提交数量，供心跳和受阻日志记录。
@@ -83,11 +76,11 @@ impl TaskSubmissions {
             };
             match send(task.kind.clone(), task.priority) {
                 Ok(()) => {
-                    mineral_log::debug!(target: "task_submit", task = ?task.key, priority = ?task.priority, "后台任务已提交");
+                    mineral_log::debug!(target: "task_submit", task = ?task.kind, priority = ?task.priority, "后台任务已提交");
                 }
                 Err(error) => {
                     if self.blocked != Some(error) {
-                        mineral_log::warn!(target: "task_submit", task = ?task.key, reason = ?error, pending = self.pending.len() + 1, "后台任务提交受阻，保留未提交任务");
+                        mineral_log::warn!(target: "task_submit", task = ?task.kind, reason = ?error, pending = self.pending.len() + 1, "后台任务提交受阻，保留未提交任务");
                     }
                     self.blocked = Some(error);
                     self.pending.push_front(task);

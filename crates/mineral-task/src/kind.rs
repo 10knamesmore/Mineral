@@ -1,4 +1,4 @@
-//! 任务种类与 dedup 键。
+//! 调度任务及其来源、统计分类。
 
 use mineral_model::{
     AlbumId, ArtistId, CollectionCategory, PlaylistId, RefreshScope, SearchKind, SongId, SourceKind,
@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::write::PlaylistWriteOp;
 
-/// 一个待调度任务的所有信息。具体业务参数挂在子枚举里。
+/// `Scheduler::submit` 按任务种类和全部业务参数去重，优先级单独决定是否替换任务。
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TaskKind {
     /// channel 数据拉取。
@@ -15,16 +15,6 @@ pub enum TaskKind {
 
     /// 歌单写操作，由每个 source 的专用 worker 串行执行。
     PlaylistWrite(PlaylistWriteOp),
-}
-
-impl TaskKind {
-    /// 用于 ongoing 去重:相同 key 的任务在 ongoing 里只保留一条;后到的命中既存任务。
-    pub fn dedup_key(&self) -> DedupKey {
-        match self {
-            Self::ChannelFetch(k) => DedupKey(format!("ChannelFetch:{}", k.dedup_part())),
-            Self::PlaylistWrite(op) => DedupKey(format!("PlaylistWrite:{}", op.dedup_part())),
-        }
-    }
 }
 
 /// channel 数据拉取的具体形态。
@@ -105,33 +95,6 @@ impl ChannelFetchKind {
                 matches!(self, Self::PlaylistDetail { id, .. } if id == parent)
             }
             RefreshScope::Album(parent) => matches!(self, Self::AlbumDetail { id } if id == parent),
-        }
-    }
-    /// 产出 dedup key 的可变部分(channel + 子操作 + 关键参数)。
-    ///
-    /// 带 id 的形态用 `id.qualified()`(namespace 已在 id 内,自然带上来源);
-    /// 只有 source 的形态(无 id 可派生)仍显式拼 `{source:?}`。
-    fn dedup_part(&self) -> String {
-        match self {
-            Self::MyAlbums { source } => format!("{source:?}:my_albums"),
-            Self::MyPlaylists { source } => format!("{source:?}:my_playlists"),
-            Self::PlaylistDetail { id } => {
-                format!("playlist_detail:{}", id.qualified())
-            }
-            Self::Lyrics { song_id } => format!("lyrics:{}", song_id.qualified()),
-            Self::RemotePlayCount { song_id } => {
-                format!("remote_play_count:{}", song_id.qualified())
-            }
-            Self::Search {
-                source,
-                kind,
-                query,
-            } => format!("search:{source:?}:{kind:?}:{query}"),
-            Self::ArtistDetail { id } => format!("artist_detail:{}", id.qualified()),
-            Self::ArtistAlbums { id } => {
-                format!("artist_albums:{}", id.qualified())
-            }
-            Self::AlbumDetail { id } => format!("album_detail:{}", id.qualified()),
         }
     }
 
@@ -228,15 +191,5 @@ impl ChannelFetchKindTag {
             Self::ArtistAlbums => "artist_albums",
             Self::AlbumDetail => "album_detail",
         }
-    }
-}
-
-/// 任务去重键(`Eq + Hash` 安全)。
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct DedupKey(String);
-
-impl std::fmt::Display for DedupKey {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
     }
 }

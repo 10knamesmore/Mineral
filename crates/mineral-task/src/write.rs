@@ -84,32 +84,6 @@ impl PlaylistWriteOp {
             | Self::SetDescription { .. } => &[],
         }
     }
-
-    /// dedup key 的可变部分。完全相同参数的写操作在飞时共享是良性的
-    /// (用户连按两下"加入歌单"只发一次请求);参数有任何差异即不同 key。
-    pub(crate) fn dedup_part(&self) -> String {
-        match self {
-            Self::Create { source, name } => format!("create:{source:?}:{name}"),
-            Self::Delete { id } => format!("delete:{}", id.qualified()),
-            Self::AddSongs { id, songs } => {
-                format!("add:{}:{}", id.qualified(), join_qualified(songs))
-            }
-            Self::RemoveSongs { id, songs } => {
-                format!("remove:{}:{}", id.qualified(), join_qualified(songs))
-            }
-            Self::Rename { id, name } => format!("rename:{}:{name}", id.qualified()),
-            Self::SetDescription { id, desc } => format!("desc:{}:{desc}", id.qualified()),
-        }
-    }
-}
-
-/// 拼接歌曲 qualified id(dedup key 用)。
-fn join_qualified(songs: &[SongId]) -> String {
-    songs
-        .iter()
-        .map(SongId::qualified)
-        .collect::<Vec<String>>()
-        .join(",")
 }
 
 /// 写操作失败的跨进程错误形态(`channel::Error` 不可序列化,在 worker 边界映射)。
@@ -201,9 +175,9 @@ mod tests {
         assert_eq!(delete.target_source(), SourceKind::LOCAL);
     }
 
-    /// dedup:同参数同 key(连按合并),任何参数差异即不同 key。
+    /// 歌单写操作按操作种类和歌曲列表区分。
     #[test]
-    fn dedup_part_distinguishes_params() {
+    fn playlist_write_identity_includes_songs() {
         let pl = PlaylistId::new(SourceKind::NETEASE, "1");
         let song_a = SongId::new(SourceKind::NETEASE, "a");
         let song_b = SongId::new(SourceKind::NETEASE, "b");
@@ -211,18 +185,9 @@ mod tests {
             id: pl.clone(),
             songs,
         };
-        assert_eq!(
-            add(vec![song_a.clone()]).dedup_part(),
-            add(vec![song_a.clone()]).dedup_part()
-        );
-        assert_ne!(
-            add(vec![song_a.clone()]).dedup_part(),
-            add(vec![song_b]).dedup_part()
-        );
-        assert_ne!(
-            add(vec![song_a]).dedup_part(),
-            PlaylistWriteOp::Delete { id: pl }.dedup_part()
-        );
+        assert_eq!(add(vec![song_a.clone()]), add(vec![song_a.clone()]));
+        assert_ne!(add(vec![song_a.clone()]), add(vec![song_b]));
+        assert_ne!(add(vec![song_a]), PlaylistWriteOp::Delete { id: pl });
     }
 
     /// channel 错误跨进程后保留业务类别，不携带内部错误链。

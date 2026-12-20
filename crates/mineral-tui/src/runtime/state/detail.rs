@@ -40,15 +40,6 @@ impl DetailFetch {
         }
     }
 
-    /// 去重键（per 实体一份，跨类型不碰撞）：驻留派发用它防重复发同一实体的拉取。
-    pub fn dedup_key(&self) -> String {
-        match self {
-            Self::AlbumDetail(id) => format!("album:{}", id.qualified()),
-            Self::PlaylistDetail(id) => format!("playlist:{}", id.qualified()),
-            Self::Artist(id) => format!("artist:{}", id.qualified()),
-        }
-    }
-
     /// 该拉取目标的来源 source（id namespace 派生）：封面搭车投递时定来源用。
     pub fn source(&self) -> SourceKind {
         match self {
@@ -993,13 +984,13 @@ mod tests {
         assert!(a.cover().is_some(), "artist 头图取 avatar_url");
     }
 
-    /// dedup_key 跨类型不碰撞、同实体稳定。
+    /// 专辑和歌单即使源内 ID 相同，也对应不同的详情请求。
     #[test]
-    fn dedup_key_is_per_entity() {
+    fn detail_fetch_distinguishes_entity_types() {
         let al = DetailFetch::AlbumDetail(AlbumId::new(SourceKind::NETEASE, "x"));
         let pl = DetailFetch::PlaylistDetail(PlaylistId::new(SourceKind::NETEASE, "x"));
-        assert_ne!(al.dedup_key(), pl.dedup_key(), "裸值同但类型不同 → 键不同");
-        assert_eq!(al.dedup_key(), al.clone().dedup_key(), "同实体键稳定");
+        assert_ne!(al, pl);
+        assert_eq!(al, al.clone());
     }
 
     /// 栈：rooted→current=root depth0；push→depth1 current=新帧；pop→回 root true；root 处 pop=false。

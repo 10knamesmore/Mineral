@@ -12,22 +12,20 @@ use mineral_channel_core::{
 };
 use mineral_model::{Album, ArtistId, PlaylistId, RefreshScope, SearchKind, SourceKind};
 use parking_lot::Mutex;
-use rustc_hash::FxHashMap;
-use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 
-use crate::ChannelFetchKind;
-use crate::SearchStream;
-use crate::TaskOutcome;
 use crate::event::TaskEvent;
 use crate::handle::TaskHandle;
 use crate::id::{Priority, TaskId};
-use crate::kind::ChannelFetchKindTag;
-use crate::kind::TaskKind;
+use crate::kind::{ChannelFetchKind, ChannelFetchKindTag, TaskKind};
 use crate::lanes::channel_fetch::{ChannelFetchLane, DispatchError, Job as ChannelFetchJob};
 use crate::lanes::playlist_write::{Job as PlaylistWriteJob, PlaylistWriteLane};
-use crate::ongoing::{Bind, Ongoing};
+use crate::ongoing::{Bind, Ongoing, Snapshot};
+use crate::outcome::TaskOutcome;
 use crate::read_cache::ReadCache;
+use crate::search::SearchStream;
 
 /// A queued operation either failed to execute, failed at its source, or was cancelled.
 #[derive(Debug, Error)]
@@ -100,7 +98,7 @@ struct Inner {
     /// Source caches become reusable only after a complete fresh read.
     read_cache: Arc<ReadCache>,
 
-    /// 中央 ongoing 状态(任务表 + dedup 索引)。
+    /// 任务登记、取消和完成句柄共享。
     ongoing: Arc<Ongoing>,
 
     /// 中央事件 buffer(纯 [`TaskEvent`] 事实,可 serde):lane worker 推、消费方
@@ -112,17 +110,6 @@ struct Inner {
 
     /// PlaylistWrite lane(per-source 单 worker 串行)。
     playlist_write: PlaylistWriteLane,
-}
-
-/// `Scheduler::snapshot` 的返回:当前 running 数与按 fetch kind 的拆分。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Snapshot {
-    /// 全部 running 任务总数。
-    pub running: usize,
-
-    /// `ChannelFetch` 任务按 [`ChannelFetchKindTag`] 细分(其它种类不在此 map)。
-    /// UI 用它显示 `pl:1 tr:2 song:1 lyr:0 ♥:0` 级别的拆分。
-    pub by_kind: FxHashMap<ChannelFetchKindTag, usize>,
 }
 
 impl Scheduler {
@@ -153,7 +140,7 @@ impl Scheduler {
         let (id, cancel) = self
             .inner
             .ongoing
-            .track(TaskKind::ChannelFetch(kind.clone()), priority);
+            .track(TaskKind::ChannelFetch(kind.clone()));
         let mut active = ActiveOperation {
             ongoing: Arc::clone(&self.inner.ongoing),
             events: Arc::clone(&self.inner.events),
@@ -221,7 +208,7 @@ impl Scheduler {
         stores: &[Arc<dyn NamespaceStore>],
         library: Option<Arc<dyn LibraryStore>>,
     ) -> Self {
-        let ongoing = Arc::new(Ongoing::new());
+        let ongoing = Arc::new(Ongoing::default());
         let events = Arc::new(Mutex::new(Vec::<TaskEvent>::new()));
         let channel_fetch = ChannelFetchLane::spawn(
             channels,
@@ -243,16 +230,11 @@ impl Scheduler {
         }
     }
 
-    /// 提交一个任务。
-    ///
-    /// # 行为
-    ///   - 若已存在同 `dedup_key` 的进行中任务且新优先级 ≤ 旧优先级,直接返回旧 handle 的副本。
-    ///   - 若已存在但新优先级更高,旧任务被 cancel,新任务进对应优先级队列。
-    ///   - 否则按种类路由到对应 lane。
+    /// 提交任务。相同的 [`TaskKind`] 共享完成句柄；优先级提高时取消旧任务并重新排队。
     pub fn submit(&self, kind: TaskKind, priority: Priority) -> TaskHandle {
         let _publication =
             matches!(&kind, TaskKind::ChannelFetch(_)).then(|| self.inner.events.lock());
-        match self.inner.ongoing.bind(kind.clone(), priority) {
+        match self.inner.ongoing.bind(&kind, priority) {
             Bind::Shared(handle) => {
                 mineral_log::debug!(target: "scheduler", kind = ?kind, "submit deduped to existing task");
                 handle
@@ -276,8 +258,8 @@ impl Scheduler {
         id: TaskId,
         kind: TaskKind,
         priority: Priority,
-        cancel: tokio_util::sync::CancellationToken,
-        done_tx: tokio::sync::oneshot::Sender<crate::outcome::TaskOutcome>,
+        cancel: CancellationToken,
+        done_tx: oneshot::Sender<TaskOutcome>,
     ) {
         match kind {
             TaskKind::ChannelFetch(k) => {
@@ -339,10 +321,6 @@ impl Scheduler {
 
     /// 当前调度状态快照。
     pub fn snapshot(&self) -> Snapshot {
-        let counts = self.inner.ongoing.snapshot();
-        Snapshot {
-            running: counts.running,
-            by_kind: counts.by_kind,
-        }
+        self.inner.ongoing.snapshot()
     }
 }

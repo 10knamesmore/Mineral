@@ -129,7 +129,7 @@ macro_rules! define_id {
                 self.value.as_str()
             }
 
-            /// 全局唯一的限定字符串 `namespace:value`(任务去重键等用)。
+            /// 包含来源的限定字符串 `namespace:value`。
             #[inline]
             pub fn qualified(&self) -> ::std::string::String {
                 ::std::format!("{:?}:{}", self.namespace, self.value)
