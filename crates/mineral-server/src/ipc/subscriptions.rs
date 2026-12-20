@@ -162,8 +162,7 @@ impl Subscriptions {
             }
             SubscriptionTopic::DownloadsDetail => {
                 let handle = tokio::spawn(pump_downloads_detail(
-                    services.publishers.downloads_detail(),
-                    services.publishers.downloads_delta(),
+                    services.downloads.snapshots(),
                     request.id,
                     Arc::clone(&resync),
                     out.clone(),

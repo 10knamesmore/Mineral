@@ -1,12 +1,13 @@
 //! 服务能力与实际队列操作的接线：按名称跨重载执行，不暴露 daemon 配置。
 
 use std::path::Path;
+use std::sync::Arc;
 
 use mineral_protocol::{Event, QueueEditOutcome, QueueOp, Subscription};
 use mineral_script::{ScriptHost, ScriptRuntime, ScriptSender, WatchdogConfig, install_daemon_api};
 use mineral_test::song;
 
-use super::fixtures::core_with_events;
+use super::fixtures::{config_and_downloads, core_with_events};
 use crate::client::ClientHandle;
 use crate::media_cache::MediaCache;
 use crate::persistence::ServerStore;
@@ -64,14 +65,15 @@ async fn service_names_dispatch_stably_across_reload_and_disappear_on_detach()
         events,
         Some(sender.clone()),
     )?;
-    core.set_config_base(loaded.tree);
-    let info = core.service_info();
+    let (config, _) = config_and_downloads(&core)?;
+    config.set_config_base(loaded.tree);
+    let info = config.service_info();
     assert_eq!(info.queue_transforms, vec!["keep first", "keep second"]);
     assert_eq!(
         updates.try_recv()?,
         Event::ServiceInfoChanged { info: info.clone() }
     );
-    let client = ClientHandle::new(core.clone(), 1);
+    let client = ClientHandle::new(core.clone(), Arc::clone(&config), 1);
     assert_eq!(
         client.replay_frames(&[Subscription::ServiceInfo]).await,
         vec![Event::ServiceInfoChanged { info }]
@@ -84,15 +86,15 @@ async fn service_names_dispatch_stably_across_reload_and_disappear_on_detach()
         .ok_or_else(|| color_eyre::eyre::eyre!("reloaded daemon VM unavailable"))?;
     let new_runtime = ScriptRuntime::spawn(lua, host, watchdog, &sender)?;
     drop(runtime);
-    core.set_config_base(reloaded.tree);
+    config.set_config_base(reloaded.tree);
     assert_eq!(
-        core.service_info().queue_transforms,
+        config.service_info().queue_transforms,
         vec!["keep second", "keep first"]
     );
     assert_eq!(
         updates.try_recv()?,
         Event::ServiceInfoChanged {
-            info: core.service_info()
+            info: config.service_info()
         }
     );
     core.replace_queue(
@@ -116,8 +118,8 @@ async fn service_names_dispatch_stably_across_reload_and_disappear_on_detach()
         vec![song("b")]
     );
 
-    let available = core.service_info();
-    core.apply_config_overrides(vec![mineral_script::ConfigOverrideOp {
+    let available = config.service_info();
+    config.apply_config_overrides(vec![mineral_script::ConfigOverrideOp {
         path: "queue.transforms".to_owned(),
         value: Some(mineral_protocol::BusValue::Array(vec![
             mineral_protocol::BusValue::Map(vec![(
@@ -126,14 +128,14 @@ async fn service_names_dispatch_stably_across_reload_and_disappear_on_detach()
             )]),
         ])),
     }]);
-    assert_eq!(core.service_info(), available);
+    assert_eq!(config.service_info(), available);
     assert_eq!(
         updates.try_recv()?,
         Event::Failure(mineral_protocol::FailureNotice::ConfigOverrideRejected {
             path: "queue.transforms".to_owned(),
         })
     );
-    core.apply_config_overrides(vec![mineral_script::ConfigOverrideOp {
+    config.apply_config_overrides(vec![mineral_script::ConfigOverrideOp {
         path: "queue.transforms".to_owned(),
         value: None,
     }]);
@@ -141,12 +143,12 @@ async fn service_names_dispatch_stably_across_reload_and_disappear_on_detach()
 
     sender.detach();
     drop(new_runtime);
-    core.set_config_base(crate::config::default_daemon_tree()?);
-    assert!(core.service_info().queue_transforms.is_empty());
+    config.set_config_base(crate::config::default_daemon_tree()?);
+    assert!(config.service_info().queue_transforms.is_empty());
     assert_eq!(
         updates.try_recv()?,
         Event::ServiceInfoChanged {
-            info: core.service_info()
+            info: config.service_info()
         }
     );
     Ok(())

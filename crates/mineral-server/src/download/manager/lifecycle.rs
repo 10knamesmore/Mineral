@@ -1,10 +1,8 @@
 //! Download commands and read-only snapshots; only the manager task changes lifecycle state.
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Duration;
 
-use mineral_channel_core::MusicChannel;
 use mineral_model::BitRate;
 use mineral_playback::PlaybackRegistry;
 use mineral_protocol::{DownloadId, DownloadStatus, DownloadTarget};
@@ -12,6 +10,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use super::scheduler::run_downloads;
 use super::state::{DownloadSnapshot, ManagerState};
+use crate::complete_playlist::CompletePlaylists;
 
 /// Failure to accept a Stop request.
 #[derive(Debug, thiserror::Error)]
@@ -30,8 +29,7 @@ pub(crate) struct DownloadRuntime {
     /// Permanent export root; `None` makes Song attempts fail as unavailable.
     pub(crate) music_dir: Option<PathBuf>,
 
-    /// Catalog channels used only to expand playlist snapshots.
-    pub(crate) channels: Vec<Arc<dyn MusicChannel>>,
+    pub(crate) playlists: CompletePlaylists,
 
     /// Source-neutral media providers used by Song attempts.
     pub(crate) playback: PlaybackRegistry,
@@ -39,7 +37,7 @@ pub(crate) struct DownloadRuntime {
     /// Script interception gate used before opening download media.
     pub(crate) hooks: crate::hook_bridge::HookGate,
 
-    /// Post-commit metadata tagging queue.
+    /// Tags attempt-owned partials before publication.
     pub(crate) tagging: crate::tagging::TaggingQueue,
 
     /// Wire and script lifecycle notifications.

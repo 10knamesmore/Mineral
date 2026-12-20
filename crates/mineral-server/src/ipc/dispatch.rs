@@ -9,7 +9,7 @@ use mineral_protocol::{
 };
 
 use crate::client::ClientHandle;
-use crate::download::StopError;
+use crate::download::{DownloadManager, StopError};
 
 /// 需要并发执行的慢请求(自带业务语义)。
 pub(crate) enum AsyncRequest {
@@ -139,10 +139,6 @@ pub(crate) fn execute_sync(client: &ClientHandle, request: Request) -> Operation
             client.refresh_collections(&scope);
             OperationResult::Applied
         }
-        Request::Download(target) => {
-            client.download(target);
-            OperationResult::Accepted
-        }
         Request::ChannelCaps => query(Response::ChannelCaps(client.channel_caps())),
         Request::ServiceInfo => query(Response::ServiceInfo(client.service_info())),
         Request::DaemonInfo => query(Response::DaemonInfo {
@@ -173,10 +169,10 @@ pub(crate) fn execute_sync(client: &ClientHandle, request: Request) -> Operation
 
 /// 在有序请求路径等待 Stop 受理，保持它与后续下载操作的顺序。
 pub(crate) async fn execute_stop_download(
-    client: &ClientHandle,
+    downloads: &DownloadManager,
     id: &DownloadId,
 ) -> OperationResult {
-    match client.stop_download(id).await {
+    match downloads.stop(id).await {
         Ok(()) => OperationResult::Applied,
         Err(error) => {
             let kind = match error {

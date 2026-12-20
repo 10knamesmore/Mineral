@@ -1,5 +1,6 @@
 //! The download task owns admission, progress, completion, and graceful writer shutdown.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,7 +12,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep};
 use tokio_util::sync::CancellationToken;
 
-use super::admission::{Lane, admit_song, apply_playlist, expand_playlist};
+use super::admission::{admit_song, apply_playlist};
 use super::completion::finish_attempt;
 use super::lifecycle::{Command, DownloadRuntime, stop_all, stop_download};
 use super::state::{DownloadSnapshot, ManagerState, pop_queued};
@@ -62,22 +63,33 @@ pub(super) async fn run_downloads(
     let (events_tx, mut events_rx) = mpsc::unbounded_channel();
     let mut attempts = FuturesUnordered::new();
     let mut playlists = FuturesUnordered::new();
+    let mut pending = VecDeque::new();
+    let reader = &runtime.playlists;
     let publish = sleep(SNAPSHOT_DELAY);
     tokio::pin!(publish);
     let mut changed = false;
 
     let shutdown_reply = loop {
+        while playlists.len() < state.max_concurrent {
+            let Some(id) = pending.pop_front() else { break };
+            playlists.push(async move {
+                let result = reader.read(&id).await;
+                (id, result)
+            });
+        }
         while let Some(attempt) = take_next(&mut state) {
             attempts.push(run_attempt(&runtime, attempt, events_tx.clone()));
         }
         tokio::select! {
             command = commands.recv() => match command {
                 Some(Command::Submit(DownloadTarget::Song(song))) => {
-                    admit_song(&mut state, &runtime, &song, DownloadOrigin::Direct, Lane::Direct);
+                    admit_song(&mut state, song, DownloadOrigin::Direct);
                 }
                 Some(Command::Submit(DownloadTarget::Playlist(id))) => {
-                    state.preparing_playlists += 1;
-                    playlists.push(expand_playlist(&runtime, id));
+                    if !state.preparing_playlists.insert(id.clone()) {
+                        continue;
+                    }
+                    pending.push_back(id);
                 }
                 Some(Command::Configure { quality, max_concurrent }) => {
                     state.quality = quality;
@@ -96,7 +108,7 @@ pub(super) async fn run_downloads(
                 continue;
             }
             Some((id, result)) = playlists.next(), if !playlists.is_empty() => {
-                apply_playlist(&mut state, &runtime, id, result);
+                apply_playlist(&mut state, &runtime.notify, id, result);
             }
             () = &mut publish, if changed => {
                 snapshots.send_replace(state.snapshot());
@@ -114,7 +126,8 @@ pub(super) async fn run_downloads(
     // Reject further commands, cancel catalog queries, and keep polling downloads until writers exit.
     drop(commands);
     drop(playlists);
-    state.preparing_playlists = 0;
+    drop(pending);
+    state.preparing_playlists.clear();
     stop_all(&mut state);
     runtime.tagging.stop_collecting();
     state.finish_wave_if_idle();

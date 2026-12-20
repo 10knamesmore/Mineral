@@ -13,12 +13,16 @@ use mineral_task::Scheduler;
 use tokio::net::UnixListener;
 use tokio::sync::{Notify, broadcast};
 
-use crate::config::ServerConfig;
+use crate::complete_playlist::CompletePlaylists;
+use crate::config::{ConfigHost, ServerConfig};
+use crate::download::{DownloadManager, DownloadRuntime};
+use crate::hook_bridge::HookGate;
 use crate::ipc::{ConnectionCounters, SessionServices};
 use crate::media_cache::MediaCache;
 use crate::pcm_relay::PcmRelay;
 use crate::player::PlayerCore;
 use crate::publisher::DomainPublishers;
+use crate::tagging::TaggingQueue;
 
 /// Catalog channels and playback providers assembled for one server process.
 #[non_exhaustive]
@@ -42,6 +46,12 @@ impl SourceBackends {
 pub struct Server {
     /// PlayerCore — 业务状态 + 自治 auto-next + events 中继。
     player: PlayerCore,
+
+    downloads: DownloadManager,
+
+    playlists: CompletePlaylists,
+
+    config: Arc<ConfigHost>,
 
     /// 领域发布器 — 会话订阅的共享快照源。
     publishers: DomainPublishers,
@@ -96,6 +106,40 @@ impl Server {
         // 每个订阅者最多保留 256 条 advisory event；落后的 event_pump 收 Lagged 并跳过旧帧。
         let (events, _) = broadcast::channel::<Event>(/*capacity*/ 256);
         let notify = crate::notify::Notifier::new(events.clone(), script);
+        let playlists = CompletePlaylists::new(channels);
+        let tagging_http = reqwest::Client::builder().build().ok();
+        if tagging_http.is_none() {
+            mineral_log::warn!(target: "download", "HTTP client 构建失败,封面打标不可用");
+        }
+        let tagging = TaggingQueue::spawn(
+            *config.download().tagging(),
+            channels,
+            tagging_http.as_ref(),
+            *config.download().tagging_workers(),
+        );
+        let downloads = DownloadManager::spawn(
+            DownloadRuntime {
+                music_dir: music_dir.clone(),
+                playlists: playlists.clone(),
+                playback: sources.playback.clone(),
+                hooks: HookGate::new(
+                    notify.script_sender(),
+                    Duration::from_millis(*config.hook_timeout_ms()),
+                ),
+                tagging: tagging.clone(),
+                notify: notify.clone(),
+                stats: stats.clone(),
+                speed_tick: Duration::from_millis(*config.timing().download_speed_tick_ms()),
+            },
+            *config.download().quality(),
+            *config.download().max_concurrent(),
+        );
+        let config_host = Arc::new(ConfigHost::new(
+            config_tree,
+            notify.clone(),
+            stats.clone(),
+            downloads.clone(),
+        )?);
         let player = PlayerCore::spawn(
             audio,
             scheduler,
@@ -104,13 +148,11 @@ impl Server {
                 persist,
                 media_cache,
                 music_dir,
+                tagging,
             },
-            crate::player::SpawnConfig {
-                slices: &config,
-                tree: config_tree,
-            },
+            &config,
             crate::player::Sinks { notify, stats },
-        )?;
+        );
         // 读回上次会话:恢复播放模式(其余字段仅打日志,不自动恢复队列/进度)。
         // 同步 await:保证在 serve / 首次 PlayerSync 之前生效,client 一连上看到的就是恢复后的模式。
         let session_restored = restore_last_session(&player).await;
@@ -126,7 +168,7 @@ impl Server {
             .daemon_started(audio_backend, session_restored);
         player.load_library();
         let pcm = PcmRelay::spawn(spectrum_tap, player.audio().clone());
-        let publishers = crate::publisher::spawn(&player, events.clone(), pcm);
+        let publishers = crate::publisher::spawn(&player, &downloads, events.clone(), pcm);
         let connections = Arc::new(ConnectionCounters::new());
         tokio::spawn(heartbeat(
             player.clone(),
@@ -136,6 +178,9 @@ impl Server {
         mineral_log::debug!(target: "server", "server components ready");
         Ok(Self {
             player,
+            downloads,
+            playlists,
+            config: config_host,
             publishers,
             connections,
             events,
@@ -156,7 +201,13 @@ impl Server {
     /// # Params:
     ///   - `pumps`: [`crate::ScriptParts::spawn_runtime`] 拆出的泵接线件
     pub fn attach_script_pumps(&self, pumps: crate::ScriptPumps) -> crate::ScriptReloadParts {
-        pumps.start(self.player.clone(), self.events.clone())
+        pumps.start(
+            self.player.clone(),
+            self.downloads.clone(),
+            self.playlists.clone(),
+            Arc::clone(&self.config),
+            self.events.clone(),
+        )
     }
 
     /// 接入系统媒体服务(Linux MPRIS):上报当前播放、响应媒体键 / 桌面控件。
@@ -170,7 +221,7 @@ impl Server {
     /// 消费 server 句柄。daemon 关停路径在 accept loop 结束后调用,
     /// 随后由 Tokio runtime 退出终止其余后台任务。
     pub async fn shutdown(self) {
-        if let Err(error) = self.player.shutdown_downloads().await {
+        if let Err(error) = self.downloads.shutdown().await {
             mineral_log::error!(target: "download", error = mineral_log::chain(&error), "download manager exited without confirming writer shutdown");
         }
         drop(self);
@@ -190,6 +241,8 @@ impl Server {
         let services = Arc::new(SessionServices {
             connections: Arc::clone(&self.connections),
             publishers: self.publishers.clone(),
+            downloads: self.downloads.clone(),
+            config: Arc::clone(&self.config),
             shutdown: Arc::clone(&self.shutdown),
         });
         crate::ipc::run(listener, &self.player, services).await

@@ -3,6 +3,7 @@
 //! [`Server`] 持有音频引擎、来源和事件发布器，通过 [`Server::serve`] 接受 Unix socket 连接。
 
 mod client;
+mod complete_playlist;
 pub mod config;
 mod download;
 mod envelope;

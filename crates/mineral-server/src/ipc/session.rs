@@ -6,8 +6,8 @@
 use std::sync::Arc;
 
 use mineral_protocol::{
-    CloseReason, MessageBatch, RejectReason, Request, ServerHello, SessionMessage, SessionRequest,
-    SessionResult, SocketWire, Wire, WireSink, WireSource,
+    CloseReason, MessageBatch, OperationResult, RejectReason, Request, ServerHello, SessionMessage,
+    SessionRequest, SessionResult, SocketWire, Wire, WireSink, WireSource,
 };
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Notify, mpsc};
@@ -16,6 +16,8 @@ use super::connections::{ConnectionCounters, ConnectionLifetime};
 use super::dispatch;
 use super::subscriptions::Subscriptions;
 use crate::client::ClientHandle;
+use crate::config::ConfigHost;
+use crate::download::DownloadManager;
 use crate::player::PlayerCore;
 use crate::publisher::DomainPublishers;
 
@@ -41,6 +43,10 @@ pub(crate) struct SessionServices {
     /// 领域发布器。
     pub(crate) publishers: DomainPublishers,
 
+    pub(crate) downloads: DownloadManager,
+
+    pub(crate) config: Arc<ConfigHost>,
+
     /// daemon 级关停通知。
     pub(crate) shutdown: Arc<Notify>,
 }
@@ -53,7 +59,7 @@ pub(crate) async fn run(
 ) -> Result<(), crate::Error> {
     loop {
         let (stream, _addr) = listener.accept().await?;
-        let mut connection = services.connections.connect(player);
+        let mut connection = services.connections.connect(player, &services.config);
         let conn_id = connection.id;
         mineral_log::info!(target: "ipc", conn_id, "client connected");
         let services = Arc::clone(&services);
@@ -180,14 +186,7 @@ async fn read_loop(
             match message {
                 SessionMessage::Requests(requests) => {
                     for request in requests {
-                        handle_request(
-                            request,
-                            client,
-                            out,
-                            &services.shutdown,
-                            &mut subscriptions,
-                        )
-                        .await;
+                        handle_request(request, client, out, services, &mut subscriptions).await;
                     }
                 }
                 SessionMessage::Subscribe(request) => {
@@ -216,7 +215,7 @@ async fn handle_request(
     request: SessionRequest,
     client: &ClientHandle,
     out: &mpsc::Sender<SessionMessage>,
-    shutdown: &Arc<Notify>,
+    services: &SessionServices,
     subscriptions: &mut Subscriptions,
 ) {
     let id = request.id;
@@ -232,7 +231,13 @@ async fn handle_request(
         return;
     }
     let result = match request.request {
-        Request::StopDownload(id) => dispatch::execute_stop_download(client, &id).await,
+        Request::Download(target) => {
+            services.downloads.submit(target);
+            OperationResult::Accepted
+        }
+        Request::StopDownload(id) => {
+            dispatch::execute_stop_download(&services.downloads, &id).await
+        }
         Request::SetAudioOutput(target) => match client.set_audio_output(target).await {
             Ok(()) => mineral_protocol::OperationResult::Applied,
             Err(error) => dispatch::failure(&error, dispatch::audio_failure_kind(&error)),
@@ -261,7 +266,7 @@ async fn handle_request(
                         result: result.clone(),
                     }]))
                     .await;
-                shutdown.notify_one();
+                services.shutdown.notify_one();
                 return;
             }
             result

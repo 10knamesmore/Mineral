@@ -1,17 +1,19 @@
 //! [`ClientHandle`]:daemon 内部业务调用面。
 
+use std::sync::Arc;
+
 use mineral_channel_core::ChannelCaps;
 use mineral_common::revision::Revision;
 use mineral_model::{RefreshScope, SearchKind, Song, SongId, SourceKind};
 use mineral_protocol::{
-    DownloadId, DownloadTarget, Event, PlayMode, PlayQueueError, PlayerSync, PlayerVersions,
-    QueueContextWire, QueueEditOutcome, QueueOp, SongStatsWire,
+    Event, PlayMode, PlayQueueError, PlayerSync, PlayerVersions, QueueContextWire,
+    QueueEditOutcome, QueueOp, SongStatsWire,
 };
 use mineral_task::{Priority, Scheduler, SearchPayload, TaskEvent, TaskKind};
 use tokio::sync::watch;
 
 use super::wire::{edited_song_id, queue_context_from_wire, stats_queue_op};
-use crate::download::StopError;
+use crate::config::ConfigHost;
 use crate::player::PlayerCore;
 
 /// 同一条 IPC 连接的请求和订阅共用一个连接 ID。
@@ -19,6 +21,8 @@ use crate::player::PlayerCore;
 pub(crate) struct ClientHandle {
     /// Player 业务核心(队列/播放模式/任务调度)。
     player: PlayerCore,
+
+    config: Arc<ConfigHost>,
 
     /// 终端上报按连接 ID 保存和清理。
     conn: u64,
@@ -48,8 +52,12 @@ impl ClientHandle {
         self.player.audio().select_output(target).await
     }
 
-    pub(crate) fn new(player: PlayerCore, conn: u64) -> Self {
-        Self { player, conn }
+    pub(crate) fn new(player: PlayerCore, config: Arc<ConfigHost>, conn: u64) -> Self {
+        Self {
+            player,
+            config,
+            conn,
+        }
     }
 
     /// 切换一首歌的 love(♥)状态:本地 persist 事实来源必写 + 尽力镜像远端,返回切换后的新态。
@@ -207,7 +215,7 @@ impl ClientHandle {
 
     /// 当前 daemon 服务能力，供查询与订阅重放使用。
     pub(crate) fn service_info(&self) -> mineral_protocol::ServiceInfo {
-        self.player.service_info()
+        self.config.service_info()
     }
 
     /// 按握手订阅集组装重放帧:各订阅类别的当前状态快照,先于实时流下发,
@@ -515,22 +523,6 @@ impl ClientHandle {
 
     pub(crate) fn refresh_collections(&self, scope: &RefreshScope) {
         self.player.refresh_collections(scope);
-    }
-
-    /// 提交单曲 / 歌单下载。
-    ///
-    /// # Params:
-    ///   - `target`: 下载目标
-    pub(crate) fn download(&self, target: DownloadTarget) {
-        self.player.download(target)
-    }
-
-    /// 等待下载管理任务受理 Stop；活动 writer 随后协作退出。
-    ///
-    /// # Params:
-    ///   - `id`: 下载 id
-    pub(crate) async fn stop_download(&self, id: &DownloadId) -> Result<(), StopError> {
-        self.player.stop_download(id).await
     }
 
     /// 上报终端 UI 状态。

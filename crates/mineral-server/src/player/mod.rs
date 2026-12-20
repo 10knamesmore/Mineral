@@ -2,7 +2,6 @@
 
 mod context;
 mod control;
-mod download_control;
 mod maintenance;
 mod song_playback;
 mod startup;
@@ -10,7 +9,7 @@ mod transport;
 
 pub(crate) use context::Inner;
 pub use context::PlayerCore;
-pub(crate) use startup::{PlayerStorage, Sinks, SpawnConfig};
+pub(crate) use startup::{PlayerStorage, Sinks};
 
 #[cfg(test)]
 mod tests;

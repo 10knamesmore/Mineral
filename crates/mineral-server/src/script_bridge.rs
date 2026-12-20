@@ -7,8 +7,7 @@
 
 use std::sync::Arc;
 
-use mineral_channel_core::finish_playlist;
-use mineral_model::{CachePolicy, SongId};
+use mineral_model::SongId;
 use mineral_playback::PlaybackRequest;
 use mineral_protocol::{DownloadTarget, Event};
 use mineral_script::mlua::Lua;
@@ -21,6 +20,9 @@ use tokio::sync::broadcast;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio_util::sync::CancellationToken;
 
+use crate::complete_playlist::CompletePlaylists;
+use crate::config::ConfigHost;
+use crate::download::DownloadManager;
 use crate::player::PlayerCore;
 
 /// A script query cannot be served by the currently registered sources.
@@ -29,10 +31,6 @@ enum QueryError {
     /// Playback provider is absent for the requested source.
     #[error("no playback provider for source {0:?}")]
     MissingProvider(mineral_model::SourceKind),
-
-    /// Catalog channel is absent for the requested source.
-    #[error("no channel for source {0:?}")]
-    MissingChannel(mineral_model::SourceKind),
 
     /// Provider resolved media without a direct URL.
     #[error("{0} has no direct media capability")]
@@ -179,17 +177,13 @@ pub struct ScriptReloadParts {
 pub(crate) type ApplyConfigBase = Arc<dyn Fn(serde_json::Value) + Send + Sync>;
 
 impl ScriptPumps {
-    /// 接上两条泵:脚本命令 → player 执行面;脚本推送 → event hub。
-    ///
-    /// # Params:
-    ///   - `player`: 命令执行面
-    ///   - `sink`: event hub 发送端
-    ///
-    /// # Return:
-    ///   热重载接线件(daemon 入口交给 reloader)。
+    /// 接上脚本命令和事件推送，返回 daemon 热重载所需的句柄。
     pub(crate) fn start(
         self,
         player: PlayerCore,
+        downloads: DownloadManager,
+        playlists: CompletePlaylists,
+        config: Arc<ConfigHost>,
         sink: broadcast::Sender<Event>,
     ) -> ScriptReloadParts {
         let Self {
@@ -202,8 +196,8 @@ impl ScriptPumps {
         // player 随后被泵任务 move 走,先留一份埋点句柄给重载器。
         let stats = player.inner.stats.clone();
         let apply_config_base: ApplyConfigBase = {
-            let player = player.clone();
-            Arc::new(move |tree| player.set_config_base(tree))
+            let config = Arc::clone(&config);
+            Arc::new(move |tree| config.set_config_base(tree))
         };
         // 配置落型时还没有运行期 channel 集;这里诊断没有对应 channel 的策展键。
         {
@@ -235,7 +229,7 @@ impl ScriptPumps {
         });
         tokio::spawn(async move {
             while let Some(cmd) = cmd_rx.recv().await {
-                apply_cmd(&player, cmd);
+                apply_cmd(&player, &downloads, &playlists, &config, cmd);
             }
         });
         ScriptReloadParts {
@@ -346,8 +340,13 @@ fn record_store_write(
         });
 }
 
-/// 把一条脚本命令落到 player 执行面(与 client Request 同一些方法)。
-fn apply_cmd(player: &PlayerCore, cmd: ScriptCmd) {
+fn apply_cmd(
+    player: &PlayerCore,
+    downloads: &DownloadManager,
+    playlists: &CompletePlaylists,
+    config: &ConfigHost,
+    cmd: ScriptCmd,
+) {
     // 传输类命令(暂停 / 跳转 / 音量 / 模式)一律走 PlayerCore 的 transport 方法,与
     // client Handler 同一执行 + 埋点出口——脚本操作以 actor=Script 入库。
     match cmd {
@@ -401,7 +400,7 @@ fn apply_cmd(player: &PlayerCore, cmd: ScriptCmd) {
             });
             match song {
                 Some(song) => {
-                    player.download(DownloadTarget::Song(Box::new(song)));
+                    downloads.submit(DownloadTarget::Song(Box::new(song)));
                 }
                 None => mineral_log::warn!(
                     target: "script",
@@ -478,20 +477,14 @@ fn apply_cmd(player: &PlayerCore, cmd: ScriptCmd) {
         }
         ScriptCmd::LibraryTracks { playlist, query } => {
             let player = player.clone();
+            let playlists = playlists.clone();
             tokio::spawn(async move {
-                let Some(channel) = player.channel_for(playlist.namespace()).cloned() else {
-                    let error = QueryError::MissingChannel(playlist.namespace());
-                    resolve_err(&player, query, error);
-                    return;
-                };
-                match finish_playlist(channel.playlist_detail(&playlist, CachePolicy::UseCache))
-                    .await
-                {
+                match playlists.read(&playlist).await {
                     Ok(playlist) => {
                         resolve_ok(
                             &player,
                             query,
-                            ResolveValue::PlaylistEntries(playlist.playlist.entries),
+                            ResolveValue::PlaylistEntries(playlist.entries),
                         );
                     }
                     Err(e) => {
@@ -528,7 +521,7 @@ fn apply_cmd(player: &PlayerCore, cmd: ScriptCmd) {
                         },
                     });
             }
-            player.apply_config_overrides(ops);
+            config.apply_config_overrides(ops);
         }
         ScriptCmd::SetLoved { song, loved } => {
             let player = player.clone();

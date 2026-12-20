@@ -1,15 +1,14 @@
 //! In-memory state owned by the Song download manager.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use mineral_common::revision::Revision;
-use mineral_model::{BitRate, SongId};
+use mineral_model::{BitRate, PlaylistId, SongId};
 use mineral_protocol::{
     DownloadFailure, DownloadId, DownloadStatus, DownloadSummary, DownloadWave, SongDownloadView,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use tokio_util::sync::CancellationToken;
 
 /// Maximum terminal rows retained for the current daemon session.
@@ -52,8 +51,8 @@ pub(super) struct ManagerState {
     /// Maximum active Song attempts.
     pub(super) max_concurrent: usize,
 
-    /// Playlist snapshots currently being expanded.
-    pub(super) preparing_playlists: usize,
+    /// Deduplicates both pending and running playlist reads.
+    pub(super) preparing_playlists: FxHashSet<PlaylistId>,
 
     /// Whether a wave currently has unsettled Song downloads.
     pub(super) wave_open: bool,
@@ -77,12 +76,9 @@ pub(super) struct SongDownload {
     pub(super) admission_order: Revision,
 }
 
-/// Duplicate identity for one export request.
+/// Duplicate identity within a manager's fixed export root.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct DownloadKey {
-    /// Export root participates because it is part of file identity.
-    pub(super) export_root: Option<PathBuf>,
-
     /// Globally namespaced Song identity.
     pub(super) song_id: SongId,
 
@@ -103,7 +99,7 @@ impl ManagerState {
             next_admission: Revision::default(),
             quality,
             max_concurrent,
-            preparing_playlists: 0,
+            preparing_playlists: FxHashSet::default(),
             wave_open: false,
             wave: DownloadWave::default(),
             latest_wave: None,
@@ -125,7 +121,7 @@ impl ManagerState {
         DownloadSummary {
             active: self.active.len(),
             queued,
-            preparing_playlists: self.preparing_playlists,
+            preparing_playlists: self.preparing_playlists.len(),
             speed_bps,
             latest_wave: self.latest_wave.clone(),
         }
@@ -222,7 +218,11 @@ impl ManagerState {
             .rows
             .values()
             .any(|row| row.view.status == DownloadStatus::Queued);
-        if !self.wave_open || queued || !self.active.is_empty() || self.preparing_playlists > 0 {
+        if !self.wave_open
+            || queued
+            || !self.active.is_empty()
+            || !self.preparing_playlists.is_empty()
+        {
             return;
         }
         self.wave.sequence = self
