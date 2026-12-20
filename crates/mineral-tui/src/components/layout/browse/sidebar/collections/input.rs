@@ -17,7 +17,7 @@ impl CollectionList {
     pub(crate) fn selected_row_area(&self, area: Rect, library: &LibraryData) -> Rect {
         let rows = self.rows(library);
         let area = self.content_area(area);
-        let window = CollectionWindow::new(area, &rows, &self.active().scroll);
+        let window = CollectionWindow::new(area, rows.len(), &self.active().scroll);
         window
             .selected
             .and_then(|index| window.row_area(index))
@@ -42,6 +42,10 @@ impl CollectionList {
     /// 当前查询与输入焦点。
     pub(crate) fn search(&self) -> &SearchState {
         &self.active().search
+    }
+
+    pub(crate) fn filtering(&self, group: CollectionGroup) -> bool {
+        !self.state_for(group).search.query().is_empty()
     }
 
     /// 外部导航指定一个已有行；视口仍由布局准备更新。
@@ -109,10 +113,9 @@ impl CollectionList {
         let selected = self
             .rows(library)
             .get(self.active().scroll.sel())
-            .copied()
             .map(CollectionRef::id);
         self.active_mut().search.clear();
-        self.refresh(library, config);
+        self.refresh(library, config, self.group);
         let rows = self.rows(library);
         let index = selected.and_then(|id| rows.iter().position(|row| row.id() == id));
         let state = self.active_mut();
@@ -127,6 +130,12 @@ impl CollectionList {
         );
     }
 
+    pub(crate) fn paste_filter(&mut self, text: &str, library: &LibraryData, config: &TuiConfig) {
+        self.active_mut().search.insert_text(text);
+        self.refresh(library, config, self.group);
+        self.active_mut().scroll.place(0, 0);
+    }
+
     /// 编辑自己的过滤词，返回是否需要重启选择防抖。
     pub(crate) fn on_filter_key(
         &mut self,
@@ -137,7 +146,7 @@ impl CollectionList {
         match filter_input::edit(&mut self.active_mut().search, key) {
             filter_input::FilterEdit::Unchanged => false,
             filter_input::FilterEdit::Changed => {
-                self.refresh(library, config);
+                self.refresh(library, config, self.group);
                 self.active_mut().scroll.place(0, 0);
                 true
             }

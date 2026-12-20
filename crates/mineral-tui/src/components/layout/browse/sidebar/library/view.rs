@@ -100,14 +100,13 @@ impl crate::components::lifecycle::PaintView for TrackView<'_> {
             inputs.observe(&(entry.data.index, entry.loved));
         }
         let offset = self.list.scroll.offset(total, viewport);
-        let mut covers = Vec::new();
         for index in offset..offset.saturating_add(viewport).min(total) {
             if let Some(entry) = tracks.get(index) {
                 inputs.observe(entry);
-                covers.push(entry.data.song.cover_url.clone());
+                self.images
+                    .thumbnail_dependency(inputs, entry.data.song.cover_url.as_ref());
             }
         }
-        self.images.dependencies(inputs, covers);
     }
 
     fn paint(

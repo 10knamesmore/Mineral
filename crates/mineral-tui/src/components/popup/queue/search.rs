@@ -18,8 +18,8 @@ use super::row::RowHits;
 use crate::components::popup::component::OverlayResponse;
 use crate::render::cursor::cursor_spans;
 use crate::render::theme::Theme;
+use crate::runtime::filter::RowOrder;
 use crate::runtime::line_input::InputRequest;
-use crate::runtime::state::SearchState;
 
 impl QueueOverlay {
     /// 当前过滤词是否非空(过滤生效中)。
@@ -32,30 +32,20 @@ impl QueueOverlay {
         self.search.typing
     }
 
-    /// 队列过滤视图:给出**队列真实下标**序列。
-    ///
-    /// 无过滤词 → 恒等 `0..len`(保持播放顺序)。有词 → 命中歌名 / 别名 / 任一艺人 /
-    /// 专辑名取最高分,按分降序(等分保持队列原序,`sort_by_key` 稳定排序)。
-    /// 「最接近输入」在顶,与浏览页曲目过滤同序。
-    pub(super) fn visible(&self, ctx: &QueueInput<'_>) -> Vec<usize> {
-        let queue = &ctx.queue;
-        if !self.is_filtering() {
-            return (0..queue.len()).collect();
-        }
-        let mut scored: Vec<(u32, usize)> = queue
-            .iter()
-            .enumerate()
-            .filter_map(|(i, s)| song_score(&self.search, s).map(|sc| (sc, i)))
-            .collect();
-        scored.sort_by_key(|&(sc, _)| std::cmp::Reverse(sc));
-        scored.into_iter().map(|(_, i)| i).collect()
+    /// 编辑查询或替换队列后首次读取时重建，后续读取共享队列真实下标。
+    pub(super) fn visible(&self, ctx: &QueueInput<'_>) -> RowOrder {
+        self.order.get_or_init(|| {
+            let order = self.search.song_order(ctx.queue.iter());
+            mineral_log::debug!(target: "filter", tracks = ctx.queue.len(), matches = order.len(), "rebuilt queue filter");
+            order
+        }).clone()
     }
 
     /// 过滤视图当前光标对应的**队列真实下标**;空视图 → `None`。
     ///
     /// 脚本 ctx / cursor 记忆据此取选中歌——不能用过滤视图位(重排后会错指)。
     pub(crate) fn raw_cursor(&self, ctx: &QueueInput<'_>) -> Option<usize> {
-        self.visible(ctx).get(self.list.sel()).copied()
+        self.visible(ctx).get(self.list.sel())
     }
 
     /// 进入 `/` 输入态；已有过滤先展开回完整队列，第一处改词再定位到首个命中。
@@ -74,6 +64,7 @@ impl QueueOverlay {
         let selected = self.raw_cursor(ctx);
         let screen_row = self.list.sel().saturating_sub(self.list.scroll_target());
         self.search.clear();
+        self.order.take();
         self.last_sel_change = Instant::now();
         if let Some(raw) = selected {
             self.list.place(raw, screen_row);
@@ -98,7 +89,6 @@ impl QueueOverlay {
         key: &KeyEvent,
         ctx: &QueueInput<'_>,
     ) -> OverlayResponse {
-        let previous_query = self.search.query().to_owned();
         match key.code {
             KeyCode::Esc => self.clear_filter(ctx),
             KeyCode::Enter => self.search.typing = false,
@@ -111,13 +101,13 @@ impl QueueOverlay {
                     self.clear_filter(ctx);
                     self.search.typing = true;
                 } else if self.search.edit(InputRequest::DeletePrev) {
-                    self.list.place(0, 0);
+                    self.query_changed();
                 }
             }
             KeyCode::Char(_) if key.modifiers.contains(KeyModifiers::CONTROL) => {}
             KeyCode::Char(c) => {
                 self.search.edit(InputRequest::Insert(c));
-                self.list.place(0, 0);
+                self.query_changed();
             }
             KeyCode::Left => {
                 self.search.edit(InputRequest::Left);
@@ -133,10 +123,21 @@ impl QueueOverlay {
             }
             _ => {}
         }
-        if self.search.query() != previous_query {
-            self.last_sel_change = Instant::now();
-        }
         OverlayResponse::Consumed
+    }
+
+    fn query_changed(&mut self) {
+        self.order.take();
+        self.list.place(0, 0);
+        self.last_sel_change = Instant::now();
+    }
+
+    pub(crate) fn paste_filter(&mut self, text: &str) {
+        if self.is_typing() {
+            self.expansion.interrupt();
+            self.search.insert_text(text);
+            self.query_changed();
+        }
     }
 
     /// 顶栏标题里的 `/query` 输入片段(输入态额外画反色文本光标);无过滤 → 空。
@@ -202,28 +203,4 @@ impl QueueOverlay {
             .map(|m| m.hits)
             .unwrap_or_default()
     }
-}
-
-/// 一首歌对当前过滤词的最高匹配分:歌名 / 别名 / 任一艺人 / 专辑名取最高;无命中 → `None`。
-/// 与浏览页曲目过滤同口径(展示了别名就得能搜到它,故别名独立一段匹配)。
-fn song_score(search: &SearchState, song: &Song) -> Option<u32> {
-    let name = search.match_for(&song.name).map(|m| m.score);
-    let alias = song
-        .alias
-        .as_deref()
-        .and_then(|a| search.match_for(a).map(|m| m.score));
-    let artist = song
-        .artists
-        .iter()
-        .filter_map(|a| search.match_for(&a.name).map(|m| m.score))
-        .max();
-    let album = song
-        .album
-        .as_ref()
-        .and_then(|a| search.match_for(&a.name).map(|m| m.score));
-    name.into_iter()
-        .chain(alias)
-        .chain(artist)
-        .chain(album)
-        .max()
 }

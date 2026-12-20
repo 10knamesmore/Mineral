@@ -6,28 +6,29 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Cell, Row, Table};
 
-use mineral_model::SourceKind;
+use mineral_model::{CollectionIndex, SourceKind};
 
 use super::super::badge::search_badge;
 use super::{TrackInput, TrackList, TrackView};
 use crate::components::frame::PrepareCx;
 use crate::components::layout::shared::highlight::{alias_suffix, highlight_indices};
 use crate::components::layout::shared::list_expansion;
-use crate::components::layout::shared::list_minimap::{
-    MinimapCursor, MinimapEntry, render_minimap,
-};
+use crate::components::layout::shared::list_minimap::{MinimapCursor, MinimapEntry};
 use crate::components::layout::shared::marquee::{
     MarqueeCtx, RowMarquee, resolve_column_rects, row_marquee,
 };
-use crate::components::layout::shared::scroll_table::render_scroll_table;
+use crate::components::layout::shared::scroll_table::{PreparedMinimap, PreparedTable};
 use crate::components::layout::shared::text::display_width;
 use crate::components::layout::shared::thumbnails::{
-    THUMBNAIL_COLUMNS, declare_table_thumbnails, render_table_thumbnails,
+    THUMBNAIL_COLUMNS, declare_table_thumbnails, snapshot_thumbnails,
 };
+use crate::components::lifecycle::PaintView;
 use crate::render::theme::Theme;
 use crate::runtime::collection::CollectionRef;
 use crate::runtime::format::format_ms_opt;
 use crate::runtime::scroll::list::ScrollMotion;
+use crate::runtime::scroll::viewport::pin_cursor;
+use crate::runtime::state::FilteredListFrame;
 use crate::runtime::view_model::CollectionTrackView;
 
 /// Table 选中符；列矩形求解使用同一显示宽度。
@@ -124,10 +125,10 @@ impl crate::components::lifecycle::Prepare for TrackList {
     /// 更新本列表的显示状态；图片只声明需求，交由组合根协调。
     fn prepare(&mut self, area: Rect, input: TrackInput<'_>, cx: &mut PrepareCx<'_>) {
         let frame = cx.frame;
-        let theme = frame.theme;
         let advance = cx.advance;
         self.stable = matches!(cx.motion, ScrollMotion::Advancing { .. });
-        let total = self.rows(input).len();
+        let tracks = self.rows(input);
+        let total = tracks.len();
         let motion = cx.motion;
         let ticks = frame.cursor_ticks();
         let viewport = usize::from(area.height.saturating_sub(3));
@@ -148,41 +149,17 @@ impl crate::components::lifecycle::Prepare for TrackList {
         let selected = self.scroll.sel();
         let offset = self.scroll.offset(total, viewport);
         let visible = offset..offset.saturating_add(viewport).min(total);
-        let (title, covers, playing) = {
-            let tracks = self.rows(input);
-            let title = visible
-                .contains(&selected)
-                .then(|| tracks.get(selected))
-                .flatten()
-                .map(|entry| {
-                    (
-                        &entry.data.song.id,
-                        crate::components::layout::shared::marquee::song_title_width(
-                            &entry.data.song,
-                        ),
-                    )
-                })
-                .map(|(id, width)| (id.qualified(), width));
-            let covers = visible
-                .clone()
-                .map(|index| {
-                    tracks
-                        .get(index)
-                        .and_then(|entry| entry.data.song.cover_url.clone())
-                })
-                .collect::<Vec<_>>();
-            let playing = tracks
-                .iter()
-                .enumerate()
-                .filter_map(|(index, entry)| {
-                    input
-                        .playing
-                        .filter(|song| **song == entry.data.song.id)
-                        .map(|_| index)
-                })
-                .collect::<Vec<_>>();
-            (title, covers, playing)
-        };
+        let title = visible
+            .contains(&selected)
+            .then(|| tracks.get(selected))
+            .flatten()
+            .map(|entry| {
+                (
+                    &entry.data.song.id,
+                    crate::components::layout::shared::marquee::song_title_width(&entry.data.song),
+                )
+            })
+            .map(|(id, width)| (id.qualified(), width));
         if let Some((identity, width)) = title {
             self.title.prepare(&identity, width, title_w, frame.now);
         }
@@ -193,7 +170,7 @@ impl crate::components::lifecycle::Prepare for TrackList {
             declare_table_thumbnails(
                 &mut cx.images,
                 *column,
-                covers.iter().map(Option::as_ref),
+                visible.map(|index| tracks.get(index)?.data.song.cover_url.as_ref()),
                 phase,
             );
         }
@@ -201,80 +178,30 @@ impl crate::components::lifecycle::Prepare for TrackList {
             &mut self.scroll,
             total,
             super::super::preparation::minimap_track(area),
-            playing.into_iter(),
+            input.playing.into_iter().flat_map(|song| {
+                tracks.iter().enumerate().filter_map(move |(index, entry)| {
+                    (*song == entry.data.song.id).then_some(index)
+                })
+            }),
             motion,
             ticks,
             frame.config.minimap(),
             advance,
         );
         if matches!(motion, ScrollMotion::Advancing { .. }) {
-            let filtered = (!self.search.query().is_empty()).then(|| {
-                use crate::components::layout::shared::scroll_table::{
-                    PreparedMinimap, PreparedTable,
-                };
-                let tracks = self.rows(input);
-                let rows = visible
-                    .clone()
-                    .filter_map(|index| tracks.get(index))
-                    .map(|entry| entry.data.index)
-                    .collect();
-                let (table, columns, layout) = table(
-                    area,
-                    &self.view(input, frame, cx.images.ready()),
-                    theme,
-                    visible.clone(),
-                );
-                let images =
-                    columns
-                        .get(1)
-                        .filter(|_| layout.thumbnails)
-                        .map_or_else(Vec::new, |column| {
-                            crate::components::layout::shared::thumbnails::snapshot_thumbnails(
-                                cx.images.ready(),
-                                *column,
-                                covers.iter().map(Option::as_ref),
-                            )
-                        });
-                let entries = tracks
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, entry)| {
-                        let playing = input
-                            .playing
-                            .is_some_and(|song| *song == entry.data.song.id);
-                        (entry.loved || playing).then_some(MinimapEntry {
-                            index,
-                            loved: entry.loved,
-                            playing,
-                        })
-                    })
-                    .collect();
-                let content = PreparedTable {
-                    table,
-                    area,
-                    border: None,
-                    images,
-                    selected: (total > 0).then(|| {
-                        crate::runtime::scroll::viewport::pin_cursor(selected, offset, viewport)
-                            .saturating_sub(offset)
-                    }),
-                    minimap: Some(PreparedMinimap {
-                        area: super::super::preparation::minimap_track(area),
-                        total,
-                        cursor: MinimapCursor::new(&self.scroll, total, frame.config.minimap()),
-                        entries,
-                        theme: *theme,
-                    }),
-                };
-                crate::runtime::state::FilteredListFrame {
-                    area,
-                    body: super::super::expansion::body(area, 1),
-                    content,
-                    rows,
+            if !self.search.query().is_empty() {
+                let view = self.view(input, frame, cx.images.ready());
+                if self
+                    .expansion
+                    .inputs
+                    .changed(area, frame, |inputs| view.dependencies(area, frame, inputs))
+                    || self.expansion.filtered_frame.is_none()
+                {
+                    self.expansion.filtered_frame = Some(view.prepared_table(area));
                 }
-            });
+            }
             self.expansion
-                .prepare(area, super::super::expansion::body(area, 1), filtered);
+                .prepare(area, super::super::expansion::body(area, 1));
             self.expansion.declare_images(&mut cx.images);
         }
     }
@@ -284,6 +211,14 @@ impl crate::components::lifecycle::Prepare for TrackList {
 impl TrackView<'_> {
     /// 根据已准备的输入绘制，重复调用不推进本组件。
     pub(crate) fn paint(&self, area: Rect, buf: &mut Buffer) {
+        if self.list.stable
+            && !self.list.search.query().is_empty()
+            && let Some(frame) = &self.list.expansion.filtered_frame
+            && frame.area == area
+        {
+            frame.content.paint(buf);
+            return;
+        }
         let view = self;
         let theme = self.frame.theme;
         let active = view
@@ -298,30 +233,26 @@ impl TrackView<'_> {
         // view sweep 离屏帧与全屏 morph 瞬态布局均冻结视口，不用临时高度改写滚动目标。
         let viewport = usize::from(area.height.saturating_sub(3));
         let offset = view.list.scroll.offset(tracks.len(), viewport);
-        let window = offset..offset.saturating_add(viewport).min(tracks.len());
-        let (table, columns, layout) = table(area, view, theme, window);
-        let visible = render_scroll_table(
-            buf,
-            area,
-            |_| table,
-            &view.list.scroll,
-            tracks.len(),
-            viewport,
-        );
-        if layout.thumbnails
-            && let Some(column) = columns.get(1)
-        {
-            render_table_thumbnails(
-                buf,
-                view.images,
-                *column,
-                visible.clone().map(|index| {
-                    tracks
-                        .get(index)
-                        .and_then(|entry| entry.data.song.cover_url.as_ref())
-                }),
-            );
-        }
+        let visible = offset..offset.saturating_add(viewport).min(tracks.len());
+        self.prepared_table(area).content.paint(buf);
+        list_expansion::finish_list(buf, active, theme, surface, visible);
+    }
+
+    fn prepared_table(&self, area: Rect) -> FilteredListFrame<CollectionIndex> {
+        let view = self;
+        let tracks = self.rows();
+        let theme = self.frame.theme;
+        let viewport = usize::from(area.height.saturating_sub(3));
+        let offset = self.list.scroll.offset(tracks.len(), viewport);
+        let visible = offset..offset.saturating_add(viewport).min(tracks.len());
+        let (table, columns, layout) = table(area, view, theme, visible.clone());
+        let selected = pin_cursor(view.list.scroll.sel(), offset, viewport).saturating_sub(offset);
+        let column = columns.get(1).filter(|_| layout.thumbnails);
+        let covers = || {
+            visible
+                .clone()
+                .map(|index| tracks.get(index)?.data.song.cover_url.as_ref())
+        };
         let cursor =
             MinimapCursor::new(&view.list.scroll, tracks.len(), view.frame.config.minimap());
         let entries = tracks
@@ -336,21 +267,33 @@ impl TrackView<'_> {
                     .playing
                     .is_some_and(|song| *song == entry.data.song.id),
             });
-        // 右边框从表头行一直到底部计数行，覆盖整份列表。
-        render_minimap(
-            buf,
-            Rect::new(
-                area.right().saturating_sub(1),
-                area.y.saturating_add(1),
-                area.width.min(1),
-                area.height.saturating_sub(2),
-            ),
-            tracks.len(),
-            cursor,
-            entries,
-            theme,
-        );
-        list_expansion::finish_list(buf, active, theme, surface, visible.clone());
+        FilteredListFrame {
+            area,
+            body: super::super::expansion::body(area, 1),
+            rows: visible
+                .clone()
+                .filter_map(|index| tracks.get(index))
+                .map(|entry| entry.data.index)
+                .collect(),
+            content: PreparedTable {
+                table,
+                area,
+                border: None,
+                images: column.map_or_else(Vec::new, |column| {
+                    snapshot_thumbnails(view.images, *column, covers())
+                }),
+                selected: Some(selected),
+                minimap: Some(PreparedMinimap {
+                    area: super::super::preparation::minimap_track(area),
+                    total: tracks.len(),
+                    cursor,
+                    entries: entries
+                        .filter(|entry| entry.loved || entry.playing)
+                        .collect(),
+                    theme: *theme,
+                }),
+            },
+        }
     }
 }
 

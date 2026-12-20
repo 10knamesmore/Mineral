@@ -92,6 +92,7 @@ impl PreviewTarget {
         }
     }
 
+    #[cfg(test)]
     pub(crate) const fn pixels(self) -> PixelSize {
         match self {
             Self::Cover { pixels, .. } | Self::Thumbnail { pixels } => pixels,
@@ -103,31 +104,6 @@ impl PreviewTarget {
             Self::Cover { cells, .. } => cells,
             Self::Thumbnail { .. } => (32, 16),
         }
-    }
-
-    /// 配置热更时刷新后续预取的主封面策略，行内采样保持不变。
-    pub(crate) fn with_cell_fit(self, cell_fit: CoverCellFit) -> Self {
-        match self {
-            Self::Cover { pixels, cells, .. } => Self::Cover {
-                pixels,
-                cells,
-                cell_fit,
-            },
-            Self::Thumbnail { .. } => self,
-        }
-    }
-
-    /// 先按 cell 和像素尺寸排序，相同尺寸的主封面先于行内采样预取。
-    pub(crate) fn sort_key(self) -> (u16, u16, u32, u32, bool) {
-        let cells = self.cells();
-        let pixels = self.pixels();
-        (
-            cells.0,
-            cells.1,
-            pixels.width(),
-            pixels.height(),
-            matches!(self, Self::Thumbnail { .. }),
-        )
     }
 }
 
@@ -211,6 +187,7 @@ impl TerminalImageKey {
     }
 
     /// 返回本次编码的格边适配；源图片和行内缩略图始终保持完整比例。
+    #[cfg(test)]
     pub(crate) const fn cell_fit(&self) -> CoverCellFit {
         match self {
             Self::Rasterized { cell_fit, .. } => *cell_fit,

@@ -4,6 +4,7 @@
 //! 布局准备登记完整 decode demand，由主循环统一调度。
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::config::CoverCellFit;
 use image::{DynamicImage, RgbaImage};
@@ -58,19 +59,16 @@ pub struct ImageEngine {
     /// 已知图片 URL 对应的来源；准备入口据此选择磁盘缓存子目录。
     source_by_url: FxHashMap<MediaUrl, SourceKind>,
 
-    /// 本进程 preview 失败的 URL；与完整 decode 失败分离，稳定显示仍可按需尝试。
+    /// 上次显式刷新以来 preview 失败的 URL。
     preview_failures: FxHashSet<MediaUrl>,
 
-    /// 本次稳定布局声明的 preview 尺寸。
-    observed_preview_targets: FxHashSet<PreviewTarget>,
-
-    /// 当前预取拍使用的 preview 尺寸，在准备结束时从本次布局需求刷新。
-    preview_targets: Vec<PreviewTarget>,
+    /// 连续调整终端大小时，只推迟与窗口尺寸绑定的编码。
+    last_resize: Option<Instant>,
 
     /// 布局准备或显式预热提出的完整解码需求。
     decode_demand: FxHashSet<MediaUrl>,
 
-    /// 本进程按需 decode 失败的 URL；失败后继续显示 preview，preview 也没有才为空白。
+    /// 上次显式刷新以来完整解码失败的 URL。
     decode_failures: FxHashSet<MediaUrl>,
 
     /// 真实封面低清 preview 缓存；完整 decoded LRU 逐出时不清理。
@@ -179,8 +177,7 @@ impl ImageEngine {
             pending: FxHashSet::default(),
             source_by_url: FxHashMap::default(),
             preview_failures: FxHashSet::default(),
-            observed_preview_targets: FxHashSet::default(),
-            preview_targets: Vec::new(),
+            last_resize: None,
             decode_demand: FxHashSet::default(),
             decode_failures: FxHashSet::default(),
             preview_images: ImageCache::new(preview_budget),
@@ -220,6 +217,13 @@ impl ImageEngine {
     }
 
     pub(super) fn should_encode(&self, identity: &EncodeIdentity) -> bool {
+        if matches!(identity.key, TerminalImageKey::Rasterized { .. })
+            && self.last_resize.is_some_and(|at| {
+                at.elapsed() < Duration::from_millis(*self.cfg.cover().debounce_ms())
+            })
+        {
+            return false;
+        }
         !self.terminal_images.contains(&identity.key)
             && !self.encode_pending.contains(identity)
             && !self.encode_failures.contains_key(identity)
@@ -256,14 +260,6 @@ impl ImageEngine {
         if self.cell_fit() != cell_fit {
             mineral_log::debug!(target: "cover", previous = ?self.cell_fit(), ?cell_fit,
                 "cover cell fit changed; decoded images and cached variants retained");
-            self.observed_preview_targets = self
-                .observed_preview_targets
-                .drain()
-                .map(|target| target.with_cell_fit(cell_fit))
-                .collect();
-            for target in &mut self.preview_targets {
-                *target = target.with_cell_fit(cell_fit);
-            }
         }
         self.cfg = cfg;
         self.set_budgets(image_budget, preview_budget, protocol_budget);
@@ -271,9 +267,17 @@ impl ImageEngine {
 
     /// 刷新终端 cell 像素尺寸；尺寸变化由终端成品键自然产生 miss。
     pub(crate) fn refresh_cell_pixels(&mut self) {
+        self.last_resize = Some(Instant::now());
         if let Some(cell_pixels) = window_cell_pixels() {
             self.cell_pixels = cell_pixels;
         }
+    }
+
+    /// 显式刷新允许当前可见资源再次请求，保留已有缓存和在途请求。
+    pub(crate) fn retry_failed(&mut self) {
+        self.preview_failures.clear();
+        self.decode_failures.clear();
+        self.encode_failures.clear();
     }
 
     /// 返回当前单个终端 cell 的像素宽高。
@@ -372,7 +376,7 @@ impl ImageEngine {
                         mineral_log::warn!(
                             target: "cover_cache",
                             url = %url,
-                            "封面解码失败:该 URL 不再重试"
+                            "封面解码失败，刷新后可重试"
                         );
                         self.decode_demand.remove(&url);
                         self.decode_failures.insert(url);
@@ -453,43 +457,12 @@ impl ImageEngine {
         }
         self.preview_images.advance_frame();
         self.terminal_images.advance_frame();
-        self.refresh_preview_targets();
         self.schedule_decode_demand();
     }
 
     /// 返回正在执行的图片 preview 与 decode 总数。
     pub(crate) fn loading_count(&self) -> usize {
         self.pending.len()
-    }
-
-    /// 把上一帧渲染观察到的 preview 尺寸交给本拍预取，并清空观察集合。
-    fn refresh_preview_targets(&mut self) {
-        self.preview_targets = self
-            .observed_preview_targets
-            .drain()
-            .collect::<Vec<PreviewTarget>>();
-        self.preview_targets.sort_by_key(|target| target.sort_key());
-    }
-
-    /// 记录稳定布局实际使用的 preview 尺寸，供下一拍半径预取复用。
-    ///
-    /// # Params:
-    ///   - `area`: 已按终端几何收成正方形的图片区域
-    pub(crate) fn observe_preview_target(&mut self, area: Rect) {
-        if area.width == 0 || area.height == 0 {
-            return;
-        }
-        self.observed_preview_targets.insert(PreviewTarget::cover(
-            (area.width, area.height),
-            self.cell_pixels(),
-            self.cell_fit(),
-        ));
-    }
-
-    /// 记录行内封面的低清采样上限；实际 URL 仍由配置半径内的 prefetch 候选决定。
-    pub(super) fn observe_thumbnail_target(&mut self) {
-        self.observed_preview_targets
-            .insert(PreviewTarget::thumbnail());
     }
 
     /// 返回行内封面复用的低清 preview 键。
@@ -543,43 +516,33 @@ impl ImageEngine {
         }
     }
 
-    /// 去重并为上一帧稳定布局提交真实低清 preview 候选。
-    ///
-    /// # Params:
-    ///   - `candidates`: 按优先顺序排列的来源与 URL
-    pub(crate) fn prefetch(
+    /// 预取窗口只登记可用来源。布局决定每个 URL 实际需要的尺寸。
+    pub(crate) fn register_sources(
         &mut self,
         candidates: impl IntoIterator<Item = (SourceKind, MediaUrl)>,
     ) {
-        let targets = self.preview_targets.clone();
         for (source, url) in candidates {
-            self.source_by_url.insert(url.clone(), source);
-            if self.cache.contains_key(&url) {
-                continue;
-            }
-            for target in &targets {
-                let key = target.key(ImageIdentity::Url(url.clone()));
-                if !self.should_prepare_preview(&url, &key) {
-                    continue;
-                }
-                self.pending.insert(url.clone());
-                mineral_log::debug!(
-                    target: "prefetch",
-                    url = %url,
-                    ?source,
-                    cell_width = target.cells().0,
-                    cell_height = target.cells().1,
-                    pixel_width = target.pixels().width(),
-                    pixel_height = target.pixels().height(),
-                    cell_fit = ?key.cell_fit(),
-                    "generate cover preview"
-                );
-                if !self.workers.fetcher.preview(source, url.clone(), *target) {
-                    self.pending.remove(&url);
-                    self.preview_failures.insert(url.clone());
-                }
-                break;
-            }
+            self.source_by_url.insert(url, source);
+        }
+    }
+
+    pub(crate) fn has_source(&self, url: &MediaUrl) -> bool {
+        self.source_by_url.contains_key(url)
+    }
+
+    pub(super) fn request_preview(&mut self, url: &MediaUrl, target: PreviewTarget) {
+        let Some(source) = self.source_by_url.get(url).copied() else {
+            return;
+        };
+        let key = target.key(ImageIdentity::Url(url.clone()));
+        if !self.should_prepare_preview(url, &key) {
+            return;
+        }
+        mineral_log::debug!(target: "prefetch", url = %url, ?source, ?target, "generate cover preview");
+        if self.workers.fetcher.preview(source, url.clone(), target) {
+            self.pending.insert(url.clone());
+        } else {
+            self.preview_failures.insert(url.clone());
         }
     }
 
@@ -751,7 +714,7 @@ mod tests {
                 ImageRenderPhase::Stable,
             );
             engine.tick();
-            engine.prefetch([(mineral_model::SourceKind::NETEASE, url.clone())]);
+            engine.register_sources([(mineral_model::SourceKind::NETEASE, url.clone())]);
 
             tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
@@ -908,7 +871,8 @@ mod tests {
             &mut Buffer::empty(area),
             ImageRenderPhase::Stable,
         );
-        assert!(other.observed_preview_targets.is_empty());
+        assert!(other.pending.is_empty());
+        assert!(other.preview_failures.is_empty());
         Ok(())
     }
 

@@ -38,7 +38,7 @@ pub(crate) enum Completion {
     /// 队列编辑回执。
     QueueEdit(Outcome<QueueEditOutcome>),
 
-    /// 喜欢切换结果(乐观值以服务端结论校正)。
+    /// 服务端确认的喜欢状态。
     Love {
         /// 目标歌曲(提示 / 校正归属用)。
         song_id: SongId,

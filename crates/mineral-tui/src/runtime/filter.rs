@@ -16,6 +16,37 @@ use nucleo_matcher::{Config, Matcher};
 use pinyin::ToPinyin;
 use smallvec::SmallVec;
 
+/// 过滤只改变行顺序。空查询直接寻址，非空查询的所有读者共享同一份原始下标。
+#[derive(Clone)]
+pub(crate) enum RowOrder {
+    All(usize),
+    Ranked(Arc<[usize]>),
+}
+
+impl RowOrder {
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::All(len) => *len,
+            Self::Ranked(order) => order.len(),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub(crate) fn get(&self, index: usize) -> Option<usize> {
+        match self {
+            Self::All(len) => (index < *len).then_some(index),
+            Self::Ranked(order) => order.get(index).copied(),
+        }
+    }
+
+    pub(crate) fn iter(&self) -> impl DoubleEndedIterator<Item = usize> + Clone + '_ {
+        (0..self.len()).filter_map(|index| self.get(index))
+    }
+}
+
 /// 一条预处理过的可匹配文本:原文 + 拼音 + 首字母 + 反向映射索引。
 ///
 /// [`MatchableText::new`] 计算一次拼音索引；每次查询变化只运行 [`FuzzyMatcher::score`]。

@@ -22,7 +22,7 @@ use crate::components::layout::shared::marquee::resolve_column_rects;
 use crate::components::layout::shared::scroll_table::{PreparedMinimap, PreparedTable};
 use crate::components::layout::shared::text::display_width;
 use crate::components::layout::shared::thumbnails::THUMBNAIL_COLUMNS;
-use crate::components::lifecycle::Prepare;
+use crate::components::lifecycle::{PaintView, Prepare};
 use crate::render::theme::{Theme, resolve_source_color};
 use crate::runtime::collection::{CollectionGroup, CollectionRef};
 use crate::runtime::deep_search::HitField;
@@ -122,12 +122,12 @@ impl Prepare for CollectionList {
 
     /// 抽屉的实时宽度同时用于光标、图片和筛选动画。
     fn prepare(&mut self, area: Rect, input: CollectionInput<'_>, cx: &mut PrepareCx<'_>) {
+        let panel = area;
         let area = self.content_area(area);
         let frame = cx.frame;
         let motion = cx.motion;
         self.active_mut().stable = matches!(motion, ScrollMotion::Advancing { .. });
-        let rows = self.rows(input.library);
-        let total = rows.len();
+        let total = self.rows(input.library).len();
         self.active_mut().scroll.prepare(
             total,
             CollectionWindow::scroll_height(area),
@@ -135,7 +135,7 @@ impl Prepare for CollectionList {
             frame.cursor_ticks(),
             cx.advance,
         );
-        let window = CollectionWindow::new(area, &rows, self.scroll());
+        let window = CollectionWindow::new(area, total, self.scroll());
         prepare_minimap(
             &mut self.active_mut().scroll,
             total,
@@ -146,16 +146,12 @@ impl Prepare for CollectionList {
             frame.config.minimap(),
             cx.advance,
         );
-        let view = self.view(input, frame, cx.images.ready()).with_rows(rows);
-        let rows = view.rows();
+        let view = self.view(input, frame, cx.images.ready());
         if let Some(column) = thumbnail_column(&view, &window) {
-            for (index, row) in rows
-                .iter()
-                .enumerate()
-                .skip(window.visible.start)
-                .take(window.visible.len())
-            {
-                if let Some(row_area) = window.row_area(index) {
+            for index in window.visible.clone() {
+                if let Some(row_area) = window.row_area(index)
+                    && let Some(row) = view.rows.get(index)
+                {
                     let cover = view.cover(row);
                     cx.images.thumbnail(
                         cover.as_ref(),
@@ -166,19 +162,27 @@ impl Prepare for CollectionList {
             }
         }
         if self.active().stable {
-            let filtered = (!self.search().query().is_empty()).then(|| FilteredListFrame {
-                area,
-                body: window.body,
-                content: table(area, &view, rows, &window),
-                rows: rows
-                    .iter()
-                    .skip(window.visible.start)
-                    .take(window.visible.len())
-                    .map(|row| row.id())
-                    .collect(),
-            });
+            let old = &self.active().expansion;
+            if !self.search().query().is_empty()
+                && (old.inputs.changed(panel, frame, |inputs| {
+                    view.dependencies(panel, frame, inputs)
+                }) || old.filtered_frame.is_none())
+            {
+                let filtered = FilteredListFrame {
+                    area,
+                    body: window.body,
+                    content: table(area, &view, &window),
+                    rows: window
+                        .visible
+                        .clone()
+                        .filter_map(|i| view.rows.get(i))
+                        .map(CollectionRef::id)
+                        .collect(),
+                };
+                self.active_mut().expansion.filtered_frame = Some(filtered);
+            }
             let expansion = &mut self.active_mut().expansion;
-            expansion.prepare(area, window.body, filtered);
+            expansion.prepare(area, window.body);
             expansion.declare_images(&mut cx.images);
         }
     }
@@ -196,8 +200,8 @@ impl CollectionFrame<'_> {
     /// 空列表与筛选结果共用内容绘制，浮动焦点边框由外层最后叠画。
     fn paint_content(&self, area: Rect, buf: &mut Buffer) {
         let theme = self.frame.theme;
-        let rows = self.rows();
-        let window = CollectionWindow::new(area, rows, self.list.scroll());
+        let rows = &self.rows;
+        let window = CollectionWindow::new(area, rows.len(), self.list.scroll());
         let state = self.list.active();
         let active = state
             .stable
@@ -205,7 +209,7 @@ impl CollectionFrame<'_> {
             .flatten();
         let surface = list_expansion::begin_list(buf, area, window.body, active);
         let block = frame_block(self, theme);
-        if rows.is_empty() {
+        if rows.len() == 0 {
             if self.list.search().query().is_empty() {
                 paint_empty_state(buf, area, self, theme, block);
             } else {
@@ -213,7 +217,15 @@ impl CollectionFrame<'_> {
             }
             return;
         }
-        table(area, self, rows, &window).paint(buf);
+        if state.stable
+            && !state.search.query().is_empty()
+            && let Some(frame) = &state.expansion.filtered_frame
+            && frame.area == area
+        {
+            frame.content.paint(buf);
+        } else {
+            table(area, self, &window).paint(buf);
+        }
         list_expansion::finish_list(buf, active, theme, surface, window.visible.clone());
         let columns = Columns::new(self, window.table.width);
         StatefulWidget::render(
@@ -254,7 +266,7 @@ fn frame_block(view: &CollectionFrame<'_>, theme: &Theme) -> Block<'static> {
         .border_style(Style::new().fg(color))
         .title(Line::from(title))
         .title_bottom(
-            Line::from(position_label(view.list.scroll().sel(), view.rows().len()))
+            Line::from(position_label(view.list.scroll().sel(), view.rows.len()))
                 .style(Style::new().fg(theme.overlay)),
         )
 }
@@ -278,19 +290,16 @@ fn thumbnail_column(view: &CollectionFrame<'_>, window: &CollectionWindow) -> Op
 }
 
 /// 筛选展开保存可重绘的文本和图片位置。
-fn table(
-    area: Rect,
-    view: &CollectionFrame<'_>,
-    rows: &[CollectionRef<'_>],
-    window: &CollectionWindow,
-) -> PreparedTable {
+fn table(area: Rect, view: &CollectionFrame<'_>, window: &CollectionWindow) -> PreparedTable {
+    let rows = &view.rows;
     let theme = view.frame.theme;
     let columns = Columns::new(view, window.table.width);
     let table = Table::new(
-        rows.iter()
-            .skip(window.visible.start)
-            .take(window.visible.len())
-            .map(|row| build_row(*row, view, theme, &columns)),
+        window
+            .visible
+            .clone()
+            .filter_map(|i| rows.get(i))
+            .map(|row| build_row(row, view, theme, &columns)),
         columns.widths(),
     )
     .header(columns.header(theme))
@@ -306,13 +315,9 @@ fn table(
     .highlight_spacing(HighlightSpacing::Always);
     let mut images = Vec::new();
     if let Some(column) = thumbnail_column(view, window) {
-        for (index, row) in rows
-            .iter()
-            .enumerate()
-            .skip(window.visible.start)
-            .take(window.visible.len())
-        {
+        for index in window.visible.clone() {
             if let Some(row_area) = window.row_area(index)
+                && let Some(row) = rows.get(index)
                 && let Some(cover) = view.cover(row)
                 && let Some(image) = view
                     .images

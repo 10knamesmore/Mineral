@@ -213,7 +213,6 @@ impl BrowsePage {
         self.collections
             .rows(model.library)
             .get(self.collections.scroll().sel())
-            .copied()
     }
 
     /// 按进入时保存的类型化身份解析当前项目。
@@ -265,7 +264,7 @@ impl BrowsePage {
     pub fn filtered_playlists<'a>(&self, model: BrowseModel<'a>) -> Vec<&'a PlaylistView> {
         self.collections
             .items(model.library, CollectionGroup::Playlists)
-            .into_iter()
+            .iter()
             .filter_map(|item| match item {
                 CollectionRef::Playlist(p) => Some(p),
                 CollectionRef::Album(_) => None,

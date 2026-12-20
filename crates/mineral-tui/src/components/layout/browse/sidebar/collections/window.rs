@@ -4,7 +4,6 @@ use std::ops::Range;
 
 use ratatui::layout::Rect;
 
-use crate::runtime::collection::CollectionRef;
 use crate::runtime::scroll::list::ScrollList;
 use crate::runtime::scroll::viewport::pin_cursor;
 
@@ -30,7 +29,7 @@ impl CollectionWindow {
     }
 
     /// 只投影实际项目，不向滚动序列插入标题。
-    pub(super) fn new(area: Rect, rows: &[CollectionRef<'_>], scroll: &ScrollList) -> Self {
+    pub(super) fn new(area: Rect, len: usize, scroll: &ScrollList) -> Self {
         let table = Rect::new(
             area.x.saturating_add(1),
             area.y.saturating_add(1),
@@ -43,11 +42,8 @@ impl CollectionWindow {
             table.width,
             table.height.saturating_sub(1),
         );
-        let offset = scroll.offset(rows.len(), Self::scroll_height(area));
-        let visible = offset
-            ..offset
-                .saturating_add(usize::from(body.height))
-                .min(rows.len());
+        let offset = scroll.offset(len, Self::scroll_height(area));
+        let visible = offset..offset.saturating_add(usize::from(body.height)).min(len);
         let selected =
             (!visible.is_empty()).then(|| pin_cursor(scroll.sel(), offset, visible.len()));
         Self {

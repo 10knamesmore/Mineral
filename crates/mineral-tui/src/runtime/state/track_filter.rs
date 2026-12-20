@@ -1,10 +1,9 @@
 //! 曲目过滤结果的复用与只读视图。
 
-use std::sync::Arc;
-
 use mineral_common::revision::Revision;
 
 use crate::runtime::collection::CollectionId;
+use crate::runtime::filter::RowOrder;
 
 use crate::runtime::view_model::CollectionTrackView;
 
@@ -29,7 +28,7 @@ struct CachedTracks {
     query: String,
 
     /// 按得分稳定排序的原列表下标；空词直接使用原顺序。
-    order: Option<Arc<[usize]>>,
+    order: RowOrder,
 
     /// 当前结果中已知时长的合计，空集合为零。
     total_duration_ms: u64,
@@ -41,7 +40,7 @@ pub(crate) struct FilteredTracks<'a> {
     entries: &'a [CollectionTrackView],
 
     /// 有查询时的可见行顺序；无查询时直接按原始下标访问。
-    order: Option<Arc<[usize]>>,
+    order: RowOrder,
 
     /// 已知时长合计。
     total_duration_ms: u64,
@@ -52,16 +51,14 @@ impl<'a> FilteredTracks<'a> {
     pub(crate) fn empty() -> Self {
         Self {
             entries: &[],
-            order: None,
+            order: RowOrder::All(0),
             total_duration_ms: 0,
         }
     }
 
     /// 可见曲目数。
     pub(crate) fn len(&self) -> usize {
-        self.order
-            .as_ref()
-            .map_or(self.entries.len(), |order| order.len())
+        self.order.len()
     }
 
     /// 当前查询是否没有可见曲目。
@@ -71,11 +68,7 @@ impl<'a> FilteredTracks<'a> {
 
     /// 按过滤后的下标借用一条 relation，保留其原始 CollectionIndex。
     pub(crate) fn get(&self, index: usize) -> Option<&'a CollectionTrackView> {
-        let raw = match &self.order {
-            Some(order) => *order.get(index)?,
-            None => index,
-        };
-        self.entries.get(raw)
+        self.entries.get(self.order.get(index)?)
     }
 
     /// 测试读取当前过滤视图的首行。
@@ -85,7 +78,9 @@ impl<'a> FilteredTracks<'a> {
     }
 
     /// 按显示顺序借用全部曲目；需要发送歌曲时由调用方显式复制。
-    pub(crate) fn iter(&self) -> impl DoubleEndedIterator<Item = &'a CollectionTrackView> + '_ {
+    pub(crate) fn iter(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = &'a CollectionTrackView> + Clone + '_ {
         (0..self.len()).filter_map(|index| self.get(index))
     }
 
@@ -137,42 +132,16 @@ impl TrackFilterCache {
         search: &SearchState,
     ) -> CachedTracks {
         let started = std::time::Instant::now();
-        let (order, total_duration_ms) = if search.query().is_empty() {
-            let total = entries
-                .iter()
-                .filter_map(|entry| entry.data.song.duration_ms)
-                .sum();
-            (None, total)
-        } else {
-            let mut scored = entries
-                .iter()
-                .enumerate()
-                .filter_map(|(index, entry)| {
-                    search
-                        .song_score(&entry.data.song)
-                        .map(|score| (score, index))
-                })
-                .collect::<Vec<_>>();
-            scored.sort_by_key(|&(score, _)| std::cmp::Reverse(score));
-            let total = scored
-                .iter()
-                .filter_map(|&(_, index)| {
-                    entries
-                        .get(index)
-                        .and_then(|entry| entry.data.song.duration_ms)
-                })
-                .sum();
-            let order = scored
-                .into_iter()
-                .map(|(_, index)| index)
-                .collect::<Arc<[usize]>>();
-            (Some(order), total)
-        };
+        let order = search.song_order(entries.iter().map(|entry| &entry.data.song));
+        let total_duration_ms = order
+            .iter()
+            .filter_map(|index| entries.get(index)?.data.song.duration_ms)
+            .sum();
         mineral_log::debug!(
             target: "filter",
             collection = %collection.qualified(),
             tracks = entries.len(),
-            matches = order.as_ref().map_or(entries.len(), |order| order.len()),
+            matches = order.len(),
             elapsed_us = started.elapsed().as_micros(),
             "rebuilt track filter"
         );
@@ -262,7 +231,7 @@ mod tests {
             "同分重复歌曲保留各自 relation 和原序"
         );
         assert_eq!(state.filtered_tracks().total_duration_ms(), 120_000);
-        state.toggle_loved_local(&matching);
+        state.apply_loved(matching.id.clone(), true);
         assert!(
             state.filtered_tracks().iter().all(|entry| entry.loved),
             "缓存不能冻结收藏装饰"

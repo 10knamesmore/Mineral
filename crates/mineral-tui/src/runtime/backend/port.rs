@@ -13,6 +13,20 @@ use mineral_task::{Priority, Snapshot, TaskKind};
 
 use super::completion::CompletionQueue;
 
+/// 由播放镜像反映结果的控制动作。需要操作回执的请求有独立入口。
+pub(crate) enum PlaybackCommand {
+    Pause,
+    Resume,
+    Seek(u64),
+    SetVolume(u8),
+    CyclePlayMode,
+    PrevOrRestart,
+    NextSong,
+    PlaySong(Box<Song>),
+    InsertNext(Vec<Song>, QueueContextWire),
+    Append(Vec<Song>, QueueContextWire),
+}
+
 /// TUI 后端端口。
 pub(crate) trait Backend: Send + Sync {
     /// Request server cache invalidation; the completion carries its target back to the requester.
@@ -76,38 +90,7 @@ pub(crate) trait Backend: Send + Sync {
     /// 取走同一批 PCM 样本、输出采样率和断续标记。
     fn drain_pcm(&self) -> PcmBatch;
 
-    /// 暂停。
-    fn pause(&self);
-
-    /// 恢复播放。
-    fn resume(&self);
-
-    /// 跳转到绝对位置(ms)。
-    ///
-    /// # Params:
-    ///   - `position_ms`: 目标位置
-    fn seek(&self, position_ms: u64);
-
-    /// 设置音量百分比。
-    ///
-    /// # Params:
-    ///   - `pct`: 0..=100
-    fn set_volume(&self, pct: u8);
-
-    /// 循环播放模式。
-    fn cycle_play_mode(&self);
-
-    /// 上一首 / 回开头。
-    fn prev_or_restart(&self);
-
-    /// 下一首。
-    fn next_song(&self);
-
-    /// 直接播放一首歌。
-    ///
-    /// # Params:
-    ///   - `song`: 目标歌曲
-    fn play_song(&self, song: Song);
+    fn playback(&self, command: PlaybackCommand);
 
     /// 原子替换队列并起播。
     ///
@@ -116,20 +99,6 @@ pub(crate) trait Backend: Send + Sync {
     ///   - `target`: 起播下标
     ///   - `context`: 队列语境
     fn play_queue(&self, songs: Vec<Song>, target: usize, context: QueueContextWire);
-
-    /// 一次提交整组歌曲，按原序插播到当前曲之后。
-    ///
-    /// # Params:
-    ///   - `songs`: 待插播歌曲，保留重复项
-    ///   - `context`: 这组歌曲的来源语境
-    fn queue_insert_next(&self, songs: Vec<Song>, context: QueueContextWire);
-
-    /// 一次提交整组歌曲，按原序追加到队列末尾。
-    ///
-    /// # Params:
-    ///   - `songs`: 待追加歌曲，保留重复项
-    ///   - `context`: 这组歌曲的来源语境
-    fn queue_append(&self, songs: Vec<Song>, context: QueueContextWire);
 
     /// 队列结构编辑(结论经完成事件回流)。
     ///

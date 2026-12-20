@@ -1,8 +1,7 @@
 //! 曲库列表的模型借用与只读显示输入。
 
-use std::cell::OnceCell;
-
 use super::CollectionList;
+use super::state::CollectionRows;
 use super::window::CollectionWindow;
 use crate::components::frame::FrameEnv;
 use crate::image::ReadyImages;
@@ -35,9 +34,7 @@ pub(crate) struct CollectionView<'a> {
     /// 已就绪图片的只读入口。
     pub(super) images: ReadyImages<'a>,
 
-    /// 本次视图按需解析一次，依赖检查、表格与边框共用。
-    /// 视图持有曲库的不可变借用，存续期间不需要使行引用失效。
-    rows: OnceCell<Vec<CollectionRef<'a>>>,
+    pub(super) rows: CollectionRows<'a>,
 }
 
 impl CollectionList {
@@ -53,7 +50,7 @@ impl CollectionList {
             input,
             frame,
             images,
-            rows: OnceCell::new(),
+            rows: self.rows(input.library),
         }
     }
 }
@@ -66,6 +63,11 @@ impl crate::components::lifecycle::PaintView for CollectionView<'_> {
         _env: FrameEnv<'_>,
         inputs: &mut crate::render::memo::Dependencies<'_>,
     ) {
+        inputs.observe(&self.list.active().revision);
+        inputs.observe(&(
+            self.input.library.playlists.len(),
+            self.input.library.albums.len(),
+        ));
         inputs.observe(&(
             self.list.group(),
             self.list.drawer.selected,
@@ -77,7 +79,7 @@ impl crate::components::lifecycle::PaintView for CollectionView<'_> {
         inputs.observe(&self.input.loading);
         inputs.observe(&self.indexing_count());
         self.list.active().search.dependencies(inputs);
-        let rows = self.rows();
+        let rows = &self.rows;
         let total = rows.len();
         let viewport = CollectionWindow::scroll_height(area);
         self.list
@@ -89,12 +91,11 @@ impl crate::components::lifecycle::PaintView for CollectionView<'_> {
         if self.list.active().stable && self.list.active().expansion.active.is_some() {
             inputs.time(self.frame.now);
         }
-        let window = CollectionWindow::new(area, rows, &self.list.active().scroll);
-        let covers = window
-            .visible
-            .filter_map(|index| rows.get(index))
-            .map(|row| self.cover(row));
-        self.images.dependencies(inputs, covers);
+        let window = CollectionWindow::new(area, total, &self.list.active().scroll);
+        for row in window.visible.filter_map(|index| rows.get(index)) {
+            self.images
+                .thumbnail_dependency(inputs, self.cover(row).as_ref());
+        }
     }
 
     fn paint(
@@ -108,25 +109,14 @@ impl crate::components::lifecycle::PaintView for CollectionView<'_> {
 }
 
 impl<'a> CollectionView<'a> {
-    /// 准备阶段已有行引用时直接复用，不再解析身份。
-    pub(super) fn with_rows(mut self, rows: Vec<CollectionRef<'a>>) -> Self {
-        self.rows = OnceCell::from(rows);
-        self
-    }
-
     /// 歌单可用拼贴封面；专辑使用来源提供的封面。
-    pub(super) fn cover(&self, row: &CollectionRef<'_>) -> Option<MediaUrl> {
-        match *row {
+    pub(super) fn cover(&self, row: CollectionRef<'_>) -> Option<MediaUrl> {
+        match row {
             CollectionRef::Playlist(p) => {
                 cover_collage::effective_cover_url(self.input.library, self.images, &p.data)
             }
             CollectionRef::Album(a) => a.data.cover_url.clone(),
         }
-    }
-
-    /// 首次读取时批量解析身份，此后返回同一份行引用。
-    pub(super) fn rows(&self) -> &[CollectionRef<'a>] {
-        self.rows.get_or_init(|| self.list.rows(self.input.library))
     }
 
     /// 深度搜索正在补齐的歌单与专辑数量。

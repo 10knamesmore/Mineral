@@ -6,7 +6,7 @@ use mineral_task::TaskEvent;
 use rustc_hash::FxHashSet;
 
 use super::{AlbumDetail, AppState, CollectionTracks, LibraryUpdate};
-use crate::runtime::collection::CollectionId;
+use crate::runtime::collection::{CollectionGroup, CollectionId};
 use crate::runtime::view_model::{AlbumView, PlaylistView, album_header};
 
 impl AppState {
@@ -22,8 +22,18 @@ impl AppState {
     pub(crate) fn apply_task(&mut self, event: &TaskEvent, update: &mut LibraryUpdate) {
         match event {
             TaskEvent::LibrarySnapshot { playlists } => {
+                if self
+                    .models
+                    .library
+                    .playlists
+                    .iter()
+                    .map(|item| &item.data)
+                    .eq(playlists)
+                {
+                    return;
+                }
                 self.ui.browse.invalidate_expansions();
-                update.record(self);
+                update.record_group(self, CollectionGroup::Playlists);
                 let mut incoming_ids = FxHashSet::default();
                 // 保留 server 的快照顺序；ID 索引只用于判断旧歌单是否仍在列表中。
                 let incoming_playlists = playlists
@@ -86,7 +96,15 @@ impl AppState {
                 {
                     self.ui.browse.invalidate_expansions();
                 }
-                update.record(self);
+                if *self.cfg.search().deep().enabled()
+                    && self
+                        .ui
+                        .browse
+                        .collections
+                        .filtering(CollectionGroup::Playlists)
+                {
+                    update.record_group(self, CollectionGroup::Playlists);
+                }
                 let playlist = &detail.playlist;
                 let selected_index = (self.ui.browse.view == super::View::Tracks)
                     .then(|| {
@@ -195,7 +213,7 @@ impl AppState {
                 {
                     return;
                 }
-                update.record(self);
+                update.record_group(self, CollectionGroup::Albums);
                 let entries = album
                     .tracks
                     .iter()
@@ -236,7 +254,17 @@ impl AppState {
                     .fail_album(id.clone(), self.ui.browse.nav.last_sel_change);
             }
             TaskEvent::SavedAlbumsSnapshot { albums } => {
-                update.record(self);
+                if self
+                    .models
+                    .library
+                    .albums
+                    .iter()
+                    .map(|item| &item.data)
+                    .eq(albums)
+                {
+                    return;
+                }
+                update.record_group(self, CollectionGroup::Albums);
                 let ids: FxHashSet<_> = albums.iter().map(|a| a.id.clone()).collect();
                 // 搜索详情可以指向未收藏的专辑。收藏列表刷新不应清掉仍在使用的详情。
                 let retained = self.ui.channel_search.retained_albums();

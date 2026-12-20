@@ -83,16 +83,20 @@ pub(crate) struct PreparedMinimap {
 }
 
 impl PreparedTable {
+    pub(crate) fn paint_rows(&self, buffer: &mut Buffer) {
+        let mut state = TableState::default().with_selected(self.selected);
+        StatefulWidget::render(&self.table, self.area, buffer, &mut state);
+        for image in &self.images {
+            image.paint(buffer);
+        }
+    }
+
     /// 从准备结果绘制旧视图；所有临时 widget 状态都局限于本次调用。
     pub(crate) fn paint(&self, buffer: &mut Buffer) {
         if let Some((area, block)) = &self.border {
             block.clone().render(*area, buffer);
         }
-        let mut state = TableState::default().with_selected(self.selected);
-        StatefulWidget::render(self.table.clone(), self.area, buffer, &mut state);
-        for image in &self.images {
-            image.paint(buffer);
-        }
+        self.paint_rows(buffer);
         if let Some(minimap) = &self.minimap {
             super::list_minimap::render_minimap(
                 buffer,

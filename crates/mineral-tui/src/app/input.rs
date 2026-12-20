@@ -1,6 +1,7 @@
 //! 终端事件与按键分发：文本输入、页面动作、浮层意图和退出操作。
 
 use crate::app::AppOverlay;
+use std::time::Instant;
 
 use crate::runtime::collection::{CollectionGroup, CollectionId};
 use crate::runtime::state::View;
@@ -11,6 +12,7 @@ use crate::components::popup::{OverlayAction, OverlayResponse};
 use crate::components::toast::notifications::{TextTint, tinted_text_item};
 use crate::render::anim::Transition;
 use crate::runtime::action::{Action, SeekDelta, VolumeDelta};
+use crate::runtime::backend::PlaybackCommand;
 use crate::runtime::keymap::{Keymap, chord_from_event};
 use crate::runtime::state::PageKind;
 
@@ -28,8 +30,30 @@ impl App {
                 }
                 if let Some(prompt) = self.overlays.text_prompt_mut() {
                     prompt.paste(text);
+                    return;
+                }
+                let text: String = text.chars().filter(|c| !c.is_control()).collect();
+                if text.is_empty() {
+                    return;
+                }
+                if let Some(AppOverlay::Queue(queue)) = self.overlays.active_mut() {
+                    queue.paste_filter(&text);
                 } else if self.overlays.len() == 0 && self.state.in_text_input() {
-                    for c in text.chars().filter(|c| !c.is_control()) {
+                    if self.state.page_kind() == PageKind::Browse {
+                        let browse = &mut self.state.ui.browse;
+                        browse.interrupt_expansions();
+                        match browse.view.current() {
+                            View::Collections => browse.collections.paste_filter(
+                                &text,
+                                &self.state.models.library,
+                                &self.state.cfg,
+                            ),
+                            View::Tracks => browse.tracks.paste_filter(&text),
+                        }
+                        browse.nav.last_sel_change = Instant::now();
+                        return;
+                    }
+                    for c in text.chars() {
                         self.handle_key(&KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
                     }
                 }
@@ -159,11 +183,11 @@ impl App {
             Action::ActivateSelection => self.activate_selection(),
             Action::BackOrClearSearch => self.back_or_clear_search(),
             Action::TogglePlayPause => self.toggle_play_pause(),
-            Action::CyclePlayMode => self.client.cycle_play_mode(),
+            Action::CyclePlayMode => self.client.playback(PlaybackCommand::CyclePlayMode),
             Action::NudgeVolume(VolumeDelta(delta)) => self.nudge_volume(delta),
             Action::SeekRelative(SeekDelta(secs)) => self.seek_relative(secs),
-            Action::PrevOrRestart => self.client.prev_or_restart(),
-            Action::NextSong => self.client.next_song(),
+            Action::PrevOrRestart => self.switch_track(PlaybackCommand::PrevOrRestart),
+            Action::NextSong => self.switch_track(PlaybackCommand::NextSong),
             Action::ToggleLoveSelection => self.toggle_love_selection(),
             Action::DownloadSelection => self.download_selection(),
             Action::DismissNotice => self.dismiss_notice(),
@@ -216,6 +240,8 @@ impl App {
                 None => return,
             },
         };
+        self.invalidate_pending_collection_playback(&scope);
+        self.state.resources.images.retry_failed();
         self.client.refresh_collections(scope);
         self.notifications.flash(tinted_text_item(
             "Refresh requested".to_owned(),
@@ -293,7 +319,7 @@ impl App {
             }
             OverlayAction::PlayQueueIndex(i) => {
                 if let Some(song) = self.state.models.queue.songs.get(i).cloned() {
-                    self.client.play_song(song);
+                    self.switch_track(PlaybackCommand::PlaySong(Box::new(song)));
                 }
             }
             // queue 浮层 `y`:复制菜单叠在 queue 之上(不关 queue),为该队列项构造复制项。
@@ -753,11 +779,9 @@ mod tests {
         Ok(())
     }
 
-    /// Library 视图按 `f` 乐观切换选中曲目的 ♥ 状态,不依赖真实 server。
-    /// 第一次按:`loved` 从 false → true;再按一次:true → false。
+    /// Library 在回执到达后显示对应的喜欢状态。
     #[test]
-    fn pressing_f_toggles_loved_optimistically() -> color_eyre::Result<()> {
-        // 3 首曲目,选中第 0 首(初始 loved=false,TestClient::toggle_love 是 no-op)。
+    fn pressing_f_updates_loved_on_confirmation() -> color_eyre::Result<()> {
         let mut app = app_with_library(3, /*sel_track*/ 0)?;
 
         // 取第 0 首曲目 id,用于后续断言 liked_ids。
@@ -779,8 +803,14 @@ mod tests {
             "初始不应在 liked_ids 里"
         );
 
-        // 按 f → 乐观翻转成 loved。
         press(&mut app, KeyCode::Char('f'));
+        assert!(
+            !app.state
+                .filtered_tracks()
+                .first()
+                .is_some_and(|entry| entry.loved)
+        );
+        app.drain_completions();
         assert!(
             app.state
                 .models
@@ -802,6 +832,7 @@ mod tests {
 
         // 再按 f → 翻转回 not loved。
         press(&mut app, KeyCode::Char('f'));
+        app.drain_completions();
         assert!(
             !app.state
                 .models
@@ -1629,7 +1660,7 @@ mod tests {
                 .build()
         }
 
-        /// Results 的 f 持久化当前曲目，两次按键乐观翻转喜欢态。
+        /// Results 的 f 持久化当前曲目，按回执更新喜欢态。
         #[test]
         fn results_f_persists_selected_song() -> color_eyre::Result<()> {
             let songs = search_songs(3);
@@ -1642,6 +1673,7 @@ mod tests {
             press(&mut app, KeyCode::Char('j'));
             press(&mut app, KeyCode::Char('f'));
             assert_eq!(love_targets(&client)?, vec![selected.id.clone()]);
+            app.drain_completions();
             assert!(app.state.is_liked(&selected));
             assert_browse_unchanged(&app);
 
@@ -1650,6 +1682,7 @@ mod tests {
                 love_targets(&client)?,
                 vec![selected.id.clone(), selected.id.clone()]
             );
+            app.drain_completions();
             assert!(!app.state.is_liked(&selected));
             assert_browse_unchanged(&app);
             Ok(())
@@ -1685,6 +1718,7 @@ mod tests {
             press(&mut app, KeyCode::Char('j'));
             press(&mut app, KeyCode::Char('f'));
             assert_eq!(love_targets(&client)?, vec![selected.id.clone()]);
+            app.drain_completions();
             assert!(app.state.is_liked(&selected));
             assert_browse_unchanged(&app);
             Ok(())
@@ -1774,6 +1808,7 @@ mod tests {
             press(&mut app, KeyCode::Char(']'));
             press(&mut app, KeyCode::Char('f'));
             assert_eq!(love_targets(&client)?, vec![selected.id.clone()]);
+            app.drain_completions();
             assert!(app.state.is_liked(&selected));
             assert_browse_unchanged(&app);
             Ok(())

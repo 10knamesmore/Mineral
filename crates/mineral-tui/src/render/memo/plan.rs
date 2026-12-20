@@ -93,6 +93,22 @@ pub(crate) struct PaintInputs<'a> {
 }
 
 impl PaintCache {
+    /// 记录准备阶段构造表格所需的依赖，复用条件与绘制阶段一致。
+    pub(crate) fn changed(
+        &self,
+        area: Rect,
+        env: FrameEnv<'_>,
+        declare: impl FnOnce(&mut Dependencies<'_>),
+    ) -> bool {
+        let mut inputs = self.inputs(area, env);
+        declare(&mut inputs.dependencies());
+        let changed = !inputs.unchanged();
+        let count = inputs.index;
+        inputs.memory.inputs.truncate(count);
+        inputs.memory.valid = true;
+        changed
+    }
+
     /// 开始声明组件依赖；尺寸、当前配置与有效主题属于所有组件的共同输入。
     pub(crate) fn inputs(&self, area: Rect, env: FrameEnv<'_>) -> PaintInputs<'_> {
         let mut inputs = PaintInputs {

@@ -1,6 +1,7 @@
 //! 队列组件借用的播放镜像、装饰与显示环境。
 
 use crate::image::ReadyImages;
+use mineral_common::revision::Revision;
 use mineral_model::{Song, SongId, SourceKind};
 use ratatui::layout::Rect;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -11,6 +12,7 @@ use std::time::Instant;
 pub(crate) struct QueueInput<'a> {
     /// 后端确认的队列顺序，重复歌曲保留各自位置。
     pub(crate) queue: &'a [Song],
+    pub(crate) version: Option<Revision>,
 
     /// 当前播放在队列中的准确位置，悬空时为空。
     pub(crate) current: Option<usize>,

@@ -48,6 +48,11 @@ impl TrackList {
         self.search.clear();
     }
 
+    pub(crate) fn paste_filter(&mut self, text: &str) {
+        self.search.insert_text(text);
+        self.scroll.place(0, 0);
+    }
+
     /// 根时钟推进本列表的展开动画。
     pub(crate) fn tick(&mut self) {
         self.expansion.tick();

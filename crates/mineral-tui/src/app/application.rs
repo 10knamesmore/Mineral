@@ -1,12 +1,12 @@
 //! 应用顶层状态与启动构造：配置、图片引擎和后端订阅在此接线。
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Instant;
 
 use mineral_client::connection::Bootstrap;
 use mineral_common::revision::Revision;
 use ratatui::layout::Position;
-use rustc_hash::FxHashMap;
 
 use crate::app::AppOverlay;
 use crate::components::lifecycle::Component;
@@ -14,12 +14,12 @@ use crate::components::popup::OverlayStack;
 use crate::components::toast::download_toast::DownloadNotifier;
 use crate::components::toast::notifications::Notifications;
 use crate::image::ImageEngine;
-use crate::player_actions::PlayMode;
+use crate::player_actions::PlaybackIntent;
 use crate::render::anim::{Transition, ticks16_from_ms};
 use crate::render::theme::Theme;
 use crate::runtime::backend::Backend;
 use crate::runtime::keymap::Keymap;
-use crate::runtime::state::{AppState, DetailFetch};
+use crate::runtime::state::AppState;
 use crate::runtime::ui::prefs::UiPrefs;
 use crate::runtime::window_title::WindowTitle;
 use crate::terminal::ColorReplies;
@@ -86,9 +86,6 @@ pub struct App {
     /// 上一次 tick 时间。
     pub last_tick: Instant,
 
-    /// 操作完成事件队列(后端写入,每帧 drain)。
-    pub(super) completions: Arc<crate::runtime::backend::CompletionQueue>,
-
     /// Downloads 明细订阅是否处于打开状态(浮层生命周期驱动)。
     pub(super) downloads_subscribed: bool,
 
@@ -120,13 +117,8 @@ pub struct App {
     /// 后台剪贴板写入入口与最近一次复制的结果。
     pub(crate) clipboard: ClipboardState,
 
-    /// 容器「播放全部 / 加入队列」的待兑现意图:key = [`DetailFetch`],value = 入队
-    /// 模式。容器曲目未加载时登记,对应 `*Fetched` 事件到货后由 [`Self::fulfill_pending_container`]
-    /// 取载荷入队并清除(入队走 client,故意图落 App 而非 state)。同 key 后发覆盖、切走不命中即丢。
-    pub(crate) pending_container: FxHashMap<DetailFetch, PlayMode>,
-
-    /// 首批可见时发起的起播意图；完整曲目到货后保留原始位置和过滤词兑现。
-    pub(crate) pending_playlist_play: Option<crate::player_actions::PendingPlaylistPlay>,
+    /// 队首最多一个待起播选择，追加和插播按用户操作顺序排在后面。
+    pub(crate) pending_playback: VecDeque<PlaybackIntent>,
 
     /// 本 App 的 tui.lua 文件、配置覆盖与标题，不共享给其他 TUI 实例。
     pub(crate) tui_script: crate::runtime::tui_script::TuiScript,
@@ -155,7 +147,6 @@ impl App {
         ui_prefs: UiPrefs,
         terminal_colors: ColorReplies,
     ) -> Self {
-        let completions = Arc::clone(client.completions());
         let theme_base = Theme::from_config(&cfg, &terminal_colors);
         let theme = Arc::new(theme_base);
         let keymap = Keymap::from_config(cfg.keys(), cfg.behavior());
@@ -202,7 +193,6 @@ impl App {
             transition: None,
             stop_daemon_on_quit: false,
             last_tick: Instant::now(),
-            completions,
             downloads_subscribed: false,
             downloads_revision: None,
             client,
@@ -212,8 +202,7 @@ impl App {
             ui_prefs,
             last_terminal_report: None,
             clipboard: ClipboardState::default(),
-            pending_container: FxHashMap::default(),
-            pending_playlist_play: None,
+            pending_playback: VecDeque::new(),
             tui_script: crate::runtime::tui_script::TuiScript::default(),
             window_title,
         }

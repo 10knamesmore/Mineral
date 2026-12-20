@@ -3,12 +3,14 @@
 //! 文本预处理可跨查询复用；匹配分用于筛选，高亮下标按显示需求生成。
 
 use std::cell::RefCell;
+use std::cmp::Reverse;
 use std::sync::Arc;
 
+use mineral_model::Song;
 use rustc_hash::FxHashMap;
 
 use crate::runtime::deep_search::DeepSearchCache;
-use crate::runtime::filter::{FuzzyMatcher, Match, MatchableText};
+use crate::runtime::filter::{FuzzyMatcher, Match, MatchableText, RowOrder};
 use crate::runtime::line_input::{InputRequest, LineInput};
 
 /// 搜索状态([`AppState`](crate::runtime::state::AppState) 的本地模糊搜索域)。
@@ -72,6 +74,10 @@ impl SearchState {
         self.input.clear();
     }
 
+    pub(crate) fn insert_text(&mut self, text: &str) {
+        self.input.insert_text(text);
+    }
+
     /// 测试构造:一次性灌入整段搜索词、光标落词尾。
     #[cfg(test)]
     pub fn set_query(&mut self, q: impl Into<String>) {
@@ -96,8 +102,24 @@ impl SearchState {
         self.matcher.borrow_mut().score(&mt)
     }
 
+    /// 按最高字段分稳定排序，重复曲目保留各自的原始位置。
+    pub(crate) fn song_order<'a>(
+        &self,
+        songs: impl ExactSizeIterator<Item = &'a Song>,
+    ) -> RowOrder {
+        if self.query().is_empty() {
+            return RowOrder::All(songs.len());
+        }
+        let mut scored = songs
+            .enumerate()
+            .filter_map(|(index, song)| self.song_score(song).map(|score| (score, index)))
+            .collect::<Vec<_>>();
+        scored.sort_by_key(|&(score, _)| Reverse(score));
+        RowOrder::Ranked(scored.into_iter().map(|(_, index)| index).collect())
+    }
+
     /// 歌名、别名、任一艺人或专辑名的最高匹配分；各字段独立匹配。
-    pub(crate) fn song_score(&self, song: &mineral_model::Song) -> Option<u32> {
+    fn song_score(&self, song: &Song) -> Option<u32> {
         let name = self.score_for(&song.name);
         let alias = song.alias.as_deref().and_then(|text| self.score_for(text));
         let artist = song

@@ -127,6 +127,11 @@ impl LineInput {
         self.text = text.into();
         self.cursor = self.char_count();
     }
+
+    pub(crate) fn insert_text(&mut self, text: &str) {
+        self.text.insert_str(self.cursor_byte(), text);
+        self.cursor += text.chars().count();
+    }
 }
 
 #[cfg(test)]

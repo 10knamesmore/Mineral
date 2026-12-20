@@ -123,7 +123,7 @@ impl AppState {
         let source = fetch.source();
         let cover = frame.entity.cover().cloned();
         if let Some(url) = cover {
-            self.resources.images.prefetch([(source, url)]);
+            self.resources.images.register_sources([(source, url)]);
         }
         let priority = match &fetch {
             DetailFetch::AlbumDetail(id) => {

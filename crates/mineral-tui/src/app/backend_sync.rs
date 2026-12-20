@@ -81,7 +81,7 @@ impl App {
 
     /// 取走操作完成事件并给出 UI 反馈。
     pub(super) fn drain_completions(&mut self) {
-        for completion in self.completions.drain() {
+        for completion in self.client.completions().drain() {
             self.apply_completion(completion);
         }
     }
@@ -207,9 +207,10 @@ impl App {
                 Outcome::Applied(_) | Outcome::Accepted(_) => {}
             },
             Completion::Love { song_id, outcome } => {
-                // 服务端结论为准:失败提示;成功时订阅刷新会校正乐观值。
-                if let failure @ (Outcome::Failed { .. } | Outcome::Unknown { .. }) = outcome {
-                    log_completion_failure(&failure, "喜欢切换未成功");
+                if let Outcome::Applied(loved) | Outcome::Accepted(loved) = outcome {
+                    self.state.apply_loved(song_id, loved);
+                } else {
+                    log_completion_failure(&outcome, "喜欢切换未成功");
                     mineral_log::warn!(target: "tui", song_id = song_id.as_str(), "喜欢切换未成功");
                     self.notifications.flash(tinted_text_item(
                         "Could not update favorite".to_owned(),

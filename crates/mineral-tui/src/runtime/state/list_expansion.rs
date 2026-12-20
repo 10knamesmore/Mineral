@@ -6,6 +6,7 @@ use ratatui::layout::Rect;
 use std::hash::Hash;
 
 use crate::render::anim::Transition;
+use crate::render::memo::PaintCache;
 
 /// 最后准备的搜索结果，只保存一个可见窗口。
 pub(crate) struct FilteredListFrame<K> {
@@ -60,8 +61,9 @@ pub(crate) struct ListExpansion {
 
 /// 搜索结果的最后一帧与正在播放的展开共用生命周期。
 pub(crate) struct ListExpansionState<K> {
-    /// 搜索态准备时更新，清除时交给动画。
+    /// 展开依赖准备阶段留下的窗口，即使本次帧计划没有执行绘制。
     pub(crate) filtered_frame: Option<FilteredListFrame<K>>,
+    pub(crate) inputs: PaintCache,
 
     /// 没有展开时不持有旧画面。
     pub(crate) active: Option<ListExpansion>,
@@ -71,19 +73,15 @@ impl<K> Default for ListExpansionState<K> {
     fn default() -> Self {
         Self {
             filtered_frame: None,
+            inputs: PaintCache::default(),
             active: None,
         }
     }
 }
 
 impl<K> ListExpansionState<K> {
-    /// 布局准备阶段替换筛选输入，并在几何变化时结束旧转场。
-    pub(crate) fn prepare(
-        &mut self,
-        area: Rect,
-        body: Rect,
-        filtered: Option<FilteredListFrame<K>>,
-    ) {
+    /// 几何变化时结束旧转场。
+    pub(crate) fn prepare(&mut self, area: Rect, body: Rect) {
         if self
             .active
             .as_ref()
@@ -91,7 +89,6 @@ impl<K> ListExpansionState<K> {
         {
             self.invalidate();
         }
-        self.filtered_frame = filtered;
     }
 
     /// 准备期间声明旧端的资源使用，保留转场仍需显示的图片。
