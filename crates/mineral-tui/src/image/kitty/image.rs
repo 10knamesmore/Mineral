@@ -83,6 +83,16 @@ impl KittyImage {
         super::placement::render_inline(area, buffer, self.handle.id());
     }
 
+    pub(in crate::image) fn render_shifted(
+        &self,
+        area: Rect,
+        viewport: Rect,
+        dx: i32,
+        buffer: &mut Buffer,
+    ) {
+        super::placement::render_shifted(area, viewport, dx, buffer, self.handle.id());
+    }
+
     /// 在实际输出前生成首次上传及尺寸变化所需的 placement 指令。
     pub(crate) fn placement_command(&mut self, area: Rect) -> Option<String> {
         if area.is_empty() {

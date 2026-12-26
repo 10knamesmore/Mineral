@@ -39,6 +39,7 @@ impl PaintView for RootLayer<'_> {
         if self.full {
             inputs.optional(app.playing);
             inputs.optional(app.cover_transition);
+            inputs.observe(&app.cover_glow.progress());
             app.images.dependencies(
                 inputs,
                 [

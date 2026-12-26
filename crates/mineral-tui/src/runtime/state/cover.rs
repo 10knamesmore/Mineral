@@ -3,8 +3,8 @@
 use mineral_model::MediaUrl;
 use mineral_protocol::AdvanceKind;
 
-use crate::config::CoverTransitionConfig;
-use crate::image::ReadyImages;
+use crate::config::{CoverTransitionConfig, CoverTransitionStyle};
+use crate::image::{BlendStyle, GlowFade, ImageContent, ReadyImages};
 use crate::render::anim::{Transition, ticks16_from_ms};
 use crate::render::palette::CoverPalette;
 
@@ -17,7 +17,7 @@ pub(crate) struct AppliedCoverPalette {
     pub(crate) palette: Option<CoverPalette>,
 }
 
-/// 全屏切歌时正在交叉合成的两张封面。
+/// 全屏切歌时正在过渡的两张封面。
 #[derive(Clone, PartialEq)]
 pub(crate) struct CoverTransition {
     pub(crate) from_url: MediaUrl,
@@ -30,9 +30,24 @@ pub(crate) struct CoverTransition {
     pub(crate) anim: Transition,
 }
 
+impl CoverTransition {
+    /// 准备和绘制使用同一对封面与同一帧进度。
+    pub(crate) fn content(&self, config: &CoverTransitionConfig) -> ImageContent<'_> {
+        ImageContent::Blend {
+            from: &self.from_url,
+            to: &self.to_url,
+            progress: self.anim.eased_in_out(),
+            style: BlendStyle::from(config),
+            advance: self.advance,
+        }
+    }
+}
+
 /// 根界面的封面显示状态，与下载、编码和资源逐出生命周期独立。
 #[derive(Default)]
 pub(crate) struct CoverPresentation {
+    pub(crate) glow: GlowFade,
+
     pub(crate) applied_palette: Option<AppliedCoverPalette>,
 
     pub(crate) transition: Option<CoverTransition>,
@@ -74,6 +89,8 @@ impl CoverPresentation {
         if !*config.enabled()
             || !images.contains_decoded(&from_url)
             || !images.contains_decoded(to_url)
+            || (*config.style() == CoverTransitionStyle::Slide
+                && images.same_picture(&from_url, to_url))
         {
             return;
         }

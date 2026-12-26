@@ -3,7 +3,7 @@
 use mineral_model::MediaUrl;
 use ratatui::{buffer::Buffer, layout::Rect};
 
-use super::{ImageContent, ImageEngine, ImageRenderPhase, InlineImage};
+use super::{GlowFade, ImageContent, ImageEngine, ImageRenderPhase, InlineImage};
 
 /// 只读借用本次已就绪资源，不提供调度、预算或输出提交能力。
 #[derive(Clone, Copy)]
@@ -65,6 +65,47 @@ impl ReadyImages<'_> {
     /// 两个身份是否对应同一份已解码像素。
     pub(crate) fn same_picture(self, from: &MediaUrl, to: &MediaUrl) -> bool {
         self.engine.same_picture(from, to)
+    }
+
+    pub(crate) fn main_cover_area(self, slot: Rect) -> Rect {
+        self.engine.main_cover_area(slot)
+    }
+
+    pub(crate) fn prepare_glow(
+        self,
+        glow: &mut GlowFade,
+        area: Rect,
+        url: Option<&MediaUrl>,
+        duration_ms: u32,
+        advance: bool,
+    ) {
+        glow.prepare(self.engine, area, url, duration_ms, advance);
+    }
+
+    pub(crate) fn paint_transition_glow(
+        self,
+        glow: &GlowFade,
+        slot: Rect,
+        target: &mut Buffer,
+        pulse: Option<u16>,
+    ) {
+        self.engine.paint_glow(glow, slot, true, target, pulse);
+    }
+
+    /// 曲库选中项使用静态光，全屏在播封面传入当前响度千分比。
+    pub(crate) fn render_main_cover(
+        self,
+        content: ImageContent<'_>,
+        slot: Rect,
+        target: &mut Buffer,
+        phase: ImageRenderPhase,
+        glow: &GlowFade,
+        pulse: Option<u16>,
+    ) {
+        let area = self.main_cover_area(slot);
+        let blending = matches!(content, ImageContent::Blend { .. });
+        self.engine.paint_glow(glow, slot, blending, target, pulse);
+        self.render(content, area, target, phase);
     }
 
     /// 按当前终端比例求封面的方形区域。

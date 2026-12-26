@@ -19,7 +19,7 @@ use crate::components::layout::shared::compute::{
 };
 use crate::components::layout::shared::{transform, vinyl};
 use crate::components::lifecycle::ComponentView;
-use crate::image::{BlendStyle, ImageContent, ImageRenderPhase};
+use crate::image::{ImageContent, ImageRenderPhase};
 use crate::render::ambient;
 use crate::runtime::state::SearchFocus;
 
@@ -363,44 +363,28 @@ pub(super) fn draw_fullscreen_cover(frame: &mut Frame<'_>, area: Rect, app: &Fra
         vinyl::render(frame, area, app.vinyl, theme);
         return;
     };
-    if app.fullscreen.at_max() {
-        // 切歌转场窗口:新旧两图像素级合成 halfblock(纯 cell,逐帧重画安全),恰好盖住
-        // 新图的离线编码期，推满后使用准备阶段已预热的终端成品。缺图时显示已就绪的一端。
-        if let Some(transition) = app.cover_transition {
-            let style = BlendStyle::from(app.env.config.cover_transition());
-            app.images.render(
-                ImageContent::Blend {
-                    from: &transition.from_url,
-                    to: &transition.to_url,
-                    progress: transition.anim.eased_in_out(),
-                    style,
-                    advance: transition.advance,
-                },
-                area,
-                frame.buffer_mut(),
-                ImageRenderPhase::Stable,
-            );
-            return;
-        }
-        app.images.render(
-            ImageContent::Display {
-                url: track.cover_url.as_ref(),
-            },
-            area,
-            frame.buffer_mut(),
-            ImageRenderPhase::Stable,
-        );
+    let display = ImageContent::Display {
+        url: track.cover_url.as_ref(),
+    };
+    let (content, phase) = if app.fullscreen.at_max() {
+        let content = app.cover_transition.map_or(display, |transition| {
+            transition.content(app.env.config.cover_transition())
+        });
+        (content, ImageRenderPhase::Stable)
     } else {
-        // 形变期：halfblock 随封面区长大；无真实图片时保留背景。
-        app.images.render(
-            ImageContent::Display {
-                url: track.cover_url.as_ref(),
-            },
-            area,
-            frame.buffer_mut(),
-            ImageRenderPhase::Resizing,
-        );
-    }
+        (display, ImageRenderPhase::Resizing)
+    };
+    let pulse = app
+        .ambient_pulse
+        .level_permille(app.env.config.ambient().pulse());
+    app.images.render_main_cover(
+        content,
+        area,
+        frame.buffer_mut(),
+        phase,
+        app.cover_glow,
+        Some(pulse),
+    );
 }
 
 /// 非空矩形过滤:宽高都 > 0 才返回 `Some`,供 `.and_then` 链跳过零面积面板。

@@ -69,6 +69,7 @@ impl crate::components::lifecycle::PaintView for NowPlayingView<'_> {
         inputs.observe(&self.input.duration_ms);
         inputs.observe(&self.input.switch.raw());
         inputs.observe(&self.phase);
+        inputs.observe(&self.panel.glow.progress());
         self.panel
             .title
             .dependencies(inputs, self.frame.config.animation(), self.frame.now);

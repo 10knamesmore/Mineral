@@ -11,6 +11,7 @@ use mineral_model::MediaUrl;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::image::CoverFingerprint;
+use crate::image::glow::EdgeColors;
 #[cfg(test)]
 use crate::image::resize;
 use crate::render::palette::CoverPalette;
@@ -25,6 +26,9 @@ struct Entry {
 
     /// 与本次解码像素一起提取的色板，随缓存条目逐出。
     palette: Option<CoverPalette>,
+
+    /// 保留封面各边的颜色分布，随同一份解码像素更新和逐出。
+    edges: EdgeColors,
 
     /// 该图像素字节数,记账用,免逐出时重算。
     bytes: u64,
@@ -90,6 +94,10 @@ impl CoverCache {
     /// 借用该次解码的色板；图片未缓存或未提取出有效颜色时为 None。
     pub(crate) fn palette(&self, url: &MediaUrl) -> Option<&CoverPalette> {
         self.entries.get(url)?.palette.as_ref()
+    }
+
+    pub(in crate::image) fn edges(&self, url: &MediaUrl) -> Option<&EdgeColors> {
+        self.entries.get(url).map(|entry| &entry.edges)
     }
 
     /// 是否已缓存该 URL。**不**更新 LRU 顺序(探测用,非显示,不该借此续命)。
@@ -167,6 +175,7 @@ impl CoverCache {
         if let Some(old) = self.entries.insert(
             url.clone(),
             Entry {
+                edges: EdgeColors::sample(&image),
                 image,
                 fingerprint,
                 palette,

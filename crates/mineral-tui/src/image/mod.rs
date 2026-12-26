@@ -8,6 +8,7 @@ mod decode;
 mod encode;
 pub(crate) mod fetch;
 mod geometry;
+mod glow;
 pub(crate) mod graphics;
 mod halfblock;
 
@@ -25,6 +26,7 @@ mod thumbnail;
 
 pub(crate) use fingerprint::CoverFingerprint;
 pub(crate) use geometry::square_cells;
+pub(crate) use glow::GlowFade;
 pub use hub::ImageEngine;
 pub(crate) use kitty::KittyImageRegistry;
 pub(crate) use render::{BlendStyle, ImageContent, ImageRenderPhase};

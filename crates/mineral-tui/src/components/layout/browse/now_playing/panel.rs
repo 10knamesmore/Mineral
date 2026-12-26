@@ -42,6 +42,7 @@ impl crate::components::lifecycle::Prepare for NowPlaying {
         let Some([cover_area, kv, _]) = super::main_cover::sections(area) else {
             return;
         };
+        let cover_area = images.ready().main_cover_area(cover_area);
         if !input.switch.at_min()
             && let Some(entry) = input.track
         {
@@ -52,13 +53,24 @@ impl crate::components::lifecycle::Prepare for NowPlaying {
                 now,
             );
         }
-        if cover_in_flight {
-            return;
-        }
         let from = input.collection_cover.as_ref();
         let to = input
             .track
             .and_then(|entry| entry.data.song.cover_url.as_ref());
+        let selected = match input.switch.current() {
+            View::Collections => from,
+            View::Tracks => to,
+        };
+        images.ready().prepare_glow(
+            &mut self.glow,
+            cover_area,
+            selected,
+            *cx.frame.config.ambient().browse_glow_fade_ms(),
+            cx.advance,
+        );
+        if cover_in_flight {
+            return;
+        }
         if input.switch.at_min() || input.switch.at_max() {
             let url = if input.switch.at_min() { from } else { to };
             images.display(url, cover_area, phase);

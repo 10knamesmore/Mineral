@@ -23,13 +23,30 @@ pub(super) fn clamp_cells(cells: (u16, u16)) -> (u16, u16) {
 ///
 /// 每格都有独立行列坐标，留白背景的 diff 不会重发图片，也不会被整行 skip 吞掉。
 pub(crate) fn render_inline(area: Rect, buffer: &mut Buffer, image_id: u32) -> u32 {
+    render_shifted(area, area, 0, buffer, image_id)
+}
+
+/// 仅裁切落在窗口外的列；placement 尺寸和每格的源列号始终取自完整图片。
+pub(super) fn render_shifted(
+    area: Rect,
+    viewport: Rect,
+    dx: i32,
+    buffer: &mut Buffer,
+    image_id: u32,
+) -> u32 {
     let [high, red, green, blue] = image_id.to_be_bytes();
     let (width, height) = clamp_cells((area.width, area.height));
     let placement = placement_id(width, height);
     let [_, placement_red, placement_green, placement_blue] = placement.to_be_bytes();
-    for row in 0..height {
-        for column in 0..width {
-            if let Some(cell) = buffer.cell_mut((area.x + column, area.y + row)) {
+    for column in 0..width {
+        let Ok(x) = u16::try_from(i32::from(area.x) + dx + i32::from(column)) else {
+            continue;
+        };
+        if !(viewport.left()..viewport.right()).contains(&x) {
+            continue;
+        }
+        for row in 0..height {
+            if let Some(cell) = buffer.cell_mut((x, area.y + row)) {
                 // 四个字符最多占 16 字节
                 let mut symbol = CompactString::with_capacity(16);
                 symbol.push(PLACEHOLDER);

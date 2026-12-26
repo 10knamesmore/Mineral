@@ -232,6 +232,9 @@ return {
   },
   ambient = {
     enabled = true,
+    cover_glow = true,
+    browse_glow_fade_ms = 250,
+    fullscreen_glow_fade_ms = 700,
     intensity = 0.4,
     sigma = 0.2,
     fade_ms = 5000,

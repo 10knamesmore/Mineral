@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use crate::config::{CoverCellFit, CoverTransitionConfig, CoverTransitionStyle};
+use image::imageops::replace;
 use image::{DynamicImage, Rgba, RgbaImage};
 use mineral_model::MediaUrl;
 use mineral_protocol::AdvanceKind;
@@ -22,6 +23,8 @@ use super::geometry::{fitted_area, square_subarea};
 use super::graphics::GraphicsProtocol;
 use super::halfblock::{render_pixels, sample_pixels};
 use super::key::{ImageIdentity, PixelSize, PreviewTarget, TerminalImageKey};
+use super::kitty::KittyImage;
+use super::prepared_image::PreparedImage;
 
 /// 双图合成方式。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -193,17 +196,30 @@ impl ImageEngine {
         if area.is_empty() {
             return;
         }
-        let url = match content {
-            ImageContent::Display { url } => url,
+        match content {
+            ImageContent::Display { url } => self.prepare_single(url, area, phase),
+            ImageContent::Blend {
+                from, to, style, ..
+            } if self.kitty_slide(style, phase) => {
+                // 两端按各自的稳态尺寸保活和提交，滑动窗口不参与编码或 placement。
+                self.prepare_single(Some(from), area, phase);
+                self.prepare_single(Some(to), area, phase);
+            }
             ImageContent::Blend { from, to, .. } => {
                 self.cache.observe_visible(from);
                 self.cache.observe_visible(to);
                 if self.cache.contains_key(from) && self.cache.contains_key(to) {
-                    return;
+                    if phase == ImageRenderPhase::Stable {
+                        self.prepare(to, area);
+                    }
+                } else {
+                    self.prepare_single(Some(to), area, phase);
                 }
-                Some(to)
             }
-        };
+        }
+    }
+
+    fn prepare_single(&mut self, url: Option<&MediaUrl>, area: Rect, phase: ImageRenderPhase) {
         if let Some(url) = url {
             self.cache.observe_visible(url);
         }
@@ -307,6 +323,26 @@ impl ImageEngine {
         render_halfblock_to(buf, target, &image, self.cell_pixels(), self.cell_fit());
     }
 
+    fn kitty_slide(&self, style: BlendStyle, phase: ImageRenderPhase) -> bool {
+        style == BlendStyle::Slide
+            && phase == ImageRenderPhase::Stable
+            && self.graphics_protocol() == GraphicsProtocol::Kitty
+    }
+
+    fn kitty_cover(
+        &self,
+        url: &MediaUrl,
+        image: &DynamicImage,
+        viewport: Rect,
+    ) -> Option<(&KittyImage, Rect)> {
+        let area = self.fitted_image_area(viewport, image)?;
+        let key = self.terminal_key(ImageIdentity::Url(url.clone()), area);
+        let PreparedImage::Kitty(cover) = self.terminal_images.get(&key)? else {
+            return None;
+        };
+        Some((cover, area))
+    }
+
     /// 合成两张已解码图片；任一未就绪时尝试显示进场图片。
     fn render_blend(
         &self,
@@ -327,6 +363,16 @@ impl ImageEngine {
             | ImageRenderPhase::Stable
             | ImageRenderPhase::Scrolling => square_subarea(area, self.cell_pixels()),
         };
+        if self.kitty_slide(content.style, phase)
+            && let Some((old, old_area)) = self.kitty_cover(content.from, from_image, target)
+            && let Some((new, new_area)) = self.kitty_cover(content.to, to_image, target)
+        {
+            let (outgoing, incoming) =
+                slide_offsets(target.width, content.progress, content.advance);
+            old.render_shifted(old_area, target, outgoing, buf);
+            new.render_shifted(new_area, target, incoming, buf);
+            return;
+        }
         let composite = compose_transition(BlendFrame {
             from: from_image,
             to: to_image,
@@ -439,6 +485,18 @@ struct BlendFrame<'a> {
     advance: Option<AdvanceKind>,
 }
 
+/// 两张图共享同一段行程；编码完成时从 halfblock 切到 Kitty 也保持列位置。
+fn slide_offsets(width: u16, progress: u16, advance: Option<AdvanceKind>) -> (i32, i32) {
+    let gap = width.saturating_sub(1).min(2);
+    let distance = i32::from(width) + i32::from(gap);
+    let shift = (distance * i32::from(progress.min(1000)) + 500) / 1000;
+    if matches!(advance, Some(AdvanceKind::Prev)) {
+        (shift, shift - distance)
+    } else {
+        (-shift, distance - shift)
+    }
+}
+
 /// 把新旧两张图片按样式与进度合成一帧 halfblock 像素图。
 ///
 /// # Params:
@@ -463,26 +521,13 @@ fn compose_transition(frame: BlendFrame<'_>) -> Result<RgbaImage, resize::Error>
     let new = sample_pixels(to, cells, cell_pixels, cell_fit)?;
     let p = u64::from(progress_permille.min(1000));
     Ok(match style {
-        BlendStyle::Slide => RgbaImage::from_fn(px_w, px_h, |x, y| {
-            let shift = u32::try_from(u64::from(px_w).saturating_mul(p) / 1000).unwrap_or(0);
-            match advance {
-                Some(AdvanceKind::Prev) => {
-                    if x >= shift {
-                        pixel_at(&old, x - shift, y)
-                    } else {
-                        pixel_at(&new, x + px_w - shift, y)
-                    }
-                }
-                Some(AdvanceKind::Next | AdvanceKind::RandomAccess) | None => {
-                    let shifted = x.saturating_add(shift);
-                    if shifted < px_w {
-                        pixel_at(&old, shifted, y)
-                    } else {
-                        pixel_at(&new, shifted - px_w, y)
-                    }
-                }
-            }
-        }),
+        BlendStyle::Slide => {
+            let (outgoing, incoming) = slide_offsets(cells.0, progress_permille, advance);
+            let mut pixels = RgbaImage::new(px_w, px_h);
+            replace(&mut pixels, &old, i64::from(outgoing), 0);
+            replace(&mut pixels, &new, i64::from(incoming), 0);
+            pixels
+        }
         BlendStyle::Zoom { scale } => {
             // 旧图从静止尺寸出发、新图落定回静止尺寸,透明度随进度交叉。
             let (old_scale, new_scale) =

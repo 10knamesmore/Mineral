@@ -6,7 +6,7 @@ use crate::components::layout::flight;
 use crate::components::layout::shared::compute::{compute, compute_fullscreen, compute_search};
 use crate::components::layout::shared::transform;
 use crate::components::lifecycle::{Component, ComponentView};
-use crate::image::{BlendStyle, ImageContent, ImageRenderPhase};
+use crate::image::{GlowFade, ImageContent, ImageRenderPhase};
 use crate::render::ambient::{self, AmbientField};
 use crate::runtime::state::{AppState, CoverTransition};
 use ratatui::layout::{Position, Rect};
@@ -57,6 +57,8 @@ pub(crate) struct FrameView<'a> {
 
     /// 全屏切歌封面的既定过渡。
     pub(super) cover_transition: Option<&'a CoverTransition>,
+
+    pub(super) cover_glow: &'a GlowFade,
 
     /// 待机唱片的既定旋转相位。
     pub(super) vinyl: &'a crate::components::layout::shared::vinyl::VinylSpin,
@@ -127,7 +129,7 @@ impl App {
         let (spectrum_area, transport_area) = if !self.state.ui.browse.fullscreen.at_min() {
             if self.state.ui.browse.fullscreen.at_max() {
                 if let Some(cover) = full.cover {
-                    prepare_fullscreen_cover(cover, full.cover, &mut self.state);
+                    prepare_fullscreen_cover(cover, full.cover, &mut self.state, advance);
                 }
                 if let Some(lyric) = full.lyrics {
                     crate::view::lyrics::prepare(
@@ -158,12 +160,15 @@ impl App {
                     );
                 }
                 if let Some(plan) = flight {
+                    if let Some(slot) = full.cover {
+                        prepare_fullscreen_glow(slot, &mut self.state, advance);
+                    }
                     let mut images =
                         crate::image::ImageNeeds::new(self.state.resources.images.ready());
                     flight::prepare(&plan, &mut images);
                     self.state.resources.images.reconcile(images.finish());
                 } else if let Some(cover) = current.cover {
-                    prepare_fullscreen_cover(cover, full.cover, &mut self.state);
+                    prepare_fullscreen_cover(cover, full.cover, &mut self.state, advance);
                 }
                 if let Some(lyric) = normal.lyrics {
                     crate::view::lyrics::prepare(
@@ -312,6 +317,7 @@ impl App {
             images: state.resources.images.ready(),
             playing: state.models.playback.track.as_ref(),
             cover_transition: state.ui.cover.transition.as_ref(),
+            cover_glow: &state.ui.cover.glow,
             vinyl: &state.ui.vinyl,
             search_flight: (!state.ui.channel_search.active.settled())
                 .then(|| {
@@ -343,40 +349,47 @@ impl App {
     }
 }
 
-/// 全屏封面准备：实际显示保活与稳定尺寸预热分别声明。
-fn prepare_fullscreen_cover(area: Rect, steady: Option<Rect>, state: &mut AppState) {
+/// 进全屏时由页面进度接管渐变，提前放好目标色。切歌中途退出时保留正在显示的颜色。
+fn prepare_fullscreen_glow(slot: Rect, state: &mut AppState, advance: bool) {
+    let images = state.resources.images.ready();
     let url = state
         .models
         .playback
         .track
         .as_ref()
-        .and_then(|track| track.cover_url.clone());
+        .and_then(|track| track.cover_url.as_ref());
+    let fullscreen = state.ui.browse.fullscreen.at_max();
+    let glow = &mut state.ui.cover.glow;
+    let duration = if fullscreen || (glow.progress().is_some() && url.is_some()) {
+        *state.cfg.ambient().fullscreen_glow_fade_ms()
+    } else {
+        0
+    };
+    images.prepare_glow(glow, images.main_cover_area(slot), url, duration, advance);
+}
+
+/// 全屏封面准备：实际显示保活与稳定尺寸预热分别声明。
+fn prepare_fullscreen_cover(area: Rect, steady: Option<Rect>, state: &mut AppState, advance: bool) {
+    prepare_fullscreen_glow(area, state, advance);
+    let images = state.resources.images.ready();
+    let area = images.main_cover_area(area);
+    let steady = steady.map(|slot| images.main_cover_area(slot));
+    let url = state
+        .models
+        .playback
+        .track
+        .as_ref()
+        .and_then(|track| track.cover_url.as_ref());
+    let display = ImageContent::Display { url };
     if state.ui.browse.fullscreen.at_max() {
-        if let Some(active) = &state.ui.cover.transition {
-            let from = active.from_url.clone();
-            let to = active.to_url.clone();
-            let progress = active.anim.eased_in_out();
-            let advance = active.advance;
-            let style = BlendStyle::from(state.cfg.cover_transition());
-            state.resources.images.prepare_display(
-                ImageContent::Blend {
-                    from: &from,
-                    to: &to,
-                    progress,
-                    style,
-                    advance,
-                },
-                area,
-                ImageRenderPhase::Stable,
-            );
-            state.resources.images.prepare(&to, area);
-        } else {
-            state.resources.images.prepare_display(
-                ImageContent::Display { url: url.as_ref() },
-                area,
-                ImageRenderPhase::Stable,
-            );
-        }
+        let transition = state.ui.cover.transition.as_ref();
+        let content = transition.map_or(display, |active| {
+            active.content(state.cfg.cover_transition())
+        });
+        state
+            .resources
+            .images
+            .prepare_display(content, area, ImageRenderPhase::Stable);
         let urls = state
             .queue_neighbor_indexes(*state.cfg.prefetch().prewarm_ahead())
             .into_iter()
@@ -393,13 +406,12 @@ fn prepare_fullscreen_cover(area: Rect, steady: Option<Rect>, state: &mut AppSta
             state.resources.images.prepare(&url, area);
         }
     } else {
-        state.resources.images.prepare_display(
-            ImageContent::Display { url: url.as_ref() },
-            area,
-            ImageRenderPhase::Resizing,
-        );
+        state
+            .resources
+            .images
+            .prepare_display(display, area, ImageRenderPhase::Resizing);
         if state.ui.browse.fullscreen.on()
-            && let (Some(url), Some(steady)) = (&url, steady)
+            && let (Some(url), Some(steady)) = (url, steady)
         {
             state.resources.images.prepare(url, steady);
         }

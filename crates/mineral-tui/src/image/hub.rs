@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::config::CoverCellFit;
+use crate::config::{AmbientConfig, CoverCellFit};
 use image::{DynamicImage, RgbaImage};
 use mineral_model::MediaUrl;
 use mineral_model::SourceKind;
@@ -288,6 +288,14 @@ impl ImageEngine {
     /// 现读主封面的格边适配策略；worker 使用请求键中固定的策略。
     pub(super) fn cell_fit(&self) -> CoverCellFit {
         *self.cfg.cover().cell_fit()
+    }
+
+    pub(super) fn ambient(&self) -> &AmbientConfig {
+        self.cfg.ambient()
+    }
+
+    pub(super) fn frame_tick_ms(&self) -> u64 {
+        *self.cfg.animation().frame_tick_ms()
     }
 
     /// 返回当前生效的终端图协议。
