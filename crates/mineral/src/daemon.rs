@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use mineral_runtime::Spawner;
 use mineral_script::{ScriptHost, WatchdogConfig, install_daemon_api};
 use mineral_server::config::{DaemonBase, DaemonConfig, load_daemon_with_vm};
 use mineral_server::{ScriptParts, Server, ServerStore, resolve_audio_mode, spawn_script_reloader};
@@ -34,7 +35,7 @@ fn start() -> Result<()> {
         mineral_log::warn!(target: "config", error = mineral_log::chain(warning), "配置或脚本入口加载问题");
     }
     let script = ScriptParts::new(loaded.vm, host, cmd_tx, cmd_rx, push_tx, push_rx);
-    runtime.block_on(serve(loaded.base, script, path))
+    runtime.block_on(serve(runtime.spawner(), loaded.base, script, path))
 }
 
 async fn open_persist() -> Result<ServerStore> {
@@ -50,7 +51,12 @@ async fn open_persist() -> Result<ServerStore> {
 }
 
 /// SIGINT、SIGTERM 与 IPC 关停共用收尾路径：结算埋点、关闭服务、删除 socket。
-async fn serve(base: DaemonBase, script: ScriptParts, daemon_path: PathBuf) -> Result<()> {
+async fn serve(
+    spawner: Spawner,
+    base: DaemonBase,
+    script: ScriptParts,
+    daemon_path: PathBuf,
+) -> Result<()> {
     let config = base.config();
     let persist = open_persist().await.unwrap_or_else(|error| {
         mineral_log::warn!(target: "daemon", error = mineral_log::chain(&error), "持久化初始化失败，已禁用");
@@ -105,6 +111,7 @@ async fn serve(base: DaemonBase, script: ScriptParts, daemon_path: PathBuf) -> R
     // 留一份句柄给停机路径记 app_lifecycle stop + 发 Shutdown(server 会 move 走原句柄)。
     let stats_stop = stats.clone();
     let server = Server::spawn(
+        spawner,
         sources,
         audio_mode,
         persist,

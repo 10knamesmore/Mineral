@@ -1,6 +1,10 @@
 //! 为后台播放任务让出执行时间，并以限时轮询观察异步状态。
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use tokio::sync::oneshot::error::RecvError;
+
+use crate::player::{PlayerCore, PlayerHandle};
 
 /// 让出执行时间，给后台任务运行的机会。
 pub(super) async fn drain_spawned() {
@@ -9,14 +13,17 @@ pub(super) async fn drain_spawned() {
     }
 }
 
-/// 轮询断言:在 deadline 内反复检查谓词(hook 拦截是 spawn 的异步任务)。
-pub(super) async fn wait_until(mut pred: impl FnMut() -> bool) -> bool {
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
-    while std::time::Instant::now() < deadline {
-        if pred() {
-            return true;
+/// 轮询播放 actor，区分条件超时与 actor 未回复。
+pub(super) async fn wait_until(
+    player: &PlayerHandle,
+    pred: impl Fn(&mut PlayerCore) -> bool + Clone + Send + 'static,
+) -> Result<bool, RecvError> {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if player.request(pred.clone()).await? {
+            return Ok(true);
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    false
+    Ok(false)
 }

@@ -9,7 +9,7 @@ use mineral_stats::{
     Actor, FinishReason as StatsFinishReason, PlayAudioSnapshot, PlayOrigin, QueueContext,
 };
 
-use super::PlayerCore;
+use super::{PlayerCore, PlayerHandle};
 use crate::playback;
 use crate::playback_instance::PlaybackSlot;
 use crate::queue::{QUEUE_CAP, enter_shuffle, entries};
@@ -19,7 +19,7 @@ use crate::{pending_from_start, stats_play_mode};
 impl PlayerCore {
     /// 整队点播。校验失败时保留当前播放、队列、预排和撤销记录。
     pub fn play_queue(
-        &self,
+        &mut self,
         songs: Vec<Song>,
         target: usize,
         context: QueueContext,
@@ -39,38 +39,40 @@ impl PlayerCore {
             .cloned()
             .ok_or(PlayQueueError::TargetOutOfBounds { target, len })?;
         let queue = entries(songs);
-        let mut st = self.inner.state.lock();
-        self.settle_interrupted(&st);
+        let st = &mut self.state;
+        self.handle.settle_interrupted(st);
         st.queue = queue;
         st.cursor = PlayCursor::InQueue(target);
         st.queue_context = context;
         st.queue_undo = None;
         st.original_queue = None;
         if st.play_mode == PlayMode::Shuffle {
-            enter_shuffle(&mut st);
+            enter_shuffle(st);
         } else {
             st.bump_queue();
         }
         st.advance = Some(AdvanceKind::RandomAccess);
-        self.start_song(&mut st, song, PlayOrigin::Explicit, Actor::User);
+        self.handle
+            .start_song(st, song, PlayOrigin::Explicit, Actor::User);
         Ok(())
     }
 
     /// 单曲点播允许队列外歌曲；已有同曲游标时保留这一次入队的位置。
-    pub fn play_song(&self, song: &Song) {
-        let mut st = self.inner.state.lock();
-        self.settle_interrupted(&st);
-        if let Some(index) = locate_song(&st, &song.id) {
+    pub fn play_song(&mut self, song: &Song) {
+        let st = &mut self.state;
+        self.handle.settle_interrupted(st);
+        if let Some(index) = locate_song(st, &song.id) {
             st.cursor = PlayCursor::InQueue(index);
         }
         st.advance = Some(AdvanceKind::RandomAccess);
-        self.start_song(&mut st, song.clone(), PlayOrigin::Explicit, Actor::User);
+        self.handle
+            .start_song(st, song.clone(), PlayOrigin::Explicit, Actor::User);
     }
 
     /// Lua 只提交 ID，歌曲和位置取自同一份队列。
-    pub(crate) fn play_script_song(&self, id: &SongId) {
-        let mut st = self.inner.state.lock();
-        let Some(index) = locate_song(&st, id) else {
+    pub(crate) fn play_script_song(&mut self, id: &SongId) {
+        let st = &mut self.state;
+        let Some(index) = locate_song(st, id) else {
             mineral_log::warn!(target: "script", song_id = id.qualified(), "play: 不在当前队列,忽略");
             return;
         };
@@ -78,12 +80,15 @@ impl PlayerCore {
             return;
         };
         let song = entry.song.clone();
-        self.settle_interrupted(&st);
+        self.handle.settle_interrupted(st);
         st.cursor = PlayCursor::InQueue(index);
         st.advance = Some(AdvanceKind::RandomAccess);
-        self.start_song(&mut st, song, PlayOrigin::Script, Actor::Script);
+        self.handle
+            .start_song(st, song, PlayOrigin::Script, Actor::Script);
     }
+}
 
+impl PlayerHandle {
     pub(super) fn settle_interrupted(&self, st: &State) {
         if let Some(song) = &st.current_song {
             self.record_play_end(StatsFinishReason::Skip, self.audio_snapshot().position_ms);
@@ -91,7 +96,7 @@ impl PlayerCore {
         }
     }
 
-    /// 与媒体提交共用状态锁，旧任务在 Stop 之后无法再向音频引擎提交 Play。
+    /// 先撤销实例再停音频，迟到的媒体完成事件无法再提交 Play。
     pub(crate) fn stop_audio(&self, st: &mut State) {
         if let Some(current) = st.current_slot.take() {
             current.cancel();
@@ -144,7 +149,7 @@ impl PlayerCore {
         let song_id = slot.song_id.clone();
         let cancellation = slot.cancellation.clone();
         let player = self.clone();
-        tokio::spawn(async move {
+        self.inner.spawner.spawn("player-lyrics", async move {
             let source = song_id.namespace();
             let reads = player.library().reads();
             let Some(channel) = reads.channel_for(source) else {
@@ -159,7 +164,7 @@ impl PlayerCore {
             );
             match cancellation.run_until_cancelled(read).await {
                 Some(Ok(lyrics)) => {
-                    player.with_state(|st| st.adopt_lyrics(instance_id, &song_id, lyrics));
+                    player.lyrics_ready(instance_id, song_id, lyrics);
                 }
                 Some(Err(error)) => {
                     mineral_log::debug!(

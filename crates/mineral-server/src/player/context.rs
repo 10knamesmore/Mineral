@@ -8,24 +8,37 @@ use crate::persistence::ServerStore;
 use mineral_audio::AudioHandle;
 use mineral_channel_core::MusicChannel;
 use mineral_common::revision::Revision;
-use mineral_model::{AudioSnapshot, BitRate, SourceKind};
+use mineral_model::{AudioSnapshot, BitRate, Song, SourceKind};
 use mineral_playback::PlaybackRegistry;
 use mineral_protocol::{PlayerSync, PlayerVersions};
+use mineral_runtime::Spawner;
 use parking_lot::Mutex;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
+use super::maintenance::Message;
 use crate::library::Library;
 use crate::media_cache::MediaCache;
 use crate::state::State;
 
-/// 服务端 PlayerCore。`Clone` 通过 `Arc` 廉价。
+/// 服务句柄可跨线程传递，播放命令由 daemon 的同一个任务按接收顺序执行。
 #[derive(Clone)]
-pub struct PlayerCore {
+pub(crate) struct PlayerHandle {
     pub(crate) inner: Arc<Inner>,
+
+    pub(super) commands: mpsc::UnboundedSender<Message>,
 }
 
-/// `PlayerCore` 的真实状态。
+/// 队列、当前曲和预排由播放循环独占。
+pub(crate) struct PlayerCore {
+    pub(crate) handle: PlayerHandle,
+
+    pub(crate) state: State,
+}
+
+/// 服务与只读配置，可供异步工作使用。
 pub(crate) struct Inner {
+    pub(crate) spawner: Spawner,
+
     /// 底层音频引擎句柄。
     pub(crate) audio: AudioHandle,
 
@@ -57,9 +70,6 @@ pub(crate) struct Inner {
     /// check_props 每 tick 采样灌 `terminal` 属性,last-wins 裁决见
     /// [`TerminalStates`](crate::props::TerminalStates))。
     pub(crate) ui_state: Mutex<crate::props::TerminalStates>,
-
-    /// 播放上下文(队列/当前歌/歌词/预拉状态)。
-    pub(crate) state: Mutex<State>,
 
     /// 播放状态变更订阅端(订阅者被唤醒后按自己已知版本拉取重段)。
     pub(crate) state_changes: watch::Receiver<Revision>,
@@ -107,19 +117,34 @@ pub(crate) struct Inner {
 }
 
 impl PlayerCore {
+    pub(crate) fn sync(&self, known: PlayerVersions) -> PlayerSync {
+        self.state.sync(known)
+    }
+
+    pub(crate) fn queue_snapshot(&self) -> (Vec<Song>, usize, Revision) {
+        (
+            self.queue_songs(),
+            self.state.cursor.anchor(),
+            self.state.queue_version,
+        )
+    }
+
+    pub(crate) fn queue_songs(&self) -> Vec<Song> {
+        self.state.queue_songs()
+    }
+
+    pub(crate) fn queue_len(&self) -> usize {
+        self.state.queue.len()
+    }
+}
+
+impl PlayerHandle {
     /// 播放状态变更订阅端(会话发布器被唤醒后按自己已知版本拉取重段)。
     pub(crate) fn state_changes(&self) -> watch::Receiver<Revision> {
         self.inner.state_changes.clone()
     }
 
-    /// 版本门控同步:client 报已持版本号,仅落后部分以重段返回(语义见 [`PlayerSync`])。
-    /// `known = 0` 时发送完整快照,启动 / tick 同一条路径。
-    pub fn sync(&self, known: PlayerVersions) -> PlayerSync {
-        self.inner.state.lock().sync(known)
-    }
-
-    /// 内部 AudioHandle 引用 — 给 [`crate::client::ClientHandle`] 转发 pause/seek
-    /// 等无业务语义的低级操作。**不暴露**给 client trait;client 只能调 trait 方法。
+    /// 供播放循环和音频状态发布器访问引擎。
     pub(crate) fn audio(&self) -> &AudioHandle {
         &self.inner.audio
     }
@@ -200,20 +225,6 @@ impl PlayerCore {
     ///   内部 [`ServerStore`] 句柄引用。
     pub(crate) fn persist(&self) -> &ServerStore {
         &self.inner.persist
-    }
-
-    /// 心跳用:是否已预排好下一首(gapless)。
-    pub(crate) fn prefetched_ready(&self) -> bool {
-        self.inner.state.lock().prefetch.is_armed()
-    }
-
-    /// 在锁内对播放状态跑一个闭包并返回其结果(gapless 编排在 [`crate::gapless`] 复用)。
-    /// **不要**在闭包里再调本方法 —— `parking_lot::Mutex` 不可重入。
-    ///
-    /// # Params:
-    ///   - `f`: 在 `&mut State` 上执行的闭包
-    pub(crate) fn with_state<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
-        f(&mut self.inner.state.lock())
     }
 
     /// gapless 边界推进读已见 finished_seq(与 snapshot 的比对)。

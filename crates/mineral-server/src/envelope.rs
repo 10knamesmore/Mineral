@@ -9,9 +9,30 @@ use mineral_model::{Envelope, SongId};
 
 use crate::gapless::PrefetchState;
 use crate::playback_instance::PlaybackSlot;
-use crate::player::PlayerCore;
+use crate::player::{PlayerCore, PlayerHandle};
 
 impl PlayerCore {
+    /// Replays a normal-song cache only for already-opened current media without an envelope.
+    /// Reconnecting clients receive replacement envelopes directly from the current slot.
+    pub(crate) fn replay_current_envelope(&self) {
+        let (Some(slot), Some(info)) = (&self.state.current_slot, &self.state.media_info) else {
+            return;
+        };
+        if info.substituted || slot.envelope.is_some() || slot.cancellation.is_cancelled() {
+            return;
+        }
+        let slot = slot.clone();
+        let player = self.handle.clone();
+        let spawner = &self.handle.inner.spawner;
+        spawner.spawn("server.envelope.replay", async move {
+            if let Some(envelope) = player.cached_envelope(&slot.song_id).await {
+                player.envelope_ready(slot, envelope);
+            }
+        });
+    }
+}
+
+impl PlayerHandle {
     /// Caches an envelope for a complete, non-substituted capture and its live normal slots.
     /// Decode and storage failures only log; clients can render without an envelope.
     ///
@@ -19,7 +40,7 @@ impl PlayerCore {
     ///   - `song_id`: Identity of the captured original media.
     ///   - `path`: Fully readable cache or download file, never a partial capture.
     pub(crate) fn ensure_envelope(&self, song_id: SongId, path: PathBuf) {
-        let slots = self.with_state(|state| {
+        self.inspect(move |state, player| {
             let mut slots = Vec::<PlaybackSlot>::new();
             if let Some(slot) = &state.current_slot
                 && slot.song_id == song_id
@@ -36,15 +57,14 @@ impl PlayerCore {
             {
                 slots.push(slot.clone());
             }
-            slots
-        });
-        if slots.is_empty() {
-            self.ensure_cached_envelope(song_id, path, None);
-        } else {
-            for slot in slots {
-                self.ensure_cached_envelope(song_id.clone(), path.clone(), Some(slot));
+            if slots.is_empty() {
+                player.ensure_cached_envelope(song_id, path, None);
+            } else {
+                for slot in slots {
+                    player.ensure_cached_envelope(song_id.clone(), path.clone(), Some(slot));
+                }
             }
-        }
+        });
     }
 
     /// Computes a replacement envelope in memory, or loads/caches original media normally.
@@ -67,7 +87,8 @@ impl PlayerCore {
         }
         let player = self.clone();
         let slot = slot.clone();
-        tokio::spawn(async move {
+        let spawner = &self.inner.spawner;
+        spawner.spawn("server.envelope.replacement", async move {
             mineral_log::debug!(
                 target: "player",
                 song_id = %slot.song_id.qualified(),
@@ -89,30 +110,7 @@ impl PlayerCore {
                 computed = player.decode_envelope(&slot.song_id, path) => computed,
             };
             if let Some(envelope) = computed {
-                player.deliver_envelope(&slot, envelope);
-            }
-        });
-    }
-
-    /// Replays a normal-song cache only for already-opened current media without an envelope.
-    /// Reconnecting clients receive replacement envelopes directly from the current slot.
-    pub(crate) fn replay_current_envelope(&self) {
-        let Some(slot) = self.with_state(|state| {
-            let slot = state.current_slot.as_ref()?;
-            if state.media_info.as_ref()?.substituted
-                || slot.envelope.is_some()
-                || slot.cancellation.is_cancelled()
-            {
-                return None;
-            }
-            Some(slot.clone())
-        }) else {
-            return;
-        };
-        let player = self.clone();
-        tokio::spawn(async move {
-            if let Some(envelope) = player.cached_envelope(&slot.song_id).await {
-                player.deliver_envelope(&slot, envelope);
+                player.envelope_ready(slot, envelope);
             }
         });
     }
@@ -120,11 +118,12 @@ impl PlayerCore {
     /// Reads or computes a persistent envelope, freezing its optional delivery target at entry.
     fn ensure_cached_envelope(&self, song_id: SongId, path: PathBuf, slot: Option<PlaybackSlot>) {
         let player = self.clone();
-        tokio::spawn(async move {
+        let spawner = &self.inner.spawner;
+        spawner.spawn("server.envelope.cache", async move {
             match player.cached_envelope(&song_id).await {
                 Some(envelope) => {
                     if let Some(slot) = slot {
-                        player.deliver_envelope(&slot, envelope);
+                        player.envelope_ready(slot, envelope);
                     }
                 }
                 None => player.compute_cached_envelope(song_id, path, slot).await,
@@ -192,14 +191,19 @@ impl PlayerCore {
         }
         self.inner.envelope_inflight.lock().remove(&inflight_key);
         if let (Some(slot), Some(envelope)) = (slot, computed) {
-            self.deliver_envelope(&slot, envelope);
+            self.envelope_ready(slot, envelope);
         }
     }
 
     /// Decodes a complete local file without accessing persistent storage.
     async fn decode_envelope(&self, song_id: &SongId, path: PathBuf) -> Option<Envelope> {
         let params = self.inner.envelope_params.clone();
-        match tokio::task::spawn_blocking(move || mineral_audio::envelope_from_file(&path, &params))
+        match self
+            .inner
+            .spawner
+            .spawn_blocking("server.envelope.decode", move || {
+                mineral_audio::envelope_from_file(&path, &params)
+            })
             .await
         {
             Ok(Ok(envelope)) => Some(envelope),
@@ -222,18 +226,5 @@ impl PlayerCore {
                 None
             }
         }
-    }
-
-    /// Publishes only to the matching live instance, whether current or prefetched.
-    fn deliver_envelope(&self, slot: &PlaybackSlot, envelope: Envelope) {
-        let adopted = self
-            .with_state(|state| state.adopt_envelope(slot.instance_id, &slot.song_id, envelope));
-        mineral_log::debug!(
-            target: "player",
-            song_id = %slot.song_id.qualified(),
-            instance_id = %slot.instance_id,
-            adopted,
-            "playback envelope delivery"
-        );
     }
 }

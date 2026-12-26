@@ -1,4 +1,4 @@
-//! 不启动后台播放循环的测试组装器，按测试需要注入存储、事件、脚本和播放后端。
+//! 启动播放 actor，关闭周期维护，按测试需要注入存储、事件、脚本和播放后端。
 //!
 //! 配置取自应用默认树，音频引擎使用空输出。
 
@@ -10,8 +10,13 @@ use std::time::Duration;
 use crate::persistence::ServerStore;
 use mineral_audio::{AudioHandle, AudioMode};
 use mineral_channel_core::MusicChannel;
+use mineral_model::Song;
 use mineral_playback::PlaybackRegistry;
+use mineral_protocol::PlayCursor;
+use mineral_runtime::Spawner;
+use mineral_script::{ScriptHost, ScriptRuntime, ScriptSender, install_daemon_api};
 use parking_lot::Mutex;
+use tokio::sync::oneshot::error::RecvError;
 
 use super::backends::{RecordingChannel, test_playback_registry};
 use crate::config::{ConfigHost, DaemonBase, ServerConfig};
@@ -19,18 +24,48 @@ use crate::download::{DownloadManager, DownloadRuntime};
 use crate::hook_bridge::HookGate;
 use crate::library::{Backfill, Library};
 use crate::media_cache::MediaCache;
-use crate::player::{Inner, PlayerCore};
+use crate::playback::start_prefetch;
+use crate::playback_instance::{PlaybackInstanceId, PlaybackSlot};
+use crate::player::{Inner, PlayerHandle};
+use crate::queue::entries;
 use crate::reads::SourceReads;
 use crate::state::State;
 use crate::tagging::TaggingQueue;
 
-/// 组装禁用持久化的 [`PlayerCore`]，由测试自行推进后台循环。
-pub(super) fn test_core() -> color_eyre::Result<PlayerCore> {
+/// 组装禁用持久化的播放器。
+pub(super) fn test_core() -> color_eyre::Result<PlayerHandle> {
     core_with_persist(ServerStore::disabled())
 }
 
+pub(super) async fn play(player: &PlayerHandle, target: &Song) -> Result<(), RecvError> {
+    let target = target.clone();
+    player.request(move |core| core.play_song(&target)).await
+}
+
+/// 从队首预取下一首，返回提交给播放后端的实例 ID。
+pub(super) async fn prefetch_next(
+    player: &PlayerHandle,
+    current: Song,
+    next: Song,
+    rest: Vec<Song>,
+) -> Result<PlaybackInstanceId, RecvError> {
+    player
+        .request(move |core| {
+            let slot = PlaybackSlot::new(next.id.clone());
+            let id = slot.instance_id;
+            let state = &mut core.state;
+            state.queue = entries([current.clone(), next.clone()].into_iter().chain(rest));
+            state.cursor = PlayCursor::InQueue(0);
+            state.current_song = Some(current);
+            state.prefetch.replace_opening(slot.clone());
+            start_prefetch(&core.handle, next, slot);
+            id
+        })
+        .await
+}
+
 pub(super) fn config_and_downloads(
-    core: &PlayerCore,
+    core: &PlayerHandle,
 ) -> color_eyre::Result<(Arc<ConfigHost>, DownloadManager)> {
     let base = DaemonBase::defaults()?;
     let cfg = ServerConfig::from_config(base.config());
@@ -61,7 +96,7 @@ pub(super) fn config_and_downloads(
 }
 
 /// 同 [`test_core`]，允许注入会话持久化测试用的 [`ServerStore`]。
-pub(super) fn core_with_persist(persist: ServerStore) -> color_eyre::Result<PlayerCore> {
+pub(super) fn core_with_persist(persist: ServerStore) -> color_eyre::Result<PlayerHandle> {
     core_with_channels(
         vec![Arc::new(RecordingChannel::default())],
         persist,
@@ -70,7 +105,7 @@ pub(super) fn core_with_persist(persist: ServerStore) -> color_eyre::Result<Play
     )
 }
 
-/// 用注入的 channels + download 根目录 + 真实 [`MediaCache`] 组装 [`PlayerCore`],
+/// 用注入的 channels + download 根目录 + 真实 [`MediaCache`] 组装 [`PlayerHandle`],
 /// 端到端测下载 / 本地播放解析。
 ///
 /// # Params:
@@ -80,13 +115,13 @@ pub(super) fn core_with_persist(persist: ServerStore) -> color_eyre::Result<Play
 ///   - `media_cache`: 注入的音频缓存(`disabled` 或真实)。
 ///
 /// # Return:
-///   组装好的 [`PlayerCore`]。
+///   组装好的 [`PlayerHandle`]。
 pub(super) fn core_with_channels(
     channels: Vec<Arc<dyn MusicChannel>>,
     persist: ServerStore,
     music_dir: Option<&Path>,
     media_cache: MediaCache,
-) -> color_eyre::Result<PlayerCore> {
+) -> color_eyre::Result<PlayerHandle> {
     core_with_events(
         channels,
         persist,
@@ -104,7 +139,7 @@ pub(super) fn core_with_channels_music_dir(
     persist: ServerStore,
     media_cache: MediaCache,
     music_dir: &Path,
-) -> color_eyre::Result<PlayerCore> {
+) -> color_eyre::Result<PlayerHandle> {
     let playback = test_playback_registry(
         &channels,
         Duration::ZERO,
@@ -123,7 +158,7 @@ pub(super) fn core_with_channels_music_dir(
     )
 }
 
-/// 组装带脚本线程的 [`PlayerCore`](hook 拦截桥测试用):eval 给定脚本,
+/// 组装带脚本线程的 [`PlayerHandle`](hook 拦截桥测试用):eval 给定脚本,
 /// 投递句柄接进 Notifier。返回的 runtime 须由调用方持有(drop 即停脚本线程)。
 ///
 /// # Params:
@@ -131,9 +166,7 @@ pub(super) fn core_with_channels_music_dir(
 ///
 /// # Return:
 ///   `(core, runtime)`。
-pub(super) fn core_with_script(
-    script: &str,
-) -> color_eyre::Result<(PlayerCore, mineral_script::ScriptRuntime)> {
+pub(super) fn core_with_script(script: &str) -> color_eyre::Result<(PlayerHandle, ScriptRuntime)> {
     core_with_script_stats(script, crate::StatsRecorder::disabled())
 }
 
@@ -141,7 +174,7 @@ pub(super) fn core_with_script(
 pub(super) fn core_with_script_stats(
     script: &str,
     stats: crate::StatsRecorder,
-) -> color_eyre::Result<(PlayerCore, mineral_script::ScriptRuntime)> {
+) -> color_eyre::Result<(PlayerHandle, ScriptRuntime)> {
     core_with_script_playback(
         script,
         stats,
@@ -158,7 +191,7 @@ pub(super) fn core_with_script_playback(
     delay: Duration,
     fail: bool,
     direct: bool,
-) -> color_eyre::Result<(PlayerCore, mineral_script::ScriptRuntime)> {
+) -> color_eyre::Result<(PlayerHandle, ScriptRuntime)> {
     core_with_script_playback_persist(script, stats, delay, fail, direct, ServerStore::disabled())
 }
 
@@ -166,7 +199,7 @@ pub(super) fn core_with_script_playback(
 pub(super) fn core_with_script_persist(
     script: &str,
     persist: ServerStore,
-) -> color_eyre::Result<(PlayerCore, mineral_script::ScriptRuntime)> {
+) -> color_eyre::Result<(PlayerHandle, ScriptRuntime)> {
     core_with_script_playback_persist(
         script,
         crate::StatsRecorder::disabled(),
@@ -185,8 +218,7 @@ fn core_with_script_playback_persist(
     fail: bool,
     direct: bool,
     persist: ServerStore,
-) -> color_eyre::Result<(PlayerCore, mineral_script::ScriptRuntime)> {
-    use mineral_script::{ScriptHost, ScriptRuntime, ScriptSender, install_daemon_api};
+) -> color_eyre::Result<(PlayerHandle, ScriptRuntime)> {
     let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
     let (push_tx, _push_rx) = tokio::sync::mpsc::unbounded_channel();
     let host = ScriptHost::new(cmd_tx, push_tx);
@@ -228,15 +260,15 @@ fn core_with_script_playback_persist(
 ///   - `events`: event hub 发送端(测试持接收端断言推送)。
 ///
 /// # Return:
-///   组装好的 [`PlayerCore`]。
+///   组装好的 [`PlayerHandle`]。
 pub(super) fn core_with_events(
     channels: Vec<Arc<dyn MusicChannel>>,
     persist: ServerStore,
     music_dir: Option<&Path>,
     media_cache: MediaCache,
     events: tokio::sync::broadcast::Sender<mineral_protocol::Event>,
-    script: Option<mineral_script::ScriptSender>,
-) -> color_eyre::Result<PlayerCore> {
+    script: Option<ScriptSender>,
+) -> color_eyre::Result<PlayerHandle> {
     core_with_events_stats(
         channels,
         persist,
@@ -254,7 +286,7 @@ pub(super) fn core_with_events(
 ///   - `stats`: 埋点 recorder 句柄。
 ///
 /// # Return:
-///   组装好的 [`PlayerCore`]。
+///   组装好的 [`PlayerHandle`]。
 #[allow(clippy::too_many_arguments)] // 测试组装器:各入参是独立的注入维度,无自然分组。
 pub(super) fn core_with_events_stats(
     channels: Vec<Arc<dyn MusicChannel>>,
@@ -262,9 +294,9 @@ pub(super) fn core_with_events_stats(
     music_dir: Option<&Path>,
     media_cache: MediaCache,
     events: tokio::sync::broadcast::Sender<mineral_protocol::Event>,
-    script: Option<mineral_script::ScriptSender>,
+    script: Option<ScriptSender>,
     stats: crate::StatsRecorder,
-) -> color_eyre::Result<PlayerCore> {
+) -> color_eyre::Result<PlayerHandle> {
     let playback = test_playback_registry(
         &channels,
         Duration::ZERO,
@@ -292,13 +324,14 @@ pub(super) fn core_with_events_stats_playback(
     music_dir: Option<&Path>,
     media_cache: MediaCache,
     events: tokio::sync::broadcast::Sender<mineral_protocol::Event>,
-    script: Option<mineral_script::ScriptSender>,
+    script: Option<ScriptSender>,
     stats: crate::StatsRecorder,
-) -> color_eyre::Result<PlayerCore> {
+) -> color_eyre::Result<PlayerHandle> {
     // fixture 从唯一默认配置源派生 server 切片。
     let base = DaemonBase::defaults()?;
     let cfg = ServerConfig::from_config(base.config());
     let reads = SourceReads::new(
+        Spawner::current(),
         channels,
         *cfg.channel_workers_per(),
         persist.clone(),
@@ -321,6 +354,7 @@ pub(super) fn core_with_events_stats_playback(
     );
     let music_dir = music_dir.map(Path::to_path_buf);
     let inner = Arc::new(Inner {
+        spawner: Spawner::current(),
         state_changes: crate::state::StatePublisher::new().1,
         audio,
         playback,
@@ -333,7 +367,6 @@ pub(super) fn core_with_events_stats_playback(
         stats,
         props: crate::props::PropsWatch::default(),
         ui_state: Mutex::new(crate::props::TerminalStates::default()),
-        state: Mutex::new(State::empty()),
         last_seen_finished_seq: AtomicU64::new(0),
         envelope_inflight: Mutex::new(rustc_hash::FxHashSet::default()),
         library,
@@ -349,5 +382,9 @@ pub(super) fn core_with_events_stats_playback(
         media_seek_threshold_ms: *cfg.timing().seek_threshold_ms(),
         hook_timeout: Duration::from_millis(*cfg.hook_timeout_ms()),
     });
-    Ok(PlayerCore { inner })
+    Ok(PlayerHandle::start(
+        inner,
+        State::empty(),
+        /*maintenance*/ false,
+    ))
 }

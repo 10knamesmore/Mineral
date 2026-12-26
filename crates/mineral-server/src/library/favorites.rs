@@ -174,7 +174,8 @@ impl Library {
             let library = self.clone();
             let channel = Arc::clone(channel);
             let generation = generation.clone();
-            tokio::spawn(async move {
+            let spawner = self.reads().spawner();
+            spawner.spawn("server.library.sync_favorites", async move {
                 library.sync_favorites(channel.as_ref(), &generation).await;
             });
         }
@@ -252,7 +253,8 @@ impl Library {
             return; // 已有 worker;它会看到 pending 再扫一轮
         }
         let library = self.clone();
-        tokio::spawn(async move {
+        let spawner = self.reads().spawner();
+        spawner.spawn("server.library.backfill", async move {
             let backfill = &library.inner.backfill;
             loop {
                 backfill.pending.store(false, Ordering::SeqCst);

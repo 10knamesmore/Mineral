@@ -1,4 +1,4 @@
-//! 系统媒体服务(MPRIS)接入:把 [`PlayerCore`] 的播放状态上报给系统媒体控件,
+//! 系统媒体服务接入:把 [`PlayerHandle`] 的播放状态上报给系统媒体控件,
 //! 把控件发来的命令转成播放控制。
 //!
 //! 只在 daemon(常驻 server)里启用 —— 系统媒体控件控制的是常驻播放,关掉 TUI
@@ -10,8 +10,11 @@ use std::time::{Duration, Instant};
 use mineral_media::{LoopMode, MediaCommand, MediaConfig, MediaService, NowPlaying, PlaybackState};
 use mineral_model::{AudioSnapshot, Lyrics, MediaUrl, Song, SongId};
 use mineral_protocol::{PlayMode, Repeat};
+#[cfg(target_os = "macos")]
+use mineral_runtime::Spawner;
+use mineral_stats::Actor;
 
-use crate::player::PlayerCore;
+use crate::player::{PlayerCommand, PlayerHandle};
 
 /// 起系统媒体服务:注册控件、attach 命令回调、spawn 状态上报 task。
 ///
@@ -20,10 +23,11 @@ use crate::player::PlayerCore;
 ///
 /// # Return:
 ///   注册失败(如无 D-Bus session)返回 `Err`;调用方可据此降级(daemon 照常跑)。
-pub(crate) fn start(player: PlayerCore) -> Result<(), mineral_media::Error> {
+pub(crate) fn start(player: &PlayerHandle) -> Result<(), mineral_media::Error> {
     let cmd_player = player.clone();
+    // AppKit 主线程和 MPRIS 专属线程只负责入队，不在平台回调中执行播放逻辑。
     let on_command: Arc<dyn Fn(MediaCommand) + Send + Sync> =
-        Arc::new(move |cmd| handle_command(&cmd_player, cmd));
+        Arc::new(move |cmd| cmd_player.send(Actor::User, player_command(cmd)));
     // identity 与 bus 后缀一致(都 "mineral"):显示端常用 `playerctl -p <identity>`
     // 拉数据,而 playerctl 的 -p 匹配的是 bus 后缀,大小写需一致。
     let config = MediaConfig::builder()
@@ -31,40 +35,30 @@ pub(crate) fn start(player: PlayerCore) -> Result<(), mineral_media::Error> {
         .display_name("mineral")
         .build();
     let service = MediaService::spawn(&config, on_command)?;
-    tokio::spawn(report_loop(player, service));
+    player
+        .inner
+        .spawner
+        .spawn("media-report", report_loop(player.clone(), service));
     Ok(())
 }
 
-/// 系统媒体控件命令 → 播放控制。走 PlayerCore 的 transport 方法(执行 + 埋点同点):
-/// 媒体键是用户按的,actor=User,与界面按键同样入库。
-fn handle_command(player: &PlayerCore, cmd: MediaCommand) {
-    use mineral_stats::Actor;
-    let audio = player.audio();
+fn player_command(cmd: MediaCommand) -> PlayerCommand {
     match cmd {
-        MediaCommand::Play => player.resume_playback(Actor::User),
-        MediaCommand::Pause => player.pause_playback(Actor::User),
-        MediaCommand::Toggle => player.toggle_playback(Actor::User),
-        MediaCommand::Next => player.next_song(Actor::User),
-        MediaCommand::Previous => player.prev_or_restart(Actor::User),
-        MediaCommand::Stop => player.stop_playback(),
+        MediaCommand::Play => PlayerCommand::Resume,
+        MediaCommand::Pause => PlayerCommand::Pause,
+        MediaCommand::Toggle => PlayerCommand::Toggle,
+        MediaCommand::Next => PlayerCommand::Next,
+        MediaCommand::Previous => PlayerCommand::Previous,
+        MediaCommand::Stop => PlayerCommand::Stop,
         MediaCommand::SeekForward(delta) => {
-            let pos = audio.snapshot().position_ms;
-            player.seek_playback(pos.saturating_add(dur_ms(delta)), Actor::User);
+            PlayerCommand::SeekBy(i64::try_from(delta.as_millis()).unwrap_or(i64::MAX))
         }
         MediaCommand::SeekBackward(delta) => {
-            let pos = audio.snapshot().position_ms;
-            player.seek_playback(pos.saturating_sub(dur_ms(delta)), Actor::User);
+            PlayerCommand::SeekBy(-i64::try_from(delta.as_millis()).unwrap_or(i64::MAX))
         }
-        MediaCommand::SetPosition(at) => player.seek_playback(dur_ms(at), Actor::User),
-        // 控件只写单个维度;读当前 PlayMode、改对应维度、塌缩回四档(report_loop 随即回报真实档)。
-        MediaCommand::SetShuffle(on) => {
-            let mode = player.with_state(|st| st.play_mode);
-            player.set_play_mode(mode.with_shuffle(on), Actor::User);
-        }
-        MediaCommand::SetLoop(loop_mode) => {
-            let mode = player.with_state(|st| st.play_mode);
-            player.set_play_mode(mode.with_repeat(loop_to_repeat(loop_mode)), Actor::User);
-        }
+        MediaCommand::SetPosition(at) => PlayerCommand::SeekTo(dur_ms(at)),
+        MediaCommand::SetShuffle(on) => PlayerCommand::Shuffle(on),
+        MediaCommand::SetLoop(mode) => PlayerCommand::Repeat(loop_to_repeat(mode)),
     }
 }
 
@@ -114,7 +108,7 @@ fn looks_like_seek(
 ///
 /// metadata 在换歌、歌词就绪或移除时重报;playback(状态 + 进度)每 tick 上报;
 /// 检测到非线性位置跳变(seek)时补发 `Seeked` 信号(外推型客户端靠它重置基准)。
-async fn report_loop(player: PlayerCore, service: MediaService) {
+async fn report_loop(player: PlayerHandle, service: MediaService) {
     let mut tick = tokio::time::interval(Duration::from_millis(player.media_report_interval_ms()));
     let seek_threshold_ms = player.media_seek_threshold_ms();
     let mut last_song_id = Option::<SongId>::None;
@@ -126,14 +120,19 @@ async fn report_loop(player: PlayerCore, service: MediaService) {
     loop {
         tick.tick().await;
         let now = Instant::now();
-        let (current_song, lyrics, play_mode) = player.with_state(|st| {
-            let lyrics = st
-                .current_playback()
-                .and_then(|slot| Some((slot.instance_id, slot.lyrics.clone()?)));
-            (st.current_song.clone(), lyrics, st.play_mode)
-        });
-        let audio = player.audio().snapshot();
+        let Ok((current_song, lyrics, play_mode)) = player
+            .query(|st| {
+                let lyrics = st
+                    .current_playback()
+                    .and_then(|slot| Some((slot.instance_id, slot.lyrics.clone()?)));
+                (st.current_song.clone(), lyrics, st.play_mode)
+            })
+            .await
+        else {
+            break;
+        };
 
+        let audio = player.audio_snapshot();
         // 每个实例一次返回完整歌词。两次轮询之间重播同一首歌且新歌词已就绪时也要重报。
         let (lyrics_instance, current_lyrics) = lyrics.unzip();
         let cur_id = current_song.as_ref().map(|s| s.id.clone());
@@ -147,7 +146,11 @@ async fn report_loop(player: PlayerCore, service: MediaService) {
                 // 新歌:异步拉封面字节,到手后补进系统媒体中心(其余平台用 cover_url 字符串,无需字节)。
                 #[cfg(target_os = "macos")]
                 if song_changed {
-                    spawn_artwork_fetch(service.clone(), song.cover_url.clone());
+                    spawn_artwork_fetch(
+                        &player.inner.spawner,
+                        service.clone(),
+                        song.cover_url.clone(),
+                    );
                 }
             }
             last_song_id = cur_id;
@@ -255,11 +258,11 @@ fn cover_to_url(url: &MediaUrl) -> String {
 ///
 /// 系统媒体中心要的是真图片数据(不能只给 URL),故新歌时单独拉一次字节投给后端。
 #[cfg(target_os = "macos")]
-fn spawn_artwork_fetch(service: MediaService, cover: Option<MediaUrl>) {
+fn spawn_artwork_fetch(spawner: &Spawner, service: MediaService, cover: Option<MediaUrl>) {
     let Some(cover) = cover else {
         return;
     };
-    tokio::spawn(async move {
+    spawner.spawn("media-artwork", async move {
         match load_cover_bytes(&cover).await {
             Ok(bytes) => {
                 if let Err(e) = service.set_artwork(&bytes) {

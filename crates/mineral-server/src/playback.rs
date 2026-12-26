@@ -1,18 +1,25 @@
 //! Current and prefetch playback orchestration from local/provider resolve through audio handoff.
 
-use mineral_model::Song;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use mineral_model::{AudioFormat, BitRate, Song, SourceKind};
 use mineral_playback::{
-    CaptureReceipt, CaptureTarget, DirectMedia, DirectPreparedPlayback, OpenOptions, OpenedMedia,
-    PlaybackRequest, PreparedPlayback,
+    CaptureReceipt, CaptureTarget, DirectMedia, DirectPreparedPlayback, Error as PlaybackError,
+    OpenOptions, OpenedMedia, PlaybackRequest, PreparedPlayback,
 };
 use mineral_protocol::PlaybackOrigin;
 use mineral_script::{HookDecision, HookMode};
-use tokio::task::{JoinError, spawn_blocking};
+use mineral_stats::{PrefetchResolution, PrefetchSource, StreamOutcome};
+use tokio::task::JoinError;
 
-use crate::download::CaptureHarvest;
-use crate::hook_bridge::StreamAvailability;
+use crate::download::{CaptureHarvest, harvest_capture};
+use crate::gapless::{arm_opened, prefetch_source, record_prefetch};
+use crate::hook_bridge::{
+    StreamAvailability, apply_skip, decide_stream, finish_failed, rewrite_prepared,
+};
 use crate::playback_instance::PlaybackSlot;
-use crate::player::PlayerCore;
+use crate::player::{PlayerCore, PlayerHandle};
 use crate::resolve::{local_media, resolve_local};
 
 /// Failure to resolve a playable source for one song.
@@ -20,44 +27,76 @@ use crate::resolve::{local_media, resolve_local};
 enum ResolveError {
     /// No provider is registered for this source.
     #[error("no playback provider for {0:?}")]
-    NoProvider(mineral_model::SourceKind),
-
-    /// The active playback attempt was cancelled.
-    #[error("playback resolve cancelled")]
-    Cancelled,
+    NoProvider(SourceKind),
 
     #[error("local media lookup failed")]
     Local(#[from] JoinError),
 
     /// The provider failed to resolve the playback request.
     #[error("playback provider resolve failed")]
-    Provider(#[from] mineral_playback::Error),
+    Provider(#[from] PlaybackError),
 }
 
-/// Current or gapless-prefetch ownership slot.
-#[derive(Clone, Copy)]
-enum PlaybackRole {
-    /// User-visible current playback attempt.
-    Current,
+/// The slot and song snapshot used for one before-stream decision.
+pub(crate) struct Attempt {
+    slot: PlaybackSlot,
 
-    /// Background gapless-prefetch attempt.
-    Prefetch,
+    song: Song,
+
+    mode: HookMode,
 }
 
-impl PlaybackRole {
-    /// Returns the corresponding hook commit point.
-    fn hook_mode(self) -> HookMode {
-        match self {
-            Self::Current => HookMode::Immediate,
-            Self::Prefetch => HookMode::Prefetch,
+pub(crate) struct Opened {
+    media: OpenedMedia,
+
+    direct: Option<DirectMedia>,
+
+    origin: PlaybackOrigin,
+
+    local_path: Option<PathBuf>,
+}
+
+/// Only the player actor can commit a worker result to audio or advance the queue.
+pub(crate) enum Completion {
+    Opened(Attempt, Box<Opened>),
+
+    Skipped(Attempt, String),
+
+    Failed(Attempt, PrefetchSource),
+}
+
+impl Completion {
+    pub(crate) fn apply(self, core: &mut PlayerCore) {
+        let attempt = match &self {
+            Self::Opened(attempt, _) | Self::Skipped(attempt, _) | Self::Failed(attempt, _) => {
+                attempt
+            }
+        };
+        // Cancellation may race with a result already waiting in the actor's inbox.
+        let active = match attempt.mode {
+            HookMode::Immediate => core.state.current_slot.as_ref(),
+            HookMode::Prefetch => core.state.prefetch.slot(),
+        };
+        if !active.is_some_and(|slot| {
+            slot.matches(attempt.slot.instance_id, &attempt.song.id)
+                && !slot.cancellation.is_cancelled()
+        }) {
+            return;
         }
-    }
-
-    /// Returns whether this role is prefetch for stats.
-    fn is_prefetch(self) -> bool {
         match self {
-            Self::Current => false,
-            Self::Prefetch => true,
+            Self::Opened(attempt, opened) => commit_opened(core, attempt, *opened),
+            Self::Skipped(attempt, reason) => {
+                apply_skip(core, &attempt.song.id, attempt.mode, &reason);
+            }
+            Self::Failed(attempt, source) => match attempt.mode {
+                HookMode::Immediate => finish_failed(&core.handle, &attempt.song),
+                HookMode::Prefetch => record_prefetch(
+                    &core.handle,
+                    attempt.song.id,
+                    source,
+                    PrefetchResolution::Failed,
+                ),
+            },
         }
     }
 }
@@ -74,16 +113,7 @@ struct ResolvedPlan {
     cacheable: bool,
 
     /// Complete local media file available for envelope calculation after audio handoff.
-    local_path: Option<std::path::PathBuf>,
-}
-
-/// Provider/local resolution state presented to the hook exactly once.
-enum Resolution {
-    /// A single-use prepared playback is available.
-    Playable(ResolvedPlan),
-
-    /// Resolution failed before a prepared playback existed.
-    Unplayable,
+    local_path: Option<PathBuf>,
 }
 
 /// Starts resolve/hook/open for a current playback slot.
@@ -92,8 +122,8 @@ enum Resolution {
 ///   - `player`: Playback owner.
 ///   - `song`: Current song snapshot.
 ///   - `slot`: Active current ownership slot.
-pub(crate) fn start_current(player: &PlayerCore, song: Song, slot: PlaybackSlot) {
-    spawn(player, song, slot, PlaybackRole::Current);
+pub(crate) fn start_current(player: &PlayerHandle, song: Song, slot: PlaybackSlot) {
+    spawn(player, song, slot, HookMode::Immediate);
 }
 
 /// Starts resolve/hook/open for a gapless-prefetch slot.
@@ -102,62 +132,84 @@ pub(crate) fn start_current(player: &PlayerCore, song: Song, slot: PlaybackSlot)
 ///   - `player`: Playback owner.
 ///   - `song`: Prefetched song snapshot.
 ///   - `slot`: Active prefetch ownership slot.
-pub(crate) fn start_prefetch(player: &PlayerCore, song: Song, slot: PlaybackSlot) {
-    spawn(player, song, slot, PlaybackRole::Prefetch);
+pub(crate) fn start_prefetch(player: &PlayerHandle, song: Song, slot: PlaybackSlot) {
+    spawn(player, song, slot, HookMode::Prefetch);
 }
 
 /// Spawns one cancellation-scoped playback orchestration task.
-fn spawn(player: &PlayerCore, song: Song, slot: PlaybackSlot, role: PlaybackRole) {
-    let player = player.clone();
-    tokio::spawn(async move {
-        run(&player, song, slot, role).await;
+fn spawn(player: &PlayerHandle, song: Song, slot: PlaybackSlot, mode: HookMode) {
+    let handle = player.clone();
+    let spawner = &player.inner.spawner;
+    spawner.spawn("server.playback.prepare", async move {
+        let attempt = Attempt { slot, song, mode };
+        if let Some(result) = run(&handle, attempt).await {
+            handle.playback_completed(result);
+        }
     });
 }
 
-/// Executes resolve, hook, open, guard, and audio handoff for one slot.
-async fn run(player: &PlayerCore, song: Song, slot: PlaybackSlot, role: PlaybackRole) {
-    let resolution = match resolve(player, &song, &slot).await {
+/// A failed resolve still gives the script one opportunity to supply playable media.
+async fn run(player: &PlayerHandle, attempt: Attempt) -> Option<Completion> {
+    let Attempt { song, slot, mode } = &attempt;
+    let prefetch = *mode == HookMode::Prefetch;
+    let resolution = match slot
+        .cancellation
+        .run_until_cancelled(resolve(player, song, slot))
+        .await?
+    {
         Ok(plan) => {
-            player.record_stream_resolution(
-                &song.id,
-                mineral_stats::StreamOutcome::Ok,
-                role.is_prefetch(),
-            );
-            Resolution::Playable(plan)
+            player.record_stream_resolution(&song.id, StreamOutcome::Ok, prefetch);
+            Some(plan)
         }
         Err(error) => {
-            if slot.cancellation.is_cancelled() || !matches_slot(player, &slot, role) {
-                return;
-            }
             mineral_log::warn!(
                 target: "playback",
                 song_id = %song.id.qualified(),
                 error = mineral_log::chain(&error),
                 "playback resolve failed"
             );
-            player.record_stream_resolution(
-                &song.id,
-                mineral_stats::StreamOutcome::Error,
-                role.is_prefetch(),
-            );
-            Resolution::Unplayable
+            player.record_stream_resolution(&song.id, StreamOutcome::Error, prefetch);
+            None
         }
     };
-    if !matches_slot(player, &slot, role) {
-        return;
-    }
     let availability = match &resolution {
-        Resolution::Playable(plan) => StreamAvailability::Playable(plan.prepared.direct_media()),
-        Resolution::Unplayable => StreamAvailability::Unplayable,
+        Some(plan) => StreamAvailability::Playable(plan.prepared.direct_media()),
+        None => StreamAvailability::Unplayable,
     };
-    let decision =
-        crate::hook_bridge::decide_stream(player, &song, role.hook_mode(), availability).await;
-    if !matches_slot(player, &slot, role) {
-        return;
+    // A dispatched script hook records its outcome even if playback changes mid-call.
+    let decision = decide_stream(player, song, *mode, availability).await;
+    if slot.cancellation.is_cancelled() {
+        return None;
     }
-    let Some(plan) = select_plan(player, &song, &slot, role, resolution, decision) else {
-        return;
+    let plan = match (decision, resolution) {
+        (HookDecision::Continue, plan) => plan,
+        (HookDecision::Skip { reason }, _) => return Some(Completion::Skipped(attempt, reason)),
+        (HookDecision::Rewrite(rewrite), resolution) => {
+            let original = resolution
+                .as_ref()
+                .and_then(|plan| plan.prepared.direct_media());
+            rewrite_prepared(&song.id, original, &rewrite).map(|prepared| {
+                let plan = ResolvedPlan::remote(prepared, /*cacheable*/ false);
+                if prefetch {
+                    record_prefetch(
+                        player,
+                        song.id.clone(),
+                        prefetch_source(plan.local_path.as_deref()),
+                        PrefetchResolution::Rewritten,
+                    );
+                }
+                plan
+            })
+        }
     };
+    let Some(plan) = plan else {
+        return Some(Completion::Failed(attempt, PrefetchSource::Remote));
+    };
+    open(player, attempt, plan).await
+}
+
+async fn open(player: &PlayerHandle, attempt: Attempt, plan: ResolvedPlan) -> Option<Completion> {
+    let Attempt { song, slot, .. } = &attempt;
     let direct = plan.prepared.direct_media().cloned();
     let ResolvedPlan {
         prepared,
@@ -179,63 +231,53 @@ async fn run(player: &PlayerCore, song: Song, slot: PlaybackSlot, role: Playback
     if let Some(path) = &capture_path {
         options = options.capture_to(CaptureTarget::new(path.clone()));
     }
-    let mut opened = tokio::select! {
-        biased;
-        () = slot.cancellation.cancelled() => return,
-        result = prepared.open(options) => match result {
-            Ok(opened) => opened,
-            Err(error) => {
-                if !slot.cancellation.is_cancelled() && matches_slot(player, &slot, role) {
-                    mineral_log::warn!(
-                        target: "playback",
-                        song_id = %song.id.qualified(),
-                        error = mineral_log::chain(&error),
-                        "prepared playback open failed"
-                    );
-                    finish_unplayable(player, &song, &slot, role, local_path.as_deref());
-                }
-                return;
-            }
-        },
+    let mut opened = match slot
+        .cancellation
+        .run_until_cancelled(prepared.open(options))
+        .await?
+    {
+        Ok(opened) => opened,
+        Err(error) => {
+            mineral_log::warn!(
+                target: "playback",
+                song_id = %song.id.qualified(),
+                error = mineral_log::chain(&error),
+                "prepared playback open failed"
+            );
+            return Some(Completion::Failed(
+                attempt,
+                prefetch_source(local_path.as_deref()),
+            ));
+        }
     };
-    match opened.take_capture() {
-        Some(capture) => spawn_capture_harvest(
+    // A verified capture remains useful even when the actor has already moved to another slot.
+    match (opened.take_capture(), capture_path) {
+        (Some(capture), _) => spawn_capture_harvest(
             player,
             song.clone(),
             player.playback_quality(),
             opened.info().format.clone(),
             capture,
         ),
-        None if capture_path.is_some() => {
-            if let Some(path) = capture_path {
-                drop(std::fs::remove_file(path));
-            }
+        (None, Some(path)) => {
+            drop(fs::remove_file(path));
             mineral_log::warn!(
                 target: "playback",
                 song_id = %song.id.qualified(),
                 "prepared playback ignored requested capture target"
             );
         }
-        None => {}
+        (None, None) => {}
     }
-    if !matches_slot(player, &slot, role) {
-        drop(opened);
-        return;
-    }
-    let substituted = opened.info().substituted;
-    let committed = match role {
-        PlaybackRole::Current => start_opened_current(player, &slot, opened, direct, origin),
-        PlaybackRole::Prefetch => {
-            crate::gapless::arm_opened(player, song, &slot, opened, direct, origin)
-        }
-    };
-    if committed {
-        if let Some(path) = local_path {
-            player.ensure_playback_envelope(&slot, path, substituted);
-        } else if matches!(role, PlaybackRole::Current) {
-            player.replay_current_envelope();
-        }
-    }
+    Some(Completion::Opened(
+        attempt,
+        Box::new(Opened {
+            media: opened,
+            direct,
+            origin,
+            local_path,
+        }),
+    ))
 }
 
 /// Waits for producer capture completion, then harvests the verified file into cache.
@@ -247,14 +289,15 @@ async fn run(player: &PlayerCore, song: Song, slot: PlaybackSlot, role: Playback
 ///   - `format`: Prepared media format used for the cache extension.
 ///   - `capture`: Producer-owned completion receipt.
 fn spawn_capture_harvest(
-    player: &PlayerCore,
+    player: &PlayerHandle,
     song: Song,
-    quality: mineral_model::BitRate,
-    format: Option<mineral_model::AudioFormat>,
+    quality: BitRate,
+    format: Option<AudioFormat>,
     capture: CaptureReceipt,
 ) {
-    let player = player.clone();
-    tokio::spawn(async move {
+    let handle = player.clone();
+    let spawner = &player.inner.spawner;
+    spawner.spawn("server.playback.capture", async move {
         match capture.wait().await {
             Ok(captured) => {
                 mineral_log::info!(
@@ -263,8 +306,8 @@ fn spawn_capture_harvest(
                     bytes = captured.bytes(),
                     "playback capture completed"
                 );
-                crate::download::harvest_capture(
-                    &player,
+                harvest_capture(
+                    &handle,
                     CaptureHarvest {
                         song,
                         quality,
@@ -286,96 +329,49 @@ fn spawn_capture_harvest(
     });
 }
 
-/// Applies one hook decision to playable or unplayable resolution.
-///
-/// # Params:
-///   - `player`: Playback owner.
-///   - `song`: Target song snapshot.
-///   - `slot`: Instance that requested the hook.
-///   - `role`: Current or prefetch behavior on Skip/failure.
-///   - `resolution`: Provider/local resolution outcome.
-///   - `decision`: Single hook decision for the attempt.
-fn select_plan(
-    player: &PlayerCore,
-    song: &Song,
-    slot: &PlaybackSlot,
-    role: PlaybackRole,
-    resolution: Resolution,
-    decision: HookDecision,
-) -> Option<ResolvedPlan> {
-    match decision {
-        HookDecision::Continue => match resolution {
-            Resolution::Playable(plan) => Some(plan),
-            Resolution::Unplayable => {
-                finish_unplayable(player, song, slot, role, None);
-                None
-            }
-        },
-        HookDecision::Rewrite(rewrite) => {
-            let original = match &resolution {
-                Resolution::Playable(plan) => plan.prepared.direct_media(),
-                Resolution::Unplayable => None,
-            };
-            let Some(prepared) = crate::hook_bridge::rewrite_prepared(&song.id, original, &rewrite)
-            else {
-                finish_unplayable(player, song, slot, role, None);
-                return None;
-            };
-            // Keep file location separate from cache/download provenance.
-            let local_path = prepared
-                .direct_media()
-                .and_then(|media| media.locator().local_path())
-                .map(std::path::Path::to_owned);
-            let origin = PlaybackOrigin::Remote;
-            if role.is_prefetch() {
-                crate::gapless::record_prefetch(
-                    player,
-                    song.id.clone(),
-                    crate::gapless::prefetch_source(local_path.as_deref()),
-                    mineral_stats::PrefetchResolution::Rewritten,
-                );
-            }
-            Some(ResolvedPlan {
-                prepared,
-                origin,
-                cacheable: false,
-                local_path,
-            })
-        }
-        HookDecision::Skip { reason } => {
-            crate::hook_bridge::apply_skip(player, slot, role.hook_mode(), &reason);
-            None
+impl ResolvedPlan {
+    /// A provider or hook can point at a local file without making it a cache/library hit.
+    fn remote(prepared: Box<dyn PreparedPlayback>, cacheable: bool) -> Self {
+        let local_path = prepared
+            .direct_media()
+            .and_then(|media| media.locator().local_path())
+            .map(Path::to_owned);
+        Self {
+            prepared,
+            origin: PlaybackOrigin::Remote,
+            cacheable: cacheable && local_path.is_none(),
+            local_path,
         }
     }
 }
 
 /// Resolves local media first, then the song source provider.
 async fn resolve(
-    player: &PlayerCore,
+    player: &PlayerHandle,
     song: &Song,
     slot: &PlaybackSlot,
 ) -> Result<ResolvedPlan, ResolveError> {
     let lookup = player.clone();
     let candidate = song.clone();
-    let local = spawn_blocking(move || {
-        let hit = resolve_local(
-            lookup.media_cache(),
-            lookup.music_dir(),
-            &candidate,
-            lookup.playback_quality(),
-        )?;
-        let media = local_media(&candidate, &hit.path);
-        Some(ResolvedPlan {
-            prepared: DirectPreparedPlayback::boxed(media),
-            origin: hit.origin,
-            cacheable: false,
-            local_path: Some(hit.path),
+    let local = player
+        .inner
+        .spawner
+        .spawn_blocking("server.playback.resolve_local", move || {
+            let hit = resolve_local(
+                lookup.media_cache(),
+                lookup.music_dir(),
+                &candidate,
+                lookup.playback_quality(),
+            )?;
+            let media = local_media(&candidate, &hit.path);
+            Some(ResolvedPlan {
+                prepared: DirectPreparedPlayback::boxed(media),
+                origin: hit.origin,
+                cacheable: false,
+                local_path: Some(hit.path),
+            })
         })
-    })
-    .await?;
-    if slot.cancellation.is_cancelled() {
-        return Err(ResolveError::Cancelled);
-    }
+        .await?;
     if let Some(plan) = local {
         return Ok(plan);
     }
@@ -384,95 +380,41 @@ async fn resolve(
         .get(song.source())
         .ok_or(ResolveError::NoProvider(song.source()))?;
     let request = PlaybackRequest::new(song.id.clone(), player.playback_quality());
-    let prepared = tokio::select! {
-        biased;
-        () = slot.cancellation.cancelled() => {
-            return Err(ResolveError::Cancelled);
-        }
-        result = provider.resolve(request, slot.cancellation.child_token()) => result?,
-    };
-    let local_path = prepared
-        .direct_media()
-        .and_then(|media| media.locator().local_path())
-        .map(std::path::Path::to_owned);
-    let local = local_path.is_some();
-    Ok(ResolvedPlan {
-        prepared,
-        origin: PlaybackOrigin::Remote,
-        cacheable: !local,
+    let prepared = provider
+        .resolve(request, slot.cancellation.child_token())
+        .await?;
+    Ok(ResolvedPlan::remote(prepared, /*cacheable*/ true))
+}
+
+fn commit_opened(core: &mut PlayerCore, attempt: Attempt, opened: Opened) {
+    let Attempt { song, slot, mode } = attempt;
+    let Opened {
+        media,
+        direct,
+        origin,
         local_path,
-    })
-}
-
-/// Starts already-opened current media and updates snapshot/stats facts.
-fn start_opened_current(
-    player: &PlayerCore,
-    slot: &PlaybackSlot,
-    opened: OpenedMedia,
-    direct: Option<DirectMedia>,
-    origin: PlaybackOrigin,
-) -> bool {
-    let info = opened.info().clone();
-    player.with_state(|state| {
-        if !state
-            .current_slot
-            .as_ref()
-            .is_some_and(|active| active.matches(slot.instance_id, &slot.song_id))
-        {
-            return false;
+    } = opened;
+    let substituted = media.info().substituted;
+    match mode {
+        HookMode::Immediate => {
+            let info = media.info().clone();
+            core.handle.audio().play(media);
+            core.state.play_origin = Some(origin);
+            core.handle.enrich_from_media_info(&info, origin);
+            core.state.media_info = Some(info);
+            core.state.direct_media = direct;
+            core.state.bump_current();
         }
-        player.audio().play(opened);
-        state.play_origin = Some(origin);
-        player.enrich_from_media_info(&info, origin);
-        state.media_info = Some(info);
-        state.direct_media = direct;
-        state.bump_current();
-        true
-    })
-}
-
-/// Returns whether the active role slot still owns an async completion.
-fn matches_slot(player: &PlayerCore, slot: &PlaybackSlot, role: PlaybackRole) -> bool {
-    player.with_state(|state| {
-        let active = match role {
-            PlaybackRole::Current => state.current_slot.as_ref(),
-            PlaybackRole::Prefetch => state.prefetch.slot(),
-        };
-        active.is_some_and(|active| active.matches(slot.instance_id, &slot.song_id))
-    })
-}
-
-/// Applies the established unresolved/open-failure behavior for one role.
-///
-/// # Params:
-///   - `player`: Playback owner.
-///   - `song`: Failed song.
-///   - `slot`: Instance that failed.
-///   - `role`: Current or prefetch failure behavior.
-///   - `local_path`: 已解析出的文件路径(open 失败时)；resolve 失败时为 `None`。
-fn finish_unplayable(
-    player: &PlayerCore,
-    song: &Song,
-    slot: &PlaybackSlot,
-    role: PlaybackRole,
-    local_path: Option<&std::path::Path>,
-) {
-    match role {
-        PlaybackRole::Current => player.with_state(|st| {
-            if st
-                .current_slot
-                .as_ref()
-                .is_some_and(|active| active.matches(slot.instance_id, &song.id))
-            {
-                crate::hook_bridge::finish_failed(player, song);
+        HookMode::Prefetch => {
+            if !arm_opened(core, song, &slot, media, direct, origin) {
+                return;
             }
-        }),
-        // 预取失败不走错误完播(当前曲还在响),记一条 prefetches(Failed) 裁决即可。
-        PlaybackRole::Prefetch => crate::gapless::record_prefetch(
-            player,
-            song.id.clone(),
-            crate::gapless::prefetch_source(local_path),
-            mineral_stats::PrefetchResolution::Failed,
-        ),
+        }
+    }
+    if let Some(path) = local_path {
+        core.handle
+            .ensure_playback_envelope(&slot, path, substituted);
+    } else if mode == HookMode::Immediate {
+        core.replay_current_envelope();
     }
 }

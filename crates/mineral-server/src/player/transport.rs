@@ -7,9 +7,9 @@
 use mineral_model::SongId;
 use mineral_stats::{Actor, BehaviorEvent, PauseAction};
 
-use super::PlayerCore;
+use super::{PlayerCore, PlayerHandle};
 
-impl PlayerCore {
+impl PlayerHandle {
     /// 记一次行为域事件(stamp now_ms)。
     ///
     /// # Params:
@@ -20,12 +20,14 @@ impl PlayerCore {
             .stats
             .event(mineral_stats::StatsEvent::Behavior { actor, event });
     }
+}
 
+impl PlayerCore {
     /// 当前在播曲 id + 播放位置 ms(pause / seek 事件富化);无在播曲返回 `None`。
     fn current_play(&self) -> Option<(SongId, i64)> {
-        let song = self.with_state(|st| st.current_song.clone())?;
-        let position = i64::try_from(self.inner.audio.snapshot().position_ms).unwrap_or(i64::MAX);
-        Some((song.id, position))
+        let song = self.state.current_song.as_ref()?;
+        let position = i64::try_from(self.handle.audio_snapshot().position_ms).unwrap_or(i64::MAX);
+        Some((song.id.clone(), position))
     }
 
     /// 暂停(+ 记 pauses)。
@@ -33,9 +35,9 @@ impl PlayerCore {
     /// # Params:
     ///   - `actor`: 发起方
     pub(crate) fn pause_playback(&self, actor: Actor) {
-        self.inner.audio.pause();
+        self.handle.audio().pause();
         if let Some((song, at_ms)) = self.current_play() {
-            self.record_behavior(
+            self.handle.record_behavior(
                 actor,
                 BehaviorEvent::Pause {
                     song,
@@ -51,9 +53,9 @@ impl PlayerCore {
     /// # Params:
     ///   - `actor`: 发起方
     pub(crate) fn resume_playback(&self, actor: Actor) {
-        self.inner.audio.resume();
+        self.handle.audio().resume();
         if let Some((song, at_ms)) = self.current_play() {
-            self.record_behavior(
+            self.handle.record_behavior(
                 actor,
                 BehaviorEvent::Pause {
                     song,
@@ -69,7 +71,7 @@ impl PlayerCore {
     /// # Params:
     ///   - `actor`: 发起方
     pub(crate) fn toggle_playback(&self, actor: Actor) {
-        if self.inner.audio.snapshot().playing {
+        if self.handle.audio_snapshot().playing {
             self.pause_playback(actor);
         } else {
             self.resume_playback(actor);
@@ -83,9 +85,9 @@ impl PlayerCore {
     ///   - `actor`: 发起方
     pub(crate) fn seek_playback(&self, position_ms: u64, actor: Actor) {
         let before = self.current_play();
-        self.inner.audio.seek(position_ms);
+        self.handle.audio().seek(position_ms);
         if let Some((song, from_ms)) = before {
-            self.record_behavior(
+            self.handle.record_behavior(
                 actor,
                 BehaviorEvent::Seek {
                     song,
@@ -102,9 +104,9 @@ impl PlayerCore {
     ///   - `pct`: 目标音量百分比
     ///   - `actor`: 发起方
     pub(crate) fn set_playback_volume(&self, pct: u8, actor: Actor) {
-        let from = self.inner.audio.snapshot().volume_pct;
-        self.inner.audio.set_volume(pct);
-        self.record_behavior(
+        let from = self.handle.audio_snapshot().volume_pct;
+        self.handle.audio().set_volume(pct);
+        self.handle.record_behavior(
             actor,
             BehaviorEvent::VolumeChange {
                 from_pct: i64::from(from),

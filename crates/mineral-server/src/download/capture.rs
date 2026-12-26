@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use mineral_model::{AudioFormat, BitRate, Song};
 
-use crate::player::PlayerCore;
+use crate::player::PlayerHandle;
 
 /// 已由 producer 校验完整、等待收编进音频缓存的播放媒体。
 pub(crate) struct CaptureHarvest {
@@ -25,9 +25,9 @@ pub(crate) struct CaptureHarvest {
 /// 文件在等待期间消失或变空时不入缓存，并清理残件。
 ///
 /// # Params:
-///   - `player`: 播放核心(取 media_cache)
+///   - `player`: 播放句柄(取 media_cache)
 ///   - `cap`: 已完成 capture 的歌曲、媒体事实与临时路径
-pub(crate) async fn harvest_capture(player: &PlayerCore, cap: CaptureHarvest) {
+pub(crate) async fn harvest_capture(player: &PlayerHandle, cap: CaptureHarvest) {
     let cache = player.media_cache();
     // 埋点用:song / quality / format 先留(cap 随后在 match 里借用)。format 未知时落
     // 显式 "unknown"(cache_harvests.format 为 NOT NULL,比空串更可辨)。

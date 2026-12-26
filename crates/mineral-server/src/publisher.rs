@@ -11,12 +11,13 @@ use mineral_protocol::{
     DownloadDetailDelta, DownloadDetailUpdate, DownloadSummary, Event, ReadActivity,
     SongDownloadView,
 };
+use mineral_runtime::Spawner;
 use rustc_hash::FxHashMap;
 use tokio::sync::{broadcast, watch};
 
 use crate::download::DownloadManager;
 use crate::pcm_relay::PcmRelay;
-use crate::player::PlayerCore;
+use crate::player::PlayerHandle;
 
 /// 播放锚点兜底采样节拍:快照写入信号负责即时发布,此拍只兜底漏发的唤醒,
 /// 并充当位置重锚的检查节拍。
@@ -81,14 +82,15 @@ impl DomainPublishers {
 ///   - `events`: 事件 hub(已有生产者)
 ///   - `pcm`: PCM 中继
 pub(crate) fn spawn(
-    player: &PlayerCore,
+    player: &PlayerHandle,
     downloads: &DownloadManager,
     events: broadcast::Sender<Event>,
     pcm: PcmRelay,
 ) -> DomainPublishers {
-    let playback = spawn_playback_publisher(player.audio().clone());
+    let spawner = &player.inner.spawner;
+    let playback = spawn_playback_publisher(spawner, player.audio().clone());
     let reads = player.library().reads().activity();
-    let downloads_summary = spawn_downloads_summary(downloads);
+    let downloads_summary = spawn_downloads_summary(spawner, downloads);
     DomainPublishers {
         playback,
         reads,
@@ -102,10 +104,13 @@ pub(crate) fn spawn(
 ///
 /// 快照写入会立即唤醒(见 [`AudioHandle::snapshot_changes`]),音量 / 起停这类
 /// 由写入点驱动的变化因此不必等采样拍。
-fn spawn_playback_publisher(audio: AudioHandle) -> watch::Receiver<AudioSnapshot> {
+fn spawn_playback_publisher(
+    spawner: &Spawner,
+    audio: AudioHandle,
+) -> watch::Receiver<AudioSnapshot> {
     let (tx, rx) = watch::channel(audio.snapshot());
     let changes = audio.snapshot_changes();
-    tokio::spawn(async move {
+    spawner.spawn("server.publisher.playback", async move {
         let mut tick = tokio::time::interval(Duration::from_millis(PLAYBACK_SAMPLE_MS));
         let mut last_sent = Instant::now();
         loop {
@@ -142,10 +147,13 @@ fn playback_changed(previous: &AudioSnapshot, current: &AudioSnapshot) -> bool {
 }
 
 /// 下载摘要变化才发布；明细订阅直接读取管理任务合并后的快照。
-fn spawn_downloads_summary(downloads: &DownloadManager) -> watch::Receiver<Arc<DownloadSummary>> {
+fn spawn_downloads_summary(
+    spawner: &Spawner,
+    downloads: &DownloadManager,
+) -> watch::Receiver<Arc<DownloadSummary>> {
     let snapshots = downloads.snapshots();
     let (summary_tx, summary_rx) = watch::channel(Arc::new(snapshots.borrow().summary.clone()));
-    tokio::spawn(async move {
+    spawner.spawn("server.publisher.downloads_summary", async move {
         let mut tick = tokio::time::interval(Duration::from_millis(DOWNLOADS_SUMMARY_SAMPLE_MS));
         loop {
             tick.tick().await;
@@ -228,6 +236,7 @@ mod tests {
     use mineral_audio::{AudioHandle, AudioMode};
     use mineral_model::{BitRate, Song};
     use mineral_protocol::{DownloadId, DownloadOrigin, DownloadStatus, SongDownloadView};
+    use mineral_runtime::Spawner;
     use mineral_test::song;
     use tokio::task::yield_now;
     use tokio::time::timeout;
@@ -242,7 +251,7 @@ mod tests {
         let cfg =
             crate::config::ServerConfig::from_config(&crate::config::DaemonConfig::defaults()?);
         let (audio, _tap) = AudioHandle::spawn(AudioMode::ForceNull, cfg.engine().clone())?;
-        let mut rx = spawn_playback_publisher(audio.clone());
+        let mut rx = spawn_playback_publisher(&Spawner::current(), audio.clone());
         // 先读初始锚点，后面只认音量变化的推送。
         yield_now().await;
         rx.borrow_and_update();

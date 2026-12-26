@@ -9,6 +9,7 @@ use mineral_channel_core::MusicChannel;
 use mineral_model::AudioBackend;
 use mineral_playback::PlaybackRegistry;
 use mineral_protocol::{Event, PlayMode};
+use mineral_runtime::Spawner;
 use tokio::net::UnixListener;
 use tokio::sync::{Notify, broadcast};
 
@@ -19,7 +20,7 @@ use crate::ipc::{ConnectionCounters, Details, SessionServices};
 use crate::library::{Backfill, Library};
 use crate::media_cache::MediaCache;
 use crate::pcm_relay::PcmRelay;
-use crate::player::PlayerCore;
+use crate::player::PlayerHandle;
 use crate::publisher::DomainPublishers;
 use crate::reads::SourceReads;
 use crate::tagging::TaggingQueue;
@@ -44,7 +45,7 @@ impl SourceBackends {
 
 /// 后台服务。`spawn` 启动时加载曲库，后续连接直接订阅已有快照。
 pub struct Server {
-    player: PlayerCore,
+    player: PlayerHandle,
 
     downloads: DownloadManager,
 
@@ -69,12 +70,14 @@ impl Server {
     /// 启动音频引擎、曲库、下载和播放服务。
     ///
     /// # Params:
+    ///   - `spawner`: daemon 宿主的任务执行器。
     ///   - `sources`: Catalog channels and playback providers. Empty sets are valid.
     ///   - `audio_mode`: 音频后端选择(env / config resolve 后的最终值);无设备时 `Auto` 降级而非失败。
     ///   - `persist`: 曲库、媒体缓存和播放会话共用的存储。
     ///   - `base`: 宿主已校验的配置和底树，供启动和 session 覆盖使用。
     ///   - `script`: 脚本线程投递句柄(daemon 启用脚本时传 `Some`,其余 `None`)。
     pub async fn spawn(
+        spawner: Spawner,
         sources: SourceBackends,
         audio_mode: AudioMode,
         persist: ServerStore,
@@ -103,6 +106,7 @@ impl Server {
             *config.download().tagging_workers(),
         );
         let reads = SourceReads::new(
+            spawner.clone(),
             sources.channels,
             *config.channel_workers_per(),
             persist.clone(),
@@ -142,7 +146,8 @@ impl Server {
             stats.clone(),
             downloads.clone(),
         ));
-        let player = PlayerCore::spawn(
+        let player = PlayerHandle::spawn(
+            spawner,
             audio,
             sources.playback,
             library,
@@ -169,14 +174,17 @@ impl Server {
             .stats
             .daemon_started(audio_backend, session_restored);
         player.library().load_library();
-        let pcm = PcmRelay::spawn(spectrum_tap, player.audio().clone());
+        let pcm = PcmRelay::spawn(&player.inner.spawner, spectrum_tap, player.audio().clone());
         let publishers = crate::publisher::spawn(&player, &downloads, events.clone(), pcm);
         let connections = Arc::new(ConnectionCounters::new());
-        tokio::spawn(heartbeat(
-            player.clone(),
-            Arc::clone(&connections),
-            *config.timing().heartbeat_secs(),
-        ));
+        player.inner.spawner.spawn(
+            "heartbeat",
+            heartbeat(
+                player.clone(),
+                Arc::clone(&connections),
+                *config.timing().heartbeat_secs(),
+            ),
+        );
         mineral_log::debug!(target: "server", "server components ready");
         Ok(Self {
             player,
@@ -215,7 +223,7 @@ impl Server {
     /// 仅 daemon 模式调用 —— 控制的是常驻播放。注册失败(无 D-Bus session 等)
     /// 返回 `Err`,调用方应降级而非中止 daemon。
     pub fn start_media_service(&self) -> Result<(), crate::Error> {
-        crate::media::start(self.player.clone()).map_err(crate::Error::from)
+        crate::media::start(&self.player).map_err(crate::Error::from)
     }
 
     /// 消费 server 句柄。daemon 关停路径在 accept loop 结束后调用,
@@ -224,7 +232,9 @@ impl Server {
         if let Err(error) = self.downloads.shutdown().await {
             mineral_log::error!(target: "download", error = mineral_log::chain(&error), "download manager exited without confirming writer shutdown");
         }
-        self.player.flush_session().await;
+        if let Err(error) = self.player.shutdown().await {
+            mineral_log::error!(target: "player", error = mineral_log::chain(&error), "player exited before session save completed");
+        }
         drop(self);
     }
 
@@ -281,14 +291,11 @@ async fn open_media_cache(persist: &ServerStore, capacity: u64) -> MediaCache {
 /// # Return:
 ///   是否读到并采纳了上次会话(app_lifecycle.session_restored 用):`Ok(Some)` 且模式
 ///   可解析为 `true`;无历史 / 脏模式 / 读出错为 `false`(均视为「未恢复」)。
-async fn restore_last_session(player: &PlayerCore) -> bool {
+async fn restore_last_session(player: &PlayerHandle) -> bool {
     match player.load_session().await {
         Ok(Some(snap)) => {
             let restored = match PlayMode::from_name(&snap.play_mode) {
-                Some(mode) => {
-                    player.restore_play_mode(mode);
-                    true
-                }
+                Some(mode) => player.restore_mode(mode).await.is_ok(),
                 None => {
                     mineral_log::warn!(
                         target: "session",
@@ -324,14 +331,23 @@ async fn restore_last_session(player: &PlayerCore) -> bool {
 ///
 /// # Params:
 ///   - `interval_secs`: 心跳间隔(秒,配置 `heartbeat_secs`)
-async fn heartbeat(player: PlayerCore, connections: Arc<ConnectionCounters>, interval_secs: u64) {
+async fn heartbeat(player: PlayerHandle, connections: Arc<ConnectionCounters>, interval_secs: u64) {
     let start = Instant::now();
     let mut tick = tokio::time::interval(Duration::from_secs(interval_secs));
     loop {
         tick.tick().await;
         // in-process 直读 State 摘日志字段,不走含整队列 clone 的全量快照。
-        let (song_id, play_mode, queue_len, cursor, format, bitrate_kbps, lyrics_loaded) = player
-            .with_state(|st| {
+        let Ok((
+            song_id,
+            play_mode,
+            queue_len,
+            cursor,
+            format,
+            bitrate_kbps,
+            lyrics_loaded,
+            prefetched,
+        )) = player
+            .query(|st| {
                 (
                     st.current_song
                         .as_ref()
@@ -350,8 +366,13 @@ async fn heartbeat(player: PlayerCore, connections: Arc<ConnectionCounters>, int
                     st.current_slot
                         .as_ref()
                         .is_some_and(|slot| slot.lyrics.is_some()),
+                    st.prefetch.is_armed(),
                 )
-            });
+            })
+            .await
+        else {
+            break;
+        };
         let audio = player.audio().snapshot();
         let reads = player.library().reads().activity().borrow().clone();
         mineral_log::info!(
@@ -369,7 +390,7 @@ async fn heartbeat(player: PlayerCore, connections: Arc<ConnectionCounters>, int
             format,
             bitrate_kbps,
             lyrics_loaded,
-            prefetched = player.prefetched_ready(),
+            prefetched,
             reads_running = reads.running,
             reads_queued = reads.queued,
             reads_by_kind = ?reads.by_kind,

@@ -1,5 +1,4 @@
-//! 服务端持有的「播放上下文」内部状态。[`crate::player::PlayerCore`] 用 `Mutex<State>` 包它,
-//! 队列计算([`crate::queue`])与播放模式切换直接读写其字段。
+//! [`crate::player::PlayerCore`] 独占的播放状态。队列操作与播放事件在同一任务中提交。
 
 use std::sync::Arc;
 
@@ -191,7 +190,7 @@ impl State {
 
     /// 版本门控同步:轻段恒出,重段仅在 `known` 落后于本端版本时 clone 附带。
     ///
-    /// 与版本号读取在同一把锁内(caller 持锁调用),无「版本与数据错位」竞态。
+    /// 版本号与内容在处理同一条查询时读取。
     ///
     /// # Params:
     ///   - `known`: client 已持有的修订，`None` 表示尚未收到

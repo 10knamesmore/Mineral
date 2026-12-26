@@ -8,7 +8,7 @@ use mineral_protocol::{ReadIntent, ReadKind};
 use mineral_script::{QueryId, ResolveValue};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::player::PlayerCore;
+use crate::player::PlayerHandle;
 use crate::script_bridge::{record_script_search, resolve_err, resolve_ok};
 
 /// 一个来源在当前脚本搜索中的进度。
@@ -35,7 +35,7 @@ enum SearchError {
 }
 
 pub(crate) async fn run(
-    player: PlayerCore,
+    player: PlayerHandle,
     term: String,
     source: Option<SourceKind>,
     mut requests: mpsc::UnboundedReceiver<QueryId>,

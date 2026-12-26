@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::ConfigHost;
 use crate::download::DownloadManager;
-use crate::player::PlayerCore;
+use crate::player::{PlayerCommand, PlayerHandle};
 
 /// A script query cannot be served by the currently registered sources.
 #[derive(Debug, thiserror::Error)]
@@ -179,7 +179,7 @@ impl ScriptPumps {
     /// 接上脚本命令和事件推送，返回 daemon 热重载所需的句柄。
     pub(crate) fn start(
         self,
-        player: PlayerCore,
+        player: PlayerHandle,
         downloads: DownloadManager,
         config: Arc<ConfigHost>,
         sink: broadcast::Sender<Event>,
@@ -193,6 +193,7 @@ impl ScriptPumps {
         } = self;
         // player 随后被泵任务 move 走,先留一份埋点句柄给重载器。
         let stats = player.inner.stats.clone();
+        let spawner = player.inner.spawner.clone();
         let apply_config_base: ApplyConfigBase = {
             let config = Arc::clone(&config);
             Arc::new(move |tree| config.set_config_base(tree))
@@ -200,7 +201,7 @@ impl ScriptPumps {
         // 配置落型时还没有运行期 channel 集;这里诊断没有对应 channel 的策展键。
         {
             let player = player.clone();
-            tokio::spawn(async move {
+            spawner.spawn("script-curation", async move {
                 let Some(sender) = player.script_sender() else {
                     return;
                 };
@@ -219,13 +220,13 @@ impl ScriptPumps {
                 }
             });
         }
-        tokio::spawn(async move {
+        spawner.spawn("script-events", async move {
             while let Some(event) = push_rx.recv().await {
                 // 回调失败与重载诊断汇入 wire;无订阅者即丢(advisory)。
                 let _ = sink.send(event);
             }
         });
-        tokio::spawn(async move {
+        spawner.spawn("script-commands", async move {
             while let Some(cmd) = cmd_rx.recv().await {
                 apply_cmd(&player, &downloads, &config, cmd);
             }
@@ -242,7 +243,7 @@ impl ScriptPumps {
 
 /// 把原始查询错误回投脚本线程(回调边界再渲染诊断)。
 pub(super) fn resolve_err(
-    player: &PlayerCore,
+    player: &PlayerHandle,
     query: QueryId,
     error: impl std::error::Error + Send + Sync + 'static,
 ) {
@@ -253,21 +254,22 @@ pub(super) fn resolve_err(
 }
 
 /// 把一条查询结果回投脚本线程(无脚本时静默丢——查询本就发不出来)。
-pub(super) fn resolve_ok(player: &PlayerCore, query: QueryId, value: ResolveValue) {
+pub(super) fn resolve_ok(player: &PlayerHandle, query: QueryId, value: ResolveValue) {
     if let Some(sender) = player.script_sender() {
         sender.resolve(query, value);
     }
 }
 
 /// Resolves `library.song_url` and returns the provider's direct media capability.
-fn apply_library_song_url(player: &PlayerCore, song: SongId, query: QueryId) {
+fn apply_library_song_url(player: &PlayerHandle, song: SongId, query: QueryId) {
     let Some(provider) = player.playback().get(song.namespace()) else {
         let error = QueryError::MissingProvider(song.namespace());
         resolve_err(player, query, error);
         return;
     };
+    let spawner = &player.inner.spawner;
     let player = player.clone();
-    tokio::spawn(async move {
+    spawner.spawn("script-song-url", async move {
         let requested_quality = player.playback_quality();
         let request = PlaybackRequest::new(song.clone(), requested_quality);
         match provider.resolve(request, CancellationToken::new()).await {
@@ -295,7 +297,7 @@ fn apply_library_song_url(player: &PlayerCore, song: SongId, query: QueryId) {
 /// 记录 `library.search` 的歌曲搜索(actor=script)。
 /// `count` 有值表示成功,`None` 表示失败。
 pub(super) fn record_script_search(
-    player: &PlayerCore,
+    player: &PlayerHandle,
     term: &str,
     source: mineral_model::SourceKind,
     page: i64,
@@ -320,7 +322,7 @@ pub(super) fn record_script_search(
 
 /// 记一次脚本 KV 写事件(actor=script)。
 fn record_store_write(
-    player: &PlayerCore,
+    player: &PlayerHandle,
     song: &mineral_model::SongId,
     key: &str,
     op: mineral_stats::StoreOp,
@@ -339,89 +341,65 @@ fn record_store_write(
 }
 
 fn apply_cmd(
-    player: &PlayerCore,
+    player: &PlayerHandle,
     downloads: &DownloadManager,
     config: &ConfigHost,
     cmd: ScriptCmd,
 ) {
-    // 传输类命令(暂停 / 跳转 / 音量 / 模式)一律走 PlayerCore 的 transport 方法,与
-    // client Handler 同一执行 + 埋点出口——脚本操作以 actor=Script 入库。
+    let spawner = &player.inner.spawner;
+    let actor = mineral_stats::Actor::Script;
     match cmd {
-        ScriptCmd::Toggle => player.toggle_playback(mineral_stats::Actor::Script),
-        ScriptCmd::Next => player.next_song(mineral_stats::Actor::Script),
-        ScriptCmd::Prev => player.prev_or_restart(mineral_stats::Actor::Script),
-        ScriptCmd::Stop => player.stop_playback(),
+        ScriptCmd::Toggle => player.send(actor, PlayerCommand::Toggle),
+        ScriptCmd::Next => player.send(actor, PlayerCommand::Next),
+        ScriptCmd::Prev => player.send(actor, PlayerCommand::Previous),
+        ScriptCmd::Stop => player.send(actor, PlayerCommand::Stop),
         ScriptCmd::SeekRel(secs) => {
             let delta_ms = (secs * 1000.0).round().to_i64().unwrap_or(0);
-            let pos = i64::try_from(player.audio_snapshot().position_ms).unwrap_or(i64::MAX);
-            let target = pos.saturating_add(delta_ms).max(0);
-            player.seek_playback(
-                u64::try_from(target).unwrap_or(0),
-                mineral_stats::Actor::Script,
-            );
+            player.send(actor, PlayerCommand::SeekBy(delta_ms));
         }
         ScriptCmd::SeekTo(secs) => {
             let target_ms = (secs * 1000.0).round().to_u64().unwrap_or(0);
-            player.seek_playback(target_ms, mineral_stats::Actor::Script);
+            player.send(actor, PlayerCommand::SeekTo(target_ms));
         }
-        ScriptCmd::SetVolume(pct) => player.set_playback_volume(pct, mineral_stats::Actor::Script),
-        ScriptCmd::SetMode(mode) => player.set_play_mode(mode, mineral_stats::Actor::Script),
-        ScriptCmd::Play(id) => player.play_script_song(&id),
+        ScriptCmd::SetVolume(pct) => player.send(actor, PlayerCommand::SetVolume(pct)),
+        ScriptCmd::SetMode(mode) => player.send(actor, PlayerCommand::SetMode(mode)),
+        ScriptCmd::Play(id) => player.send(actor, PlayerCommand::PlayFromQueue(id)),
         ScriptCmd::Download(id) => {
-            let song = player.with_state(|st| {
-                st.queue
+            let downloads = downloads.clone();
+            player.inspect(move |st, _| {
+                let song = st
+                    .queue
                     .iter()
                     .map(|entry| &entry.song)
                     .find(|s| s.id == id)
                     .or(st.current_song.as_ref())
                     .filter(|s| s.id == id)
-                    .cloned()
-            });
-            match song {
-                Some(song) => {
-                    downloads.submit(DownloadTarget::Song(Box::new(song)));
+                    .cloned();
+                match song {
+                    Some(song) => {
+                        downloads.submit(DownloadTarget::Song(Box::new(song)));
+                    }
+                    None => mineral_log::warn!(
+                        target: "script",
+                        song_id = id.qualified(),
+                        "download: 不在当前队列,忽略"
+                    ),
                 }
-                None => mineral_log::warn!(
-                    target: "script",
-                    song_id = id.qualified(),
-                    "download: 不在当前队列,忽略"
-                ),
-            }
-        }
-        ScriptCmd::QueueList { query } => {
-            // 内存快照,同步取;经 resolve 回投保持与其他查询一致的回调路径。
-            let snapshot = player.with_state(|st| ResolveValue::Queue {
-                songs: st.queue_songs(),
-                queue_version: st.queue_version,
             });
-            resolve_ok(player, query, snapshot);
         }
+        ScriptCmd::QueueList { query } => player.inspect(move |state, handle| {
+            let snapshot = ResolveValue::Queue {
+                songs: state.queue_songs(),
+                queue_version: state.queue_version,
+            };
+            resolve_ok(handle, query, snapshot);
+        }),
         ScriptCmd::QueueSet { ids, queue_version } => {
-            let before = player.with_state(|st| st.queue.len());
-            if matches!(
-                player.queue_reorder(queue_version, &ids),
-                mineral_protocol::QueueEditOutcome::Applied { .. }
-            ) {
-                let after = player.with_state(|st| st.queue.len());
-                player.record_behavior(
-                    mineral_stats::Actor::Script,
-                    mineral_stats::BehaviorEvent::QueueOp {
-                        op: mineral_stats::QueueOp::Transform,
-                        song: None,
-                        count: i64::try_from(after).unwrap_or(i64::MAX),
-                    },
-                );
-                mineral_log::debug!(
-                    target: "script",
-                    before,
-                    after,
-                    "queue reordered by script"
-                );
-            }
+            player.reorder_from_script(ids, queue_version)
         }
         ScriptCmd::StoreGet { song, key, query } => {
             let player = player.clone();
-            tokio::spawn(async move {
+            spawner.spawn("script-store-get", async move {
                 let scope = player.persist().scope(song.namespace());
                 match scope.kv_get(&song, &key).await {
                     Ok(value) => resolve_ok(&player, query, ResolveValue::Store(value)),
@@ -432,7 +410,7 @@ fn apply_cmd(
         ScriptCmd::StoreSet { song, key, value } => {
             record_store_write(player, &song, &key, mineral_stats::StoreOp::Set);
             let player = player.clone();
-            tokio::spawn(async move {
+            spawner.spawn("script-store-set", async move {
                 let scope = player.persist().scope(song.namespace());
                 match scope.kv_set(&song, &key, &value).await {
                     Ok(()) => player.notify().store_changed(&song, &key),
@@ -459,7 +437,7 @@ fn apply_cmd(
         }
         ScriptCmd::LibraryTracks { playlist, query } => {
             let player = player.clone();
-            tokio::spawn(async move {
+            spawner.spawn("script-playlist", async move {
                 match player.library().reads().complete_playlist(&playlist).await {
                     Ok(playlist) => {
                         resolve_ok(
@@ -480,13 +458,10 @@ fn apply_cmd(
             requests,
             closed,
         } => {
-            tokio::spawn(crate::script_search::run(
-                player.clone(),
-                term,
-                source,
-                requests,
-                closed,
-            ));
+            spawner.spawn(
+                "script-search",
+                crate::script_search::run(player.clone(), term, source, requests, closed),
+            );
         }
         ScriptCmd::LibrarySongUrl { song, query } => apply_library_song_url(player, song, query),
         ScriptCmd::ConfigOverride { ops } => {
@@ -506,7 +481,7 @@ fn apply_cmd(
         }
         ScriptCmd::SetLoved { song, loved } => {
             let player = player.clone();
-            tokio::spawn(async move {
+            spawner.spawn("script-favorite", async move {
                 // 走 server 统一路径:锁内写本地 persist(事实来源)+ 推 canonical(脚本路径无
                 // client 乐观翻转,靠这条让装饰即时更新),锁外尽力镜像远端。
                 if let Err(e) = player

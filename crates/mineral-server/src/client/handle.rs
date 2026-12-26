@@ -9,22 +9,25 @@ use mineral_model::{
     OutputDevice, OutputTarget, PlaylistId, RefreshScope, SearchKind, Song, SongId, SourceKind,
 };
 use mineral_protocol::{
-    Event, PlayMode, PlayQueueError, PlayerSync, PlayerVersions, PlaylistOp, QueueContextWire,
+    Event, PlayQueueError, PlayerSync, PlayerVersions, PlaylistOp, QueueContextWire,
     QueueEditOutcome, QueueOp, SearchPayload, SongStatsWire, Subscription,
 };
+use mineral_runtime::Spawner;
+use mineral_stats::{Actor, BehaviorEvent};
+use tokio::sync::oneshot::error::RecvError;
 use tokio::sync::watch;
 
 use super::wire::{edited_song_id, queue_context_from_wire, stats_queue_op};
 use crate::config::ConfigHost;
 use crate::library::{FavoriteError, PlaylistError};
-use crate::player::PlayerCore;
+use crate::player::{PlayerCommand, PlayerHandle};
 use crate::reads::SourceReads;
 
 /// 同一条 IPC 连接的请求和订阅共用一个连接 ID。
 #[derive(Clone)]
 pub(crate) struct ClientHandle {
     /// 播放控制和曲库读取。
-    player: PlayerCore,
+    player: PlayerHandle,
 
     config: Arc<ConfigHost>,
 
@@ -33,15 +36,21 @@ pub(crate) struct ClientHandle {
 }
 
 impl ClientHandle {
-    /// 在有序请求路径保存或管理歌单。
+    /// 保存队列时先向播放器取快照，持久化期间允许其他连接继续编辑队列。
     pub(crate) async fn playlist_operation(
         &self,
         op: PlaylistOp,
-    ) -> Result<Option<PlaylistId>, PlaylistError> {
-        self.player
-            .library()
-            .playlist_operation(op, || self.player.with_state(|state| state.queue_songs()))
-            .await
+    ) -> Result<Result<Option<PlaylistId>, PlaylistError>, RecvError> {
+        let library = self.player.library();
+        Ok(match op {
+            PlaylistOp::SaveQueue { .. } => {
+                let songs = self.player.queue_songs().await?;
+                library.playlist_operation(op, || songs).await
+            }
+            PlaylistOp::Rename { .. } | PlaylistOp::Delete { .. } => {
+                library.playlist_operation(op, Vec::new).await
+            }
+        })
     }
 
     /// Queries devices on the dedicated audio thread.
@@ -54,12 +63,16 @@ impl ClientHandle {
         self.player.audio().select_output(target).await
     }
 
-    pub(crate) fn new(player: PlayerCore, config: Arc<ConfigHost>, conn: u64) -> Self {
+    pub(crate) fn new(player: PlayerHandle, config: Arc<ConfigHost>, conn: u64) -> Self {
         Self {
             player,
             config,
             conn,
         }
+    }
+
+    pub(crate) fn spawner(&self) -> &Spawner {
+        &self.player.inner.spawner
     }
 
     /// 切换一首歌的 love(♥)状态:本地 persist 事实来源必写 + 尽力镜像远端,返回切换后的新态。
@@ -73,7 +86,7 @@ impl ClientHandle {
         // 埋点在 toggle_favorite 单点(client / 脚本入口同享),此处只穿透 actor。
         self.player
             .library()
-            .toggle_favorite(song, mineral_stats::Actor::User)
+            .toggle_favorite(song, Actor::User)
             .await
     }
 
@@ -84,12 +97,7 @@ impl ClientHandle {
     ///   - `reason`: 拒绝原因(busy / 版本不匹配)
     pub(crate) fn record_connection_reject(&self, reason: mineral_stats::RejectReason) {
         self.player
-            .inner
-            .stats
-            .event(mineral_stats::StatsEvent::Behavior {
-                actor: mineral_stats::Actor::System,
-                event: mineral_stats::BehaviorEvent::ConnectionReject { reason },
-            });
+            .record_behavior(Actor::System, BehaviorEvent::ConnectionReject { reason });
     }
 
     /// 记一次 client 连接生命周期(client_connections;断开时调,只记握手
@@ -105,67 +113,23 @@ impl ClientHandle {
         duration_ms: i64,
         concurrent: i64,
     ) {
-        self.record_behavior(mineral_stats::BehaviorEvent::ClientConnection {
-            client,
-            duration_ms,
-            concurrent,
-        });
+        self.player.record_behavior(
+            Actor::User,
+            BehaviorEvent::ClientConnection {
+                client,
+                duration_ms,
+                concurrent,
+            },
+        );
     }
 
-    /// 记一次行为域事件(user 发起,stamp now_ms)。
-    fn record_behavior(&self, event: mineral_stats::BehaviorEvent) {
-        self.player
-            .inner
-            .stats
-            .event(mineral_stats::StatsEvent::Behavior {
-                actor: mineral_stats::Actor::User,
-                event,
-            });
-    }
-
-    /// 队列编辑的完整入口(serve 层用)。
-    ///
-    /// [`QueueOp::ApplyTransform`] 要跨线程跑脚本、必须异步,其余操作同步落地。变换失败
-    /// (脚本未启用 / 报错 / 超时 / 返回未知 id)一律 fail-open:队列不动 + toast 提示,
-    /// 不把用户的队列丢在半路。
-    ///
-    /// # Params:
-    ///   - `op`: 待执行的操作
-    ///
-    /// # Return:
-    ///   本次编辑的结果。
-    pub(crate) async fn queue_edit_async(&self, op: QueueOp) -> QueueEditOutcome {
-        let QueueOp::ApplyTransform { name, selected } = op else {
-            return self.queue_edit(&op);
-        };
-        let (queue, current, version) = self
-            .player
-            .with_state(|st| (st.queue_songs(), st.cursor.anchor(), st.queue_version));
-        let after = queue.len();
-        match self
-            .player
-            .queue_transform(name.clone(), queue, version, current, selected)
-            .await
-        {
-            Ok(ids) => {
-                let outcome = self.player.queue_reorder(Some(version), &ids);
-                if matches!(outcome, QueueEditOutcome::Applied { .. }) {
-                    self.record_behavior(mineral_stats::BehaviorEvent::QueueOp {
-                        op: mineral_stats::QueueOp::Transform,
-                        song: None,
-                        count: i64::try_from(after).unwrap_or(i64::MAX),
-                    });
-                }
-                outcome
-            }
-            Err(error) => {
-                mineral_log::warn!(target: "script", name, error = mineral_log::chain(&error), "queue transform failed, leaving the queue untouched");
-                self.player
-                    .notify()
-                    .failure(mineral_protocol::FailureNotice::QueueTransformFailed);
-                QueueEditOutcome::NoOp
-            }
-        }
+    pub(crate) async fn queue_edit_async(
+        &self,
+        op: QueueOp,
+    ) -> Result<QueueEditOutcome, RecvError> {
+        let stats_op = stats_queue_op(&op);
+        let song = edited_song_id(&op);
+        self.player.queue_edit(op, stats_op, song).await
     }
 
     /// 读 per-song 持久值(serve 层处理 `StoreGet` 用)。未命中返回 `Nil`。
@@ -275,37 +239,8 @@ impl ClientHandle {
 }
 
 impl ClientHandle {
-    /// 暂停播放。
-    pub(crate) fn pause(&self) {
-        // 传输面(执行 + 埋点)统一走 PlayerCore 的 transport 方法,client 只穿透 actor。
-        self.player.pause_playback(mineral_stats::Actor::User);
-    }
-
-    /// 从暂停恢复。
-    pub(crate) fn resume(&self) {
-        self.player.resume_playback(mineral_stats::Actor::User);
-    }
-
-    /// 停止当前曲目。
-    pub(crate) fn stop(&self) {
-        self.player.stop_playback();
-    }
-
-    /// 跳到绝对位置(ms)。
-    pub(crate) fn seek(&self, position_ms: u64) {
-        self.player
-            .seek_playback(position_ms, mineral_stats::Actor::User);
-    }
-
-    /// 设置音量百分比(0..=100)。
-    pub(crate) fn set_volume(&self, pct: u8) {
-        self.player
-            .set_playback_volume(pct, mineral_stats::Actor::User);
-    }
-
-    /// 直接播放一首歌。
-    pub(crate) fn play_song(&self, song: &Song) {
-        self.player.play_song(song);
+    pub(crate) async fn control(&self, command: PlayerCommand) -> Result<(), RecvError> {
+        self.player.execute(command).await
     }
 
     /// 原子替换 queue 并起播 request-local target occurrence。
@@ -315,23 +250,16 @@ impl ClientHandle {
     ///   - `target`: `songs` 内的 0-based queue index
     ///   - `context`: 队列语境(埋点 provenance)
     ///
-    /// # Return:
-    ///   成功起播返回 `Ok(())`;invalid queue 返回 structured error,状态不变。
-    pub(crate) fn play_queue(
+    /// 内层结果保留队列校验错误，外层错误表示未收到播放器回执。
+    pub(crate) async fn play_queue(
         &self,
         songs: Vec<Song>,
         target: usize,
         context: QueueContextWire,
-    ) -> Result<(), PlayQueueError> {
-        let count = i64::try_from(songs.len()).unwrap_or(i64::MAX);
+    ) -> Result<Result<(), PlayQueueError>, RecvError> {
         self.player
-            .play_queue(songs, target, queue_context_from_wire(context))?;
-        self.record_behavior(mineral_stats::BehaviorEvent::QueueOp {
-            op: mineral_stats::QueueOp::Set,
-            song: None,
-            count,
-        });
-        Ok(())
+            .play_queue(songs, target, queue_context_from_wire(context))
+            .await
     }
 
     /// 保序插播整组歌曲，实际入队后只记一条操作统计；单首记录歌曲 ID，多首只记录数量。
@@ -339,22 +267,14 @@ impl ClientHandle {
     /// # Params:
     ///   - `songs`: 本次插播的整组歌曲，保留重复项
     ///   - `context`: 整组的来源语境
-    pub(crate) fn queue_insert_next(&self, songs: Vec<Song>, context: QueueContextWire) {
-        let count = songs.len();
-        let song = match songs.as_slice() {
-            [song] => Some(song.id.clone()),
-            _ => None,
-        };
-        if self
-            .player
+    pub(crate) async fn queue_insert_next(
+        &self,
+        songs: Vec<Song>,
+        context: QueueContextWire,
+    ) -> Result<(), RecvError> {
+        self.player
             .queue_insert_next(songs, queue_context_from_wire(context))
-        {
-            self.record_behavior(mineral_stats::BehaviorEvent::QueueOp {
-                op: mineral_stats::QueueOp::InsertNext,
-                song,
-                count: i64::try_from(count).unwrap_or(i64::MAX),
-            });
-        }
+            .await
     }
 
     /// 保序追加整组歌曲，实际入队后只记一条操作统计；单首记录歌曲 ID，多首只记录数量。
@@ -362,44 +282,14 @@ impl ClientHandle {
     /// # Params:
     ///   - `songs`: 本次追加的整组歌曲，保留重复项
     ///   - `context`: 整组的来源语境
-    pub(crate) fn queue_append(&self, songs: Vec<Song>, context: QueueContextWire) {
-        let count = songs.len();
-        let song = match songs.as_slice() {
-            [song] => Some(song.id.clone()),
-            _ => None,
-        };
-        if self
-            .player
+    pub(crate) async fn queue_append(
+        &self,
+        songs: Vec<Song>,
+        context: QueueContextWire,
+    ) -> Result<(), RecvError> {
+        self.player
             .queue_append(songs, queue_context_from_wire(context))
-        {
-            self.record_behavior(mineral_stats::BehaviorEvent::QueueOp {
-                op: mineral_stats::QueueOp::Append,
-                song,
-                count: i64::try_from(count).unwrap_or(i64::MAX),
-            });
-        }
-    }
-
-    /// 队列结构编辑:删除 / 重排 / 批量清理 / 撤销。
-    ///
-    /// # Params:
-    ///   - `op`: 待执行的操作
-    ///
-    /// # Return:
-    ///   本次编辑的结果。
-    pub(crate) fn queue_edit(&self, op: &QueueOp) -> QueueEditOutcome {
-        let before = self.player.with_state(|st| st.queue.len());
-        let outcome = self.player.queue_edit(op);
-        if matches!(outcome, QueueEditOutcome::Applied { .. }) {
-            let after = self.player.with_state(|st| st.queue.len());
-            self.record_behavior(mineral_stats::BehaviorEvent::QueueOp {
-                op: stats_queue_op(op),
-                song: edited_song_id(op),
-                // 纯重排不改长度,记 1 条「受影响」;批量清理记实际删除条数。
-                count: i64::try_from(before.abs_diff(after).max(1)).unwrap_or(i64::MAX),
-            });
-        }
-        outcome
+            .await
     }
 
     /// 全部已注册 channel 的能力声明。
@@ -407,37 +297,12 @@ impl ClientHandle {
         self.player.channel_caps()
     }
 
-    /// `m` 键:cycle PlayMode。
-    pub(crate) fn cycle_play_mode(&self) {
-        // mode_changes 埋点在 PlayerCore 单点(cycle / 直设 / 脚本共用)。
-        self.player.cycle_play_mode(mineral_stats::Actor::User);
-    }
-
-    /// 直接设置播放模式。
-    ///
-    /// # Params:
-    ///   - `mode`: 目标模式
-    pub(crate) fn set_play_mode(&self, mode: PlayMode) {
-        // 埋点同 `cycle_play_mode`:PlayerCore 单点、同档不记。
-        self.player.set_play_mode(mode, mineral_stats::Actor::User);
-    }
-
-    /// `p` 键:进度 > 阈值时回开头,否则跳上一首。
-    pub(crate) fn prev_or_restart(&self) {
-        self.player.prev_or_restart(mineral_stats::Actor::User);
-    }
-
-    /// `n` 键:按 PlayMode 切下一首。
-    pub(crate) fn next_song(&self) {
-        self.player.next_song(mineral_stats::Actor::User);
-    }
-
     /// 版本门控的播放状态同步。
     ///
     /// # Params:
     ///   - `known`: client 已持有的版本号(0 = 一无所有)
-    pub(crate) fn player_sync(&self, known: PlayerVersions) -> PlayerSync {
-        self.player.sync(known)
+    pub(crate) async fn player_sync(&self, known: PlayerVersions) -> Result<PlayerSync, RecvError> {
+        self.player.player_sync(known).await
     }
 
     /// 播放状态变更订阅端。
@@ -490,7 +355,8 @@ impl ClientHandle {
         );
         // 埋点:全屏切换(fullscreen_changes;仅在相对前态翻转时,滤掉每 tick 的等值上报)。
         if let Some(fullscreen) = toggled {
-            self.record_behavior(mineral_stats::BehaviorEvent::FullscreenChange { fullscreen });
+            self.player
+                .record_behavior(Actor::User, BehaviorEvent::FullscreenChange { fullscreen });
         }
     }
 }

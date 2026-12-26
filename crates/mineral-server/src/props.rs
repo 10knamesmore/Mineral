@@ -9,7 +9,7 @@ use mineral_protocol::{PropName, PropValue};
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 
-use crate::player::PlayerCore;
+use crate::player::{PlayerCore, PlayerHandle};
 
 /// client 上报的终端 UI 状态(`Request::TerminalState` 写入、断开清除;
 /// 每 tick 采样灌 `terminal` 复合属性)。
@@ -71,7 +71,7 @@ pub(crate) struct PropsWatch {
     last: Mutex<FxHashMap<PropName, PropValue>>,
 }
 
-impl PlayerCore {
+impl PlayerHandle {
     /// client 上报终端 UI 状态(serve 层处理 `Request::TerminalState`)。
     /// 下 tick `check_props` 自然 diff 下发,不走独立推送。
     ///
@@ -93,18 +93,17 @@ impl PlayerCore {
     pub(crate) fn clear_terminal_state(&self, conn: u64) {
         self.inner.ui_state.lock().remove(conn);
     }
+}
 
-    /// 采样全部属性、与上次值比较,变更逐项下发。background_loop 每 tick 调一次。
+impl PlayerCore {
+    /// 采样全部属性、与上次值比较,变更逐项下发。
     pub(crate) fn check_props(&self) {
-        let snap = self.inner.audio.snapshot();
-        let (song, mode, queue_len) = self.with_state(|st| {
-            (
-                st.current_song.as_ref().map(|s| s.id.qualified()),
-                st.play_mode,
-                st.queue.len(),
-            )
-        });
+        let snap = self.handle.audio_snapshot();
+        let song = self.state.current_song.as_ref().map(|s| s.id.qualified());
+        let mode = self.state.play_mode;
+        let queue_len = self.state.queue.len();
         let terminal = self
+            .handle
             .inner
             .ui_state
             .lock()
@@ -148,10 +147,10 @@ impl PlayerCore {
             ),
             (PropName::TERMINAL, terminal),
         ];
-        let mut last = self.inner.props.last.lock();
+        let mut last = self.handle.inner.props.last.lock();
         for (key, value) in entries {
             if last.get(&key) != Some(&value) {
-                self.inner.notify.property_changed(key, &value);
+                self.handle.notify().property_changed(key, &value);
                 last.insert(key, value);
             }
         }

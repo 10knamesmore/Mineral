@@ -6,9 +6,9 @@ use mineral_stats::{
     Actor, SearchOutcome, SearchTargetKind, StatsEvent, StreamOutcome, SystemEvent,
 };
 
-use crate::player::PlayerCore;
+use crate::player::PlayerHandle;
 
-impl PlayerCore {
+impl PlayerHandle {
     pub(crate) fn record_search_result(
         &self,
         source: SourceKind,

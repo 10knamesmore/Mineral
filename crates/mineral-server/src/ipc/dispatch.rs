@@ -1,15 +1,15 @@
-//! 请求分派:同步有序操作内联提交,慢操作并发执行,结果结构化返回。
+//! 请求分派：同一连接按到达顺序等待播放和队列操作，慢查询并发执行。
 //!
-//! 顺序语义:同一 client 的播放 / 队列操作在 read loop 内**按到达次序 await**,
-//! 不依赖 spawn 调度碰巧有序;查询与脚本 / 数据库慢操作并发执行,结果经 id 配对。
-//! 跨 client 以 daemon 的接受次序仲裁(各自 read loop 串行)。
+//! 跨连接的播放操作由播放器按接收顺序执行。脚本变换和歌单写入只阻塞发起连接。
 
 use mineral_protocol::{
     DownloadId, FailureKind, OperationFailure, OperationResult, Request, Response,
 };
+use tokio::sync::oneshot::error::RecvError;
 
 use crate::client::ClientHandle;
 use crate::download::{DownloadManager, StopError};
+use crate::player::PlayerCommand;
 
 /// 需要并发执行的慢请求(自带业务语义)。
 pub(crate) enum AsyncRequest {
@@ -44,7 +44,7 @@ pub(crate) enum AsyncRequest {
     QuerySongStats(mineral_model::SongId),
 }
 
-/// 把请求归入并发慢路径;返回 `None` 表示走同步有序路径。
+/// 把请求归入并发慢路径;返回 `None` 表示走有序路径。
 ///
 /// # Params:
 ///   - `request`: 业务请求
@@ -66,71 +66,51 @@ pub(crate) fn async_request(request: &Request) -> Option<AsyncRequest> {
     }
 }
 
-/// 执行一条同步请求(read loop 内联 await,保持到达次序)。
-///
-/// # Params:
-///   - `client`: 业务句柄
-///   - `request`: 业务请求
-pub(crate) fn execute_sync(client: &ClientHandle, request: Request) -> OperationResult {
+/// 等待播放器执行完毕后才返回 `Applied`。队列校验和编辑结果保留各自的协议类型。
+pub(super) async fn execute_ordered(
+    client: &ClientHandle,
+    request: Request,
+) -> Result<OperationResult, RecvError> {
     match request {
-        Request::Pause => {
-            client.pause();
-            OperationResult::Applied
-        }
-        Request::Resume => {
-            client.resume();
-            OperationResult::Applied
-        }
-        Request::Stop => {
-            client.stop();
-            OperationResult::Applied
-        }
-        Request::Seek(ms) => {
-            client.seek(ms);
-            OperationResult::Applied
-        }
-        Request::SetVolume(pct) => {
-            client.set_volume(pct);
-            OperationResult::Applied
-        }
-        Request::PlaySong(song) => {
-            client.play_song(&song);
-            OperationResult::Applied
-        }
+        Request::Pause => client.control(PlayerCommand::Pause).await?,
+        Request::Resume => client.control(PlayerCommand::Resume).await?,
+        Request::Stop => client.control(PlayerCommand::Stop).await?,
+        Request::Seek(ms) => client.control(PlayerCommand::SeekTo(ms)).await?,
+        Request::SetVolume(pct) => client.control(PlayerCommand::SetVolume(pct)).await?,
+        Request::PlaySong(song) => client.control(PlayerCommand::Play(song)).await?,
         Request::PlayQueue {
             songs,
             target,
             context,
         } => {
-            // 保留结构化业务错误,供 client 按类别处理。
-            query(Response::PlayQueue(
-                client.play_queue(songs, target, context),
-            ))
+            let result = client.play_queue(songs, target, context).await?;
+            return Ok(query(Response::PlayQueue(result)));
         }
         Request::QueueInsertNext { songs, context } => {
-            client.queue_insert_next(songs, context);
-            OperationResult::Applied
+            client.queue_insert_next(songs, context).await?;
         }
-        Request::QueueAppend { songs, context } => {
-            client.queue_append(songs, context);
-            OperationResult::Applied
+        Request::QueueAppend { songs, context } => client.queue_append(songs, context).await?,
+        Request::QueueEdit { op } => {
+            let outcome = client.queue_edit_async(op).await?;
+            return Ok(query(Response::QueueEdited(outcome)));
         }
-        Request::CyclePlayMode => {
-            client.cycle_play_mode();
-            OperationResult::Applied
-        }
-        Request::SetPlayMode(mode) => {
-            client.set_play_mode(mode);
-            OperationResult::Applied
-        }
-        Request::PrevOrRestart => {
-            client.prev_or_restart();
-            OperationResult::Applied
-        }
-        Request::NextSong => {
-            client.next_song();
-            OperationResult::Applied
-        }
+        Request::Playlist { op } => match client.playlist_operation(op).await? {
+            Ok(Some(id)) => return Ok(query(Response::PlaylistSaved { id })),
+            Ok(None) => {}
+            Err(error) => return Ok(failure(&error, error.kind())),
+        },
+        Request::CyclePlayMode => client.control(PlayerCommand::CycleMode).await?,
+        Request::SetPlayMode(mode) => client.control(PlayerCommand::SetMode(mode)).await?,
+        Request::PrevOrRestart => client.control(PlayerCommand::Previous).await?,
+        Request::NextSong => client.control(PlayerCommand::Next).await?,
+        other => return Ok(execute_sync(client, other)),
+    }
+    Ok(OperationResult::Applied)
+}
+
+/// 无需等待播放器回执的同步请求。
+pub(crate) fn execute_sync(client: &ClientHandle, request: Request) -> OperationResult {
+    match request {
         Request::RefreshCollections(scope) => {
             client.refresh_collections(&scope);
             OperationResult::Applied
@@ -210,18 +190,6 @@ pub(crate) async fn execute_async(client: &ClientHandle, request: AsyncRequest) 
             Err(error) => failure(&error, FailureKind::Internal),
         },
     }
-}
-
-/// 队列编辑(有序,但可能跨线程跑脚本变换,需在 read loop 内联 await)。
-///
-/// # Params:
-///   - `client`: 业务句柄
-///   - `op`: 编辑操作
-pub(crate) async fn execute_queue_edit(
-    client: &ClientHandle,
-    op: mineral_protocol::QueueOp,
-) -> OperationResult {
-    query(Response::QueueEdited(client.queue_edit_async(op).await))
 }
 
 /// 业务失败 → 结构化结果。完整错误链只记日志,wire 仅携带安全类别。

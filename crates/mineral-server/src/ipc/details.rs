@@ -103,13 +103,17 @@ impl Details {
 
         let (updates, receiver) = watch::channel(Snapshots::default());
         let foreground = Arc::new(Notify::new());
-        let task = tokio::spawn(Arc::clone(self).read(
-            reads,
-            detail.clone(),
-            updates.clone(),
-            intent,
-            Arc::clone(&foreground),
-        ));
+        let spawner = reads.spawner().clone();
+        let task = spawner.spawn(
+            "server.ipc.detail",
+            Arc::clone(self).read(
+                reads,
+                detail.clone(),
+                updates.clone(),
+                intent,
+                Arc::clone(&foreground),
+            ),
+        );
         active.insert(
             detail.clone(),
             InFlight {

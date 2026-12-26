@@ -6,8 +6,8 @@
 use std::sync::Arc;
 
 use mineral_protocol::{
-    CloseReason, MessageBatch, OperationResult, RejectReason, Request, ServerHello, SessionMessage,
-    SessionRequest, SessionResult, SocketWire, Wire, WireSink, WireSource,
+    CloseReason, FailureKind, MessageBatch, OperationResult, RejectReason, Request, ServerHello,
+    SessionMessage, SessionRequest, SessionResult, SocketWire, Wire, WireSink, WireSource,
 };
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Notify, mpsc};
@@ -19,7 +19,7 @@ use crate::client::ClientHandle;
 use crate::config::ConfigHost;
 use crate::download::DownloadManager;
 use crate::pcm_relay::{PcmRelay, PcmSubscription};
-use crate::player::PlayerCore;
+use crate::player::PlayerHandle;
 use crate::publisher::DomainPublishers;
 
 /// Connection failure after the listener accepts a client.
@@ -60,16 +60,17 @@ pub(crate) struct SessionServices {
 /// Accept loop。返回 `Ok(())` 仅在 listener 被外部关闭时;否则一直循环。
 pub(crate) async fn run(
     listener: UnixListener,
-    player: &PlayerCore,
+    player: &PlayerHandle,
     services: Arc<SessionServices>,
 ) -> Result<(), crate::Error> {
+    let spawner = &player.inner.spawner;
     loop {
         let (stream, _addr) = listener.accept().await?;
         let mut connection = services.connections.connect(player, &services.config);
         let conn_id = connection.id;
         mineral_log::info!(target: "ipc", conn_id, "client connected");
         let services = Arc::clone(&services);
-        tokio::spawn(async move {
+        spawner.spawn("server.ipc.connection", async move {
             if let Err(e) = handle_connection(stream, &mut connection, &services).await {
                 mineral_log::warn!(target: "ipc", conn_id, error = mineral_log::chain(&e), "connection ended with error");
             }
@@ -91,12 +92,10 @@ async fn handle_connection(
     let (sink, source) = wire.split();
     let (out_tx, out_rx) = mpsc::channel(OUTBOUND_CAPACITY);
     let (pcm_tx, pcm_rx) = mpsc::channel(PCM_READY_CAPACITY);
-    let writer = tokio::spawn(writer_loop(
-        sink,
-        out_rx,
-        services.publishers.pcm().clone(),
-        pcm_rx,
-    ));
+    let writer = connection.client.spawner().spawn(
+        "server.ipc.writer",
+        writer_loop(sink, out_rx, services.publishers.pcm().clone(), pcm_rx),
+    );
     read_loop(source, &connection.client, services, &out_tx, &pcm_tx).await;
     drop(out_tx);
     // writer 在全部发送端放掉后自行排空退出;不无限等待(慢 client 的写可能阻塞)。
@@ -235,7 +234,7 @@ async fn read_loop(
     subscriptions.shutdown(services.publishers.pcm());
 }
 
-/// 处理一条请求:有序同步内联;队列编辑内联 await;慢操作并发。
+/// 有序请求在读循环内等待执行结果，慢查询由独立任务回复。
 async fn handle_request(
     request: SessionRequest,
     client: &ClientHandle,
@@ -245,9 +244,10 @@ async fn handle_request(
 ) {
     let id = request.id;
     if let Some(slow) = dispatch::async_request(&request.request) {
+        let spawner = client.spawner();
         let client = client.clone();
         let out = out.clone();
-        tokio::spawn(async move {
+        spawner.spawn("server.ipc.request", async move {
             let result = dispatch::execute_async(&client, slow).await;
             let _ = out
                 .send(SessionMessage::Results(vec![SessionResult { id, result }]))
@@ -264,21 +264,17 @@ async fn handle_request(
             dispatch::execute_stop_download(&services.downloads, &id).await
         }
         Request::SetAudioOutput(target) => match client.set_audio_output(target).await {
-            Ok(()) => mineral_protocol::OperationResult::Applied,
+            Ok(()) => OperationResult::Applied,
             Err(error) => dispatch::failure(&error, dispatch::audio_failure_kind(&error)),
         },
-        Request::Playlist { op } => match client.playlist_operation(op).await {
-            Ok(Some(id)) => dispatch::query(mineral_protocol::Response::PlaylistSaved { id }),
-            Ok(None) => mineral_protocol::OperationResult::Applied,
-            Err(error) => dispatch::failure(&error, error.kind()),
-        },
-        Request::QueueEdit { op } => dispatch::execute_queue_edit(client, op).await,
         other => {
             if let Request::RefreshCollections(scope) = &other {
                 subscriptions.invalidate(scope).await;
             }
             let is_shutdown = matches!(other, Request::Shutdown);
-            let result = dispatch::execute_sync(client, other);
+            let result = dispatch::execute_ordered(client, other)
+                .await
+                .unwrap_or_else(|error| dispatch::failure(&error, FailureKind::Unavailable));
             if is_shutdown {
                 // ack 先入队、再唤醒关停:给 writer 把应答写出去的机会。
                 let _ = out

@@ -84,64 +84,75 @@ impl Subscriptions {
                 out: out.clone(),
             }
         };
+        let spawner = client.spawner();
         let handle = match &request.topic {
-            SubscriptionTopic::Album(id) => tokio::spawn(Arc::clone(&self.details).pump(
-                client.reads().clone(),
-                library(),
-                Detail::Album(id.clone()),
-            )),
-            SubscriptionTopic::Artist(id) => tokio::spawn(Arc::clone(&self.details).pump(
-                client.reads().clone(),
-                library(),
-                Detail::Artist(id.clone()),
-            )),
-            SubscriptionTopic::ArtistAlbums(id) => tokio::spawn(pump_artist_albums(
-                client.reads().clone(),
-                library(),
-                id.clone(),
-            )),
+            SubscriptionTopic::Album(id) => spawner.spawn(
+                "server.ipc.album",
+                Arc::clone(&self.details).pump(
+                    client.reads().clone(),
+                    library(),
+                    Detail::Album(id.clone()),
+                ),
+            ),
+            SubscriptionTopic::Artist(id) => spawner.spawn(
+                "server.ipc.artist",
+                Arc::clone(&self.details).pump(
+                    client.reads().clone(),
+                    library(),
+                    Detail::Artist(id.clone()),
+                ),
+            ),
+            SubscriptionTopic::ArtistAlbums(id) => spawner.spawn(
+                "server.ipc.artist_albums",
+                pump_artist_albums(client.reads().clone(), library(), id.clone()),
+            ),
             SubscriptionTopic::Search {
                 source,
                 kind,
                 query,
-            } => tokio::spawn(pump_search(
-                client.clone(),
-                library(),
-                *source,
-                *kind,
-                query.clone(),
-            )),
-            SubscriptionTopic::Playlist(id) => {
-                tokio::spawn(pump_playlist(client.reads().clone(), library(), id.clone()))
-            }
-            SubscriptionTopic::Player => tokio::spawn(pump_player(
-                client.clone(),
-                request.id,
-                request.known_player.unwrap_or_default(),
-                Arc::clone(&resync),
-                out.clone(),
-            )),
-            SubscriptionTopic::Playback => tokio::spawn(pump_playback(
-                services.publishers.playback(),
-                request.id,
-                out.clone(),
-            )),
-            SubscriptionTopic::Reads => tokio::spawn(pump_reads(
-                services.publishers.reads(),
-                request.id,
-                out.clone(),
-            )),
-            SubscriptionTopic::DownloadsSummary => tokio::spawn(pump_downloads_summary(
-                services.publishers.downloads_summary(),
-                request.id,
-                out.clone(),
-            )),
-            SubscriptionTopic::DownloadsDetail => tokio::spawn(pump_downloads_detail(
-                services.downloads.snapshots(),
-                request.id,
-                Arc::clone(&resync),
-                out.clone(),
-            )),
+            } => spawner.spawn(
+                "server.ipc.search",
+                pump_search(client.clone(), library(), *source, *kind, query.clone()),
+            ),
+            SubscriptionTopic::Playlist(id) => spawner.spawn(
+                "server.ipc.playlist",
+                pump_playlist(client.reads().clone(), library(), id.clone()),
+            ),
+            SubscriptionTopic::Player => spawner.spawn(
+                "server.ipc.player",
+                pump_player(
+                    client.clone(),
+                    request.id,
+                    request.known_player.unwrap_or_default(),
+                    Arc::clone(&resync),
+                    out.clone(),
+                ),
+            ),
+            SubscriptionTopic::Playback => spawner.spawn(
+                "server.ipc.playback",
+                pump_playback(services.publishers.playback(), request.id, out.clone()),
+            ),
+            SubscriptionTopic::Reads => spawner.spawn(
+                "server.ipc.reads",
+                pump_reads(services.publishers.reads(), request.id, out.clone()),
+            ),
+            SubscriptionTopic::DownloadsSummary => spawner.spawn(
+                "server.ipc.downloads_summary",
+                pump_downloads_summary(
+                    services.publishers.downloads_summary(),
+                    request.id,
+                    out.clone(),
+                ),
+            ),
+            SubscriptionTopic::DownloadsDetail => spawner.spawn(
+                "server.ipc.downloads_detail",
+                pump_downloads_detail(
+                    services.downloads.snapshots(),
+                    request.id,
+                    Arc::clone(&resync),
+                    out.clone(),
+                ),
+            ),
             SubscriptionTopic::Pcm => {
                 let token = services
                     .publishers
@@ -150,13 +161,16 @@ impl Subscriptions {
                 self.pcm.insert(request.id, token);
                 return;
             }
-            SubscriptionTopic::Events(category) => tokio::spawn(pump_events(
-                services.publishers.events(),
-                *category,
-                request.id,
-                client.clone(),
-                out.clone(),
-            )),
+            SubscriptionTopic::Events(category) => spawner.spawn(
+                "server.ipc.events",
+                pump_events(
+                    services.publishers.events(),
+                    *category,
+                    request.id,
+                    client.clone(),
+                    out.clone(),
+                ),
+            ),
         };
         self.pumps.insert(
             request.id,

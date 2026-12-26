@@ -7,6 +7,7 @@ use std::time::Instant;
 use mineral_channel_core::{Error, MusicChannel, Result};
 use mineral_model::SourceKind;
 use mineral_protocol::{ReadActivity, ReadIntent, ReadKind};
+use mineral_runtime::Spawner;
 use mineral_stats::{Actor, BehaviorEvent, FetchKind, FetchOutcome, FetchTrigger, StatsEvent};
 use rustc_hash::FxHashMap;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
@@ -21,6 +22,8 @@ pub(crate) struct SourceReads {
 }
 
 pub(super) struct Inner {
+    spawner: Spawner,
+
     channels: Vec<Arc<dyn MusicChannel>>,
 
     limits: FxHashMap<SourceKind, Slots>,
@@ -36,6 +39,7 @@ pub(super) struct Inner {
 
 impl SourceReads {
     pub(crate) fn new(
+        spawner: Spawner,
         channels: Vec<Arc<dyn MusicChannel>>,
         workers_per_source: usize,
         persist: ServerStore,
@@ -43,10 +47,11 @@ impl SourceReads {
     ) -> Self {
         let limits = channels
             .iter()
-            .map(|channel| (channel.source(), Slots::new(workers_per_source)))
+            .map(|channel| (channel.source(), Slots::new(&spawner, workers_per_source)))
             .collect();
         Self {
             inner: Arc::new(Inner {
+                spawner,
                 channels,
                 limits,
                 cache: DetailCache::default(),
@@ -55,6 +60,10 @@ impl SourceReads {
                 stats,
             }),
         }
+    }
+
+    pub(crate) fn spawner(&self) -> &Spawner {
+        &self.inner.spawner
     }
 
     pub(crate) fn channels(&self) -> &[Arc<dyn MusicChannel>] {
@@ -143,11 +152,11 @@ struct Slots {
 }
 
 impl Slots {
-    fn new(limit: usize) -> Self {
+    fn new(spawner: &Spawner, limit: usize) -> Self {
         let (foreground, mut users) = mpsc::unbounded_channel::<Waiter>();
         let (prefetch, mut previews) = mpsc::unbounded_channel::<Waiter>();
         let permits = Arc::new(Semaphore::new(limit));
-        tokio::spawn(async move {
+        spawner.spawn("server.reads.slots", async move {
             // 先等名额，再挑请求。等待名额时到达的前台请求可以排到预取之前。
             while let Ok(permit) = permits.clone().acquire_owned().await {
                 let Some(waiter) = (tokio::select! {

@@ -29,7 +29,9 @@ pub(super) async fn pump_player(
     let mut changes = client.state_changes();
     let mut version = Revision::default();
     loop {
-        let sync = client.player_sync(known);
+        let Ok(sync) = client.player_sync(known).await else {
+            return;
+        };
         known = sync.versions;
         version = version.next();
         for message in fragment_player_update(id, version, sync) {

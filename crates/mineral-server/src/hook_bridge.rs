@@ -8,8 +8,7 @@ use mineral_script::{
     BeforeDownloadCtx, BeforeStreamCtx, HookDecision, HookMode, RewriteSpec, ScriptSender,
 };
 
-use crate::playback_instance::PlaybackSlot;
-use crate::player::PlayerCore;
+use crate::player::{PlayerCore, PlayerHandle};
 use crate::queue::next_index;
 use crate::state::State;
 
@@ -90,7 +89,7 @@ impl HookGate {
     }
 }
 
-impl PlayerCore {
+impl PlayerHandle {
     /// Creates the hook gate configured for this server.
     pub(crate) fn hook_gate(&self) -> HookGate {
         HookGate::new(self.script_sender(), self.hook_timeout())
@@ -105,7 +104,7 @@ impl PlayerCore {
 ///   - `mode`: Immediate or gapless-prefetch commit point.
 ///   - `availability`: Explicit playable/unplayable state.
 pub(crate) async fn decide_stream(
-    player: &PlayerCore,
+    player: &PlayerHandle,
     song: &Song,
     mode: HookMode,
     availability: StreamAvailability<'_>,
@@ -195,31 +194,18 @@ pub(crate) fn rewrite_prepared(
     Some(DirectPreparedPlayback::boxed(media))
 }
 
-/// Check instance ownership and apply Skip under the same state lock.
-///
-/// # Params:
-///   - `player`: Playback owner.
-///   - `slot`: Playback attempt the hook examined.
-///   - `mode`: Immediate or prefetch commit point.
-///   - `reason`: Human-readable script reason.
-pub(crate) fn apply_skip(player: &PlayerCore, slot: &PlaybackSlot, mode: HookMode, reason: &str) {
-    let mut st = player.inner.state.lock();
-    let active = match mode {
-        HookMode::Immediate => st.current_slot.as_ref(),
-        HookMode::Prefetch => st.prefetch.slot(),
-    };
-    if !active.is_some_and(|active| active.matches(slot.instance_id, &slot.song_id)) {
-        return;
-    }
+/// Applies a Skip decision after the actor has verified the hook's playback instance.
+pub(crate) fn apply_skip(core: &mut PlayerCore, song_id: &SongId, mode: HookMode, reason: &str) {
+    let player = &core.handle;
     match mode {
         HookMode::Immediate => {
             player.notify().toast(
                 mineral_protocol::ToastKind::Warn,
                 format!("脚本跳过播放:{reason}"),
             );
-            player.skip_to_next(&mut st, mineral_stats::Actor::Script);
+            player.skip_to_next(&mut core.state, mineral_stats::Actor::Script);
         }
-        HookMode::Prefetch => veto_prefetch(player, &mut st, &slot.song_id, reason),
+        HookMode::Prefetch => veto_prefetch(player, &mut core.state, song_id, reason),
     }
 }
 
@@ -228,7 +214,7 @@ pub(crate) fn apply_skip(player: &PlayerCore, slot: &PlaybackSlot, mode: HookMod
 /// # Params:
 ///   - `player`: Playback owner.
 ///   - `song`: Failed current song.
-pub(crate) fn finish_failed(player: &PlayerCore, song: &Song) {
+pub(crate) fn finish_failed(player: &PlayerHandle, song: &Song) {
     player
         .notify()
         .track_finished(song, mineral_protocol::FinishReason::Error);
@@ -239,12 +225,12 @@ pub(crate) fn finish_failed(player: &PlayerCore, song: &Song) {
 }
 
 /// Returns a prefetch hook budget leaving time for open and audio arming.
-fn prefetch_budget(player: &PlayerCore, immediate: Duration) -> Duration {
+fn prefetch_budget(player: &PlayerHandle, immediate: Duration) -> Duration {
     Duration::from_millis(player.gapless_prefetch_ms().saturating_sub(2_000)).max(immediate)
 }
 
 /// Records one completed before-stream hook decision.
-fn record_hook_fire(player: &PlayerCore, song: &SongId, mode: HookMode, decision: &HookDecision) {
+fn record_hook_fire(player: &PlayerHandle, song: &SongId, mode: HookMode, decision: &HookDecision) {
     let stage = match mode {
         HookMode::Immediate => mineral_stats::HookStage::Immediate,
         HookMode::Prefetch => mineral_stats::HookStage::Prefetch,
@@ -266,7 +252,7 @@ fn record_hook_fire(player: &PlayerCore, song: &SongId, mode: HookMode, decision
 }
 
 /// Vetoes the still-pending next queue occurrence and cancels its slot.
-fn veto_prefetch(player: &PlayerCore, state: &mut State, song_id: &SongId, reason: &str) {
+fn veto_prefetch(player: &PlayerHandle, state: &mut State, song_id: &SongId, reason: &str) {
     if let Some(index) = next_index(state) {
         state.prefetch_vetoed.push(index);
     }

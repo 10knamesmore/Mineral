@@ -17,6 +17,7 @@ use std::time::Duration;
 use mineral_audio::{AudioHandle, SpectrumTap};
 use mineral_common::revision::Revision;
 use mineral_protocol::{PcmChunk, SubscriptionId, UpdateEnvelope, UpdatePayload};
+use mineral_runtime::Spawner;
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use tokio::sync::mpsc;
@@ -151,10 +152,10 @@ impl PcmRelay {
     /// # Params:
     ///   - `tap`: audio 引擎的 mono 样本旁路
     ///   - `audio`: 音频句柄(读轨道令牌 / 位置以辨认换代)
-    pub(crate) fn spawn(tap: SpectrumTap, audio: AudioHandle) -> Self {
+    pub(crate) fn spawn(spawner: &Spawner, tap: SpectrumTap, audio: AudioHandle) -> Self {
         let relay = Self::new();
         let pump = relay.clone();
-        tokio::spawn(async move { pump.run(audio, tap).await });
+        spawner.spawn("server.pcm.relay", pump.run(audio, tap));
         relay
     }
 

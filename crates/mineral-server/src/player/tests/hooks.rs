@@ -2,19 +2,14 @@
 
 use std::time::Duration;
 
-use mineral_model::Song;
 use mineral_test::song;
 use pretty_assertions::assert_eq;
 
-use super::fixtures::{core_with_script, core_with_script_playback, core_with_script_stats};
+use super::fixtures::{
+    core_with_script, core_with_script_playback, core_with_script_stats, play, prefetch_next,
+};
 use super::waiting::wait_until;
-use crate::player::PlayerCore;
 use crate::queue::entries;
-
-/// Starts an explicit test playback.
-fn play(core: &PlayerCore, target: &Song) {
-    core.play_song(target);
-}
 
 /// A playable plan without direct media remains playable in the hook context.
 #[tokio::test]
@@ -33,17 +28,16 @@ async fn playable_without_direct_is_not_reported_unplayable() -> color_eyre::Res
         /*direct*/ false,
     )?;
     let target = song("a");
-    play(&core, &target);
-    let opened = wait_until(|| {
-        core.with_state(|state| {
-            state
-                .media_info
-                .as_ref()
-                .is_some_and(|info| info.song_id == target.id)
-                && state.direct_media.is_none()
-        })
+    play(&core, &target).await?;
+    let opened = wait_until(&core, move |core| {
+        let state = &core.state;
+        state
+            .media_info
+            .as_ref()
+            .is_some_and(|info| info.song_id == target.id)
+            && state.direct_media.is_none()
     })
-    .await;
+    .await?;
     assert!(
         opened,
         "no-direct prepared media should still open and become current"
@@ -68,19 +62,19 @@ async fn rewrite_replaces_direct_media_before_open() -> color_eyre::Result<()> {
     );
     let (core, runtime) = core_with_script(&script)?;
     let target = song("a");
-    play(&core, &target);
-    let rewritten = wait_until(|| {
-        core.with_state(|state| {
-            state
-                .media_info
+    play(&core, &target).await?;
+    let rewritten = wait_until(&core, move |core| {
+        let state = &core.state;
+        state
+            .media_info
+            .as_ref()
+            .is_some_and(|info| info.substituted)
+            && state
+                .direct_media
                 .as_ref()
-                .is_some_and(|info| info.substituted)
-                && state.direct_media.as_ref().is_some_and(|media| {
-                    media.locator().local_path() == Some(replacement.as_path())
-                })
-        })
+                .is_some_and(|media| media.locator().local_path() == Some(replacement.as_path()))
     })
-    .await;
+    .await?;
     assert!(
         rewritten,
         "rewritten local direct media should be opened and committed"
@@ -103,20 +97,20 @@ async fn immediate_skip_advances_to_next() -> color_eyre::Result<()> {
             end)
             "#,
     )?;
-    core.with_state(|state| {
+    core.request(|core| {
+        let state = &mut core.state;
         state.queue = entries([song("a"), song("b")]);
         state.cursor = mineral_protocol::PlayCursor::InQueue(0);
-    });
-    play(&core, &song("a"));
-    let advanced = wait_until(|| {
-        core.with_state(|state| {
-            state
-                .current_song
-                .as_ref()
-                .is_some_and(|current| current.id == song("b").id)
-        })
+        core.play_song(&song("a"));
     })
-    .await;
+    .await?;
+    let advanced = wait_until(&core, |core| {
+        core.state
+            .current_song
+            .as_ref()
+            .is_some_and(|current| current.id == song("b").id)
+    })
+    .await?;
     assert!(advanced, "Skip should advance to the next queue occurrence");
     drop(runtime);
     Ok(())
@@ -146,16 +140,14 @@ async fn unplayable_rewrite_opens_fallback() -> color_eyre::Result<()> {
         /*direct*/ true,
     )?;
     let target = song("a");
-    play(&core, &target);
-    let rescued = wait_until(|| {
-        core.with_state(|state| {
-            state
-                .direct_media
-                .as_ref()
-                .is_some_and(|media| media.locator().local_path() == Some(replacement.as_path()))
-        })
+    play(&core, &target).await?;
+    let rescued = wait_until(&core, move |core| {
+        core.state
+            .direct_media
+            .as_ref()
+            .is_some_and(|media| media.locator().local_path() == Some(replacement.as_path()))
     })
-    .await;
+    .await?;
     assert!(
         rescued,
         "unplayable hook rewrite should rescue the current attempt"
@@ -170,27 +162,20 @@ async fn prefetch_continue_arms_opened_media() -> color_eyre::Result<()> {
     let (core, runtime) =
         core_with_script(r#"mineral.hook("before_stream", function(ctx) return nil end)"#)?;
     let next = song("b");
-    let slot = crate::playback_instance::PlaybackSlot::new(next.id.clone());
-    core.with_state(|state| {
-        state.queue = entries([song("a"), next.clone()]);
-        state.cursor = mineral_protocol::PlayCursor::InQueue(0);
-        state.current_song = Some(song("a"));
-        state.prefetch.replace_opening(slot.clone());
-    });
-    crate::playback::start_prefetch(&core, next.clone(), slot.clone());
-    let armed = wait_until(|| {
-        core.with_state(|state| {
-            let same_instance = state
+    let instance = prefetch_next(&core, song("a"), next.clone(), Vec::new()).await?;
+    let armed = wait_until(&core, move |core| {
+        let state = &mut core.state;
+        let same_instance = state
+            .prefetch
+            .slot()
+            .is_some_and(|active| active.instance_id == instance);
+        same_instance
+            && state
                 .prefetch
-                .slot()
-                .is_some_and(|active| active.instance_id == slot.instance_id);
-            same_instance
-                && state.prefetch.queued_mut().is_some_and(|queued| {
-                    queued.song.id == next.id && queued.direct_media.is_some()
-                })
-        })
+                .queued_mut()
+                .is_some_and(|queued| queued.song.id == next.id && queued.direct_media.is_some())
     })
-    .await;
+    .await?;
     assert!(
         armed,
         "prefetch should arm the opened media under the same instance id"
@@ -211,25 +196,19 @@ async fn prefetch_skip_vetoes_predicted_occurrence() -> color_eyre::Result<()> {
             end)
             "#,
     )?;
-    let next = song("b");
-    let slot = crate::playback_instance::PlaybackSlot::new(next.id.clone());
-    core.with_state(|state| {
-        state.queue = entries([song("a"), next.clone(), song("c")]);
-        state.cursor = mineral_protocol::PlayCursor::InQueue(0);
-        state.current_song = Some(song("a"));
-        state.prefetch.replace_opening(slot.clone());
-    });
-    crate::playback::start_prefetch(&core, next, slot);
-    let vetoed = wait_until(|| core.with_state(|state| state.prefetch_vetoed == vec![1])).await;
+    prefetch_next(&core, song("a"), song("b"), vec![song("c")]).await?;
+    let vetoed = wait_until(&core, |core| core.state.prefetch_vetoed == vec![1]).await?;
     assert!(
         vetoed,
         "prefetch Skip should record the predicted queue index"
     );
-    core.with_state(|state| {
+    core.request(|core| {
+        let state = &core.state;
         assert!(!state.prefetch.is_armed());
         assert!(state.prefetch.slot().is_none());
         assert_eq!(crate::queue::next_index(state), Some(2));
-    });
+    })
+    .await?;
     drop(runtime);
     Ok(())
 }
@@ -245,7 +224,7 @@ async fn before_stream_records_hook_fire() -> color_eyre::Result<()> {
         r#"mineral.hook("before_stream", function(ctx) end)"#,
         recorder,
     )?;
-    play(&core, &song("a"));
+    play(&core, &song("a")).await?;
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while store.status().await?.events < 2 {
         if std::time::Instant::now() > deadline {
@@ -284,15 +263,7 @@ async fn prefetch_rewrite_records_rewritten_then_armed() -> color_eyre::Result<(
         /*fail*/ false,
         /*direct*/ true,
     )?;
-    let next = song("b");
-    let slot = crate::playback_instance::PlaybackSlot::new(next.id.clone());
-    core.with_state(|state| {
-        state.queue = entries([song("a"), next.clone()]);
-        state.cursor = mineral_protocol::PlayCursor::InQueue(0);
-        state.current_song = Some(song("a"));
-        state.prefetch.replace_opening(slot.clone());
-    });
-    crate::playback::start_prefetch(&core, next, slot);
+    prefetch_next(&core, song("a"), song("b"), Vec::new()).await?;
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while store.status().await?.events < 4 {
         if std::time::Instant::now() > deadline {

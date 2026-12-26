@@ -8,7 +8,7 @@ use mineral_protocol::ClientInfo;
 
 use crate::client::ClientHandle;
 use crate::config::ConfigHost;
-use crate::player::PlayerCore;
+use crate::player::PlayerHandle;
 
 /// 接入任务共享 ID 分配器，连接任务与心跳共享在线计数。
 pub(crate) struct ConnectionCounters {
@@ -31,7 +31,7 @@ impl ConnectionCounters {
     /// 将新连接计入在线数，返回随连接任务持有的生命周期对象。
     pub(super) fn connect(
         self: &Arc<Self>,
-        player: &PlayerCore,
+        player: &PlayerHandle,
         config: &Arc<ConfigHost>,
     ) -> ConnectionLifetime {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);

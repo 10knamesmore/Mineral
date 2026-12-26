@@ -88,7 +88,10 @@ impl DownloadManager {
         let state = ManagerState::new(quality, max_concurrent);
         let (snapshots_tx, snapshots) = watch::channel(state.snapshot());
         let (commands, commands_rx) = mpsc::unbounded_channel();
-        tokio::spawn(run_downloads(runtime, state, commands_rx, snapshots_tx));
+        runtime.reads.spawner().clone().spawn(
+            "server.download.manager",
+            run_downloads(runtime, state, commands_rx, snapshots_tx),
+        );
         Self {
             commands,
             snapshots,

@@ -68,7 +68,8 @@ impl Library {
         let library = self.clone();
         let channel = Arc::clone(channel);
         let generation = generation.clone();
-        tokio::spawn(async move {
+        let spawner = self.reads().spawner();
+        spawner.spawn("server.library.playlists", async move {
             let _rebuild = if channel.source() == SourceKind::MINERAL {
                 Some(library.inner.aggregate_rebuild.lock().await)
             } else {
@@ -111,7 +112,8 @@ impl Library {
             let library = self.clone();
             let channel = Arc::clone(channel);
             let generation = generation.clone();
-            tokio::spawn(async move {
+            let spawner = self.reads().spawner();
+            spawner.spawn("server.library.albums", async move {
                 let source = channel.source();
                 let read = library.reads().run(
                     source,

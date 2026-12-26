@@ -9,7 +9,7 @@ use mineral_protocol::{Event, FinishReason, LibraryEvent, PropName, PropValue, T
 use mineral_script::ScriptSender;
 use tokio::sync::broadcast;
 
-use crate::player::PlayerCore;
+use crate::player::{PlayerCore, PlayerHandle};
 
 /// Failure of a script command issued through the server.
 #[derive(Debug, thiserror::Error)]
@@ -138,21 +138,23 @@ impl Notifier {
 impl PlayerCore {
     /// 停止播放并通知(`Stop` 是 best-effort:当前曲存在才发,不保证与
     /// audio 实际停止严格同步)。client 的 `stop` 与 MPRIS 的 Stop 都走这里。
-    pub(crate) fn stop_playback(&self) {
-        let mut st = self.inner.state.lock();
-        let position = self.inner.audio.snapshot().position_ms;
-        self.stop_audio(&mut st);
+    pub(crate) fn stop_playback(&mut self) {
+        let st = &mut self.state;
+        let position = self.handle.audio_snapshot().position_ms;
+        self.handle.stop_audio(st);
         if let Some(song) = &st.current_song {
-            self.inner.notify.track_finished(song, FinishReason::Stop);
+            self.handle
+                .notify()
+                .track_finished(song, FinishReason::Stop);
             // 立即结算被停的在播行，防止下次起播覆盖它。
-            let listen = i64::try_from(position).unwrap_or(i64::MAX);
-            self.inner
-                .stats
-                .play_ended(mineral_stats::FinishReason::Stop, listen);
+            self.handle
+                .record_play_end(mineral_stats::FinishReason::Stop, position);
             st.bump_current();
         }
     }
+}
 
+impl PlayerHandle {
     /// 事件通知出口(crate 内部:gapless 推进 / 下载 worker 用)。
     pub(crate) fn notify(&self) -> &Notifier {
         &self.inner.notify

@@ -30,7 +30,7 @@ use super::fixtures::{
 use crate::config::DaemonConfig;
 use crate::media_cache::MediaCache;
 use crate::persistence::ServerStore;
-use crate::player::PlayerCore;
+use crate::player::PlayerHandle;
 use crate::{ScriptParts, StatsRecorder, params_from_config};
 
 fn drain_library_events(rx: &mut broadcast::Receiver<Event>) -> Vec<LibraryEvent> {
@@ -101,7 +101,7 @@ fn core_with_curate(
     per_source: &[(&str, &str)],
     merged: Option<&str>,
     playlists: Vec<Playlist>,
-) -> color_eyre::Result<(PlayerCore, ScriptRuntime)> {
+) -> color_eyre::Result<(PlayerHandle, ScriptRuntime)> {
     let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
     let (push_tx, _push_rx) = mpsc::unbounded_channel();
     let host = ScriptHost::new(cmd_tx, push_tx);

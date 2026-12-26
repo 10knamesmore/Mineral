@@ -8,6 +8,7 @@ use mineral_test::song;
 use pretty_assertions::assert_eq;
 
 use super::fixtures::{core_with_persist, test_core};
+use crate::player::PlayerCore;
 use crate::queue::entries;
 
 /// volume_pct(u8 0..=100)→ f64 0.0..=1.0:80 → 0.8。
@@ -15,7 +16,9 @@ use crate::queue::entries;
 async fn snapshot_session_converts_volume() -> color_eyre::Result<()> {
     let core = test_core()?;
     core.audio().set_volume(80);
-    let snap = core.with_state(|st| core.snapshot_session(st));
+    let snap = core
+        .request(|core| core.handle.snapshot_session(&core.state))
+        .await?;
     assert!((snap.volume - 0.8).abs() < 1e-9, "80% 应映射到 0.8");
     Ok(())
 }
@@ -27,9 +30,12 @@ async fn save_then_load_roundtrips_queue_and_current() -> color_eyre::Result<()>
     let persist = ServerStore::open(&dir.path().join("t.db")).await?;
     let core = core_with_persist(persist)?;
 
-    core.cycle_play_mode(mineral_stats::Actor::User); // Sequential → Shuffle
-    let queue = vec![song("a"), song("b"), song("c")];
-    core.play_queue(queue, 0, mineral_stats::QueueContext::Unknown)?;
+    core.request(|core| {
+        core.cycle_play_mode(mineral_stats::Actor::User); // Sequential → Shuffle
+        let queue = vec![song("a"), song("b"), song("c")];
+        core.play_queue(queue, 0, mineral_stats::QueueContext::Unknown)
+    })
+    .await??;
     core.flush_session().await;
 
     let snap = core
@@ -52,7 +58,8 @@ async fn restore_play_mode_sets_flag_without_shuffle_side_effects() -> color_eyr
     let core = core_with_persist(persist.clone())?;
 
     // 模拟上一次会话:Shuffle 模式落盘。
-    core.cycle_play_mode(mineral_stats::Actor::User); // Sequential → Shuffle
+    core.request(|core| core.cycle_play_mode(mineral_stats::Actor::User))
+        .await?;
     core.flush_session().await;
 
     // 模拟下一次启动:新 core 读回会话,解析模式名并恢复。
@@ -63,15 +70,18 @@ async fn restore_play_mode_sets_flag_without_shuffle_side_effects() -> color_eyr
         .ok_or_else(|| color_eyre::eyre::eyre!("应读回会话"))?;
     let mode = PlayMode::from_name(&snap.play_mode)
         .ok_or_else(|| color_eyre::eyre::eyre!("落库模式名应可解析: {}", snap.play_mode))?;
-    fresh.restore_play_mode(mode);
-
-    let st = fresh.inner.state.lock();
-    assert_eq!(st.play_mode, PlayMode::Shuffle, "模式标志应恢复");
-    assert!(st.queue.is_empty(), "恢复不带队列");
-    assert!(
-        st.original_queue.is_none(),
-        "restore 不该触发 enter_shuffle 的洗牌/存原序边界"
-    );
+    fresh
+        .request(move |core| {
+            core.restore_play_mode(mode);
+            let st = &core.state;
+            assert_eq!(st.play_mode, PlayMode::Shuffle, "模式标志应恢复");
+            assert!(st.queue.is_empty(), "恢复不带队列");
+            assert!(
+                st.original_queue.is_none(),
+                "restore 不该触发 enter_shuffle 的洗牌/存原序边界"
+            );
+        })
+        .await?;
     Ok(())
 }
 
@@ -83,11 +93,14 @@ async fn periodic_save_skips_empty_state_preserving_last_session() -> color_eyre
     let persist = ServerStore::open(&dir.path().join("t.db")).await?;
     // 上次会话:真实队列同步落盘。
     let core = core_with_persist(persist.clone())?;
-    core.play_queue(
-        vec![song("a"), song("b")],
-        0,
-        mineral_stats::QueueContext::Unknown,
-    )?;
+    core.request(|core| {
+        core.play_queue(
+            vec![song("a"), song("b")],
+            0,
+            mineral_stats::QueueContext::Unknown,
+        )
+    })
+    .await??;
     core.flush_session().await;
 
     // 模拟新启动:空态 core,把节流窗口拨到已过期再触发周期检查。
@@ -95,7 +108,7 @@ async fn periodic_save_skips_empty_state_preserving_last_session() -> color_eyre
     if let Some(past) = std::time::Instant::now().checked_sub(Duration::from_secs(60)) {
         *fresh.inner.last_session_save.lock() = past;
     }
-    fresh.check_session_save();
+    fresh.request(PlayerCore::check_session_save).await?;
     fresh.flush_session().await;
 
     let snap = fresh
@@ -113,10 +126,13 @@ async fn batch_enqueue_saves_only_accepted_changes() -> color_eyre::Result<()> {
     let persist = ServerStore::open(&dir.path().join("t.db")).await?;
     let core = core_with_persist(persist)?;
 
-    assert!(core.queue_append(
-        vec![song("a"), song("b"), song("a")],
-        mineral_stats::QueueContext::Unknown,
-    ));
+    assert!(
+        core.request(|core| core.queue_append(
+            vec![song("a"), song("b"), song("a")],
+            mineral_stats::QueueContext::Unknown,
+        ))
+        .await?
+    );
     core.flush_session().await;
 
     let saved = core
@@ -125,24 +141,22 @@ async fn batch_enqueue_saves_only_accepted_changes() -> color_eyre::Result<()> {
         .ok_or_else(|| color_eyre::eyre::eyre!("入队后应保存会话"))?;
     assert_eq!(saved.queue, vec![song("a").id, song("b").id, song("a").id]);
 
-    core.with_state(|st| {
-        st.queue = entries((0..crate::queue::QUEUE_CAP - 1).map(|i| song(&i.to_string())));
-    });
-    for enqueue in [
-        crate::player::PlayerCore::queue_append,
-        crate::player::PlayerCore::queue_insert_next,
-    ] {
-        assert!(!enqueue(
-            &core,
-            vec![song("x"), song("y")],
-            mineral_stats::QueueContext::Manual
-        ));
-        assert!(!enqueue(
-            &core,
-            Vec::new(),
-            mineral_stats::QueueContext::Manual
-        ));
-    }
+    core.request(|core| {
+        core.state.queue = entries((0..crate::queue::QUEUE_CAP - 1).map(|i| song(&i.to_string())));
+        for enqueue in [PlayerCore::queue_append, PlayerCore::queue_insert_next] {
+            assert!(!enqueue(
+                core,
+                vec![song("x"), song("y")],
+                mineral_stats::QueueContext::Manual
+            ));
+            assert!(!enqueue(
+                core,
+                Vec::new(),
+                mineral_stats::QueueContext::Manual
+            ));
+        }
+    })
+    .await?;
     core.flush_session().await;
 
     let after = core

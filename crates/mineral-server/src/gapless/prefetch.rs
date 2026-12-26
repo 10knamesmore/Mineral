@@ -9,7 +9,7 @@ use mineral_protocol::PlaybackOrigin;
 use super::Queued;
 use crate::playback::start_prefetch;
 use crate::playback_instance::PlaybackSlot;
-use crate::player::PlayerCore;
+use crate::player::{PlayerCore, PlayerHandle};
 use crate::queue::next_in_queue;
 
 /// 记一次预取裁决(prefetches;系统域,无 actor)。装填 / 否决 / 改写 / 失败各站点调。
@@ -19,7 +19,7 @@ use crate::queue::next_in_queue;
 ///   - `source`: 预取来源(本地 / 远端 / 单曲循环)
 ///   - `resolution`: 裁决(装填 / 否决 / 改写 / 失败)
 pub(crate) fn record_prefetch(
-    player: &PlayerCore,
+    player: &PlayerHandle,
     song: SongId,
     source: mineral_stats::PrefetchSource,
     resolution: mineral_stats::PrefetchResolution,
@@ -75,8 +75,9 @@ fn prefetch_window_open(
 }
 
 /// Starts one independent provider/local prefetch attempt inside the gapless window.
-pub(crate) fn check_prefetch(player: &PlayerCore) {
-    let mut st = player.inner.state.lock();
+pub(crate) fn check_prefetch(core: &mut PlayerCore) {
+    let player = &core.handle;
+    let st = &mut core.state;
     if st.current_slot.is_none() || st.prefetch.slot().is_some() {
         return;
     }
@@ -90,20 +91,19 @@ pub(crate) fn check_prefetch(player: &PlayerCore) {
     ) {
         return;
     }
-    let Some(next) = next_in_queue(&st) else {
+    let Some(next) = next_in_queue(st) else {
         return;
     };
     let song = next.song.clone();
     let slot = PlaybackSlot::new(song.id.clone());
     st.prefetch.replace_opening(slot.clone());
-    drop(st);
     start_prefetch(player, song, slot);
 }
 
 /// Arms already-opened next media and records its promotion facts.
 ///
 /// # Params:
-///   - `player`: Playback owner.
+///   - `core`: Playback owner.
 ///   - `song`: Prefetched song snapshot.
 ///   - `slot`: Still-active prefetch ownership slot.
 ///   - `opened`: Already-opened decoder input.
@@ -113,41 +113,35 @@ pub(crate) fn check_prefetch(player: &PlayerCore) {
 /// # Return:
 ///   Whether the slot committed opened media to audio.
 pub(crate) fn arm_opened(
-    player: &PlayerCore,
+    core: &mut PlayerCore,
     song: Song,
     slot: &PlaybackSlot,
     opened: OpenedMedia,
     direct: Option<DirectMedia>,
     origin: PlaybackOrigin,
 ) -> bool {
+    let Some(active) = core.state.prefetch.take_opening(slot.instance_id, &song.id) else {
+        return false;
+    };
     let info = opened.info().clone();
     let source = prefetch_source(
         direct
             .as_ref()
             .and_then(|media| media.locator().local_path()),
     );
-    let armed = player.with_state(|st| {
-        let Some(active) = st.prefetch.take_opening(slot.instance_id, &song.id) else {
-            return false;
-        };
-        player.audio().append_next(opened);
-        st.prefetch.arm(
-            active,
-            Queued {
-                song: song.clone(),
-                media_info: info.clone(),
-                direct_media: direct,
-                origin,
-            },
-        );
-        true
-    });
-    if !armed {
-        return false;
-    }
+    core.handle.audio().append_next(opened);
+    core.state.prefetch.arm(
+        active,
+        Queued {
+            song,
+            media_info: info,
+            direct_media: direct,
+            origin,
+        },
+    );
     record_prefetch(
-        player,
-        song.id,
+        &core.handle,
+        slot.song_id.clone(),
         source,
         mineral_stats::PrefetchResolution::Armed,
     );

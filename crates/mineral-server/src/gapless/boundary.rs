@@ -11,8 +11,9 @@ use crate::queue::advance_next;
 
 /// gapless 边界推进:曲终(`track_finished_seq` 前进)→ 完播打点,
 /// 据是否真无缝(仍出声 + 有预排)采纳已预排曲([`adopt_queued`]),否则重新起播。
-pub(crate) fn check_advance(player: &PlayerCore) {
-    let mut st = player.inner.state.lock();
+pub(crate) fn check_advance(core: &mut PlayerCore) {
+    let player = &core.handle;
+    let st = &mut core.state;
     let snap = player.audio_snapshot();
     if snap.track_finished_seq <= player.last_seen_finished_seq() {
         return;
@@ -56,17 +57,16 @@ pub(crate) fn check_advance(player: &PlayerCore) {
     }
     match action {
         Advance::Adopt => {
-            adopt_queued(&mut st);
-            player.on_play_start(&st, PlayOrigin::AutoAdvance, Actor::System);
-            player.save_session(&mut st);
-            drop(st);
+            adopt_queued(st);
+            player.on_play_start(st, PlayOrigin::AutoAdvance, Actor::System);
+            player.save_session(st);
             // Promotion carries the instance envelope; only missing normal-song data reads db.
-            player.replay_current_envelope();
+            core.replay_current_envelope();
         }
         Advance::Fallback => {
             // 先按本轮 hook 的否决结果选曲，再清理预排。
-            if let Some(next) = advance_next(&mut st) {
-                player.start_song(&mut st, next, PlayOrigin::AutoAdvance, Actor::System);
+            if let Some(next) = advance_next(st) {
+                player.start_song(st, next, PlayOrigin::AutoAdvance, Actor::System);
             } else {
                 st.invalidate_prefetch();
                 player.audio().clear_next();

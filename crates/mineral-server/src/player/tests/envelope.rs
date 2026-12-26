@@ -8,13 +8,15 @@ use crate::persistence::ServerStore;
 use mineral_model::{AudioFormat, BitRate, Envelope, Song, SongId, SourceKind};
 use mineral_protocol::PlayerVersions;
 use mineral_test::song;
+use tokio::sync::oneshot::error::RecvError;
 
 use super::backends::RecordingChannel;
-use super::fixtures::{core_with_channels_music_dir, core_with_script_persist};
+use super::fixtures::{core_with_channels_music_dir, core_with_script_persist, play};
 use super::waiting::wait_until;
 use crate::media_cache::MediaCache;
-use crate::playback_instance::PlaybackSlot;
-use crate::player::PlayerCore;
+use crate::playback::start_prefetch;
+use crate::playback_instance::{PlaybackInstanceId, PlaybackSlot};
+use crate::player::PlayerHandle;
 use crate::queue::entries;
 
 /// 把一首真实 WAV 写入歌曲元数据派生的下载路径。
@@ -33,9 +35,11 @@ fn put_wav_download(root: &Path, s: &Song) -> color_eyre::Result<()> {
 
 /// 轮询 `sync` 直到当前曲段(`CurrentSync`)携带包络(或超时),返回 (当前曲 id, 包络)。
 /// `known = 0` 让 current 段恒出,包络就绪(adopt bump 版本)后即随段到达。
-async fn wait_envelope(core: &PlayerCore) -> color_eyre::Result<(SongId, Envelope)> {
+async fn wait_envelope(player: &PlayerHandle) -> color_eyre::Result<(SongId, Envelope)> {
     for _ in 0..200 {
-        if let Some(c) = core.sync(PlayerVersions::default()).current
+        if let Some(c) = player
+            .request(|core| core.sync(PlayerVersions::default()).current)
+            .await?
             && let (Some(song), Some(envelope)) = (c.current_song, c.current_envelope)
         {
             return Ok((song.id, envelope));
@@ -45,17 +49,23 @@ async fn wait_envelope(core: &PlayerCore) -> color_eyre::Result<(SongId, Envelop
     color_eyre::eyre::bail!("超时未等到当前曲段携带包络");
 }
 
-/// Starts explicit playback through the production song entry point.
-fn play(core: &PlayerCore, target: &Song) {
-    core.play_song(target);
-}
-
 /// Builds the expected envelope for a silent replacement using configured point count.
-fn silent_envelope(core: &PlayerCore) -> Envelope {
+fn silent_envelope(core: &PlayerHandle) -> Envelope {
     Envelope {
         points: vec![0; core.inner.envelope_params.point_count().get()],
         version: mineral_audio::ENVELOPE_VERSION,
     }
+}
+
+async fn current_instance(player: &PlayerHandle) -> Result<Option<PlaybackInstanceId>, RecvError> {
+    player
+        .request(|core| {
+            core.state
+                .current_slot
+                .as_ref()
+                .map(|slot| slot.instance_id)
+        })
+        .await
 }
 
 /// 播放命中本地下载导出 → 包络离线算出、落库、落进当前曲 slot 随 `CurrentSync` 送达。
@@ -73,7 +83,7 @@ async fn local_hit_computes_and_pushes_envelope() -> color_eyre::Result<()> {
         &root,
     )?;
 
-    core.play_song(&s);
+    play(&core, &s).await?;
     let (id, envelope) = wait_envelope(&core).await?;
     assert_eq!(id, s.id);
     assert_eq!(
@@ -120,7 +130,7 @@ async fn db_hit_pushes_cached_envelope_without_recompute() -> color_eyre::Result
         &root,
     )?;
 
-    core.play_song(&s);
+    play(&core, &s).await?;
     let (id, envelope) = wait_envelope(&core).await?;
     assert_eq!(id, s.id);
     assert_eq!(envelope, fingerprint, "db 命中应直推缓存数据,不重算");
@@ -155,16 +165,19 @@ async fn replacement_envelope_is_instance_only() -> color_eyre::Result<()> {
             replacement.display()
         );
         let (core, runtime) = core_with_script_persist(&script, persist.clone())?;
-        play(&core, &target);
+        play(&core, &target).await?;
         let (id, envelope) = wait_envelope(&core).await?;
         assert_eq!(id, target.id);
         assert_eq!(envelope, silent_envelope(&core));
-        assert!(core.with_state(|state| {
-            state
-                .media_info
-                .as_ref()
-                .is_some_and(|info| info.substituted)
-        }));
+        assert!(
+            core.request(|core| {
+                core.state
+                    .media_info
+                    .as_ref()
+                    .is_some_and(|info| info.substituted)
+            })
+            .await?
+        );
         assert_eq!(
             persist
                 .scope(target.source())
@@ -174,7 +187,8 @@ async fn replacement_envelope_is_instance_only() -> color_eyre::Result<()> {
         );
 
         let reconnect = core
-            .sync(PlayerVersions::default())
+            .request(|core| core.sync(PlayerVersions::default()))
+            .await?
             .current
             .ok_or_else(|| color_eyre::eyre::eyre!("missing reconnect current section"))?;
         assert_eq!(reconnect.current_song.map(|song| song.id), Some(target.id));
@@ -209,23 +223,23 @@ async fn reconnect_does_not_replay_original_envelope_for_replacement() -> color_
         replacement.display()
     );
     let (core, runtime) = core_with_script_persist(&script, persist.clone())?;
-    play(&core, &target);
+    play(&core, &target).await?;
     assert!(
-        wait_until(|| core.with_state(|state| {
-            state
+        wait_until(&core, |core| {
+            core.state
                 .media_info
                 .as_ref()
                 .is_some_and(|info| info.substituted)
-        }))
-        .await
+        })
+        .await?
     );
     assert!(
-        !wait_until(|| {
+        !wait_until(&core, |core| {
             core.sync(PlayerVersions::default())
                 .current
                 .is_some_and(|current| current.current_envelope.is_some())
         })
-        .await
+        .await?
     );
     assert_eq!(
         persist
@@ -267,41 +281,49 @@ async fn same_song_restart_rejects_old_replacement_envelope() -> color_eyre::Res
         replacement.display()
     );
     let (core, runtime) = core_with_script_persist(&script, persist)?;
-    play(&core, &target);
+    play(&core, &target).await?;
     let (_, replacement_envelope) = wait_envelope(&core).await?;
     assert_eq!(replacement_envelope, silent_envelope(&core));
-    let old_slot = core
-        .with_state(|state| state.current_slot.clone())
+    let old_instance = current_instance(&core)
+        .await?
         .ok_or_else(|| color_eyre::eyre::eyre!("missing replacement slot"))?;
 
-    play(&core, &target);
+    let restarted = target.clone();
+    let stale = replacement_envelope.clone();
     let current = core
-        .sync(PlayerVersions::default())
-        .current
+        .request(move |core| {
+            core.play_song(&restarted);
+            let current = core.sync(PlayerVersions::default()).current;
+            // The completion callback uses this adoption boundary after async decoding.
+            assert!(
+                !core
+                    .state
+                    .adopt_envelope(old_instance, &restarted.id, stale)
+            );
+            current
+        })
+        .await?
         .ok_or_else(|| color_eyre::eyre::eyre!("missing restarted current section"))?;
     assert_ne!(current.current_envelope, Some(replacement_envelope.clone()));
-    // The completion callback uses this adoption boundary after async decoding.
-    assert!(!core.with_state(|state| {
-        state.adopt_envelope(
-            old_slot.instance_id,
-            &target.id,
-            replacement_envelope.clone(),
-        )
-    }));
     assert!(
-        wait_until(|| core.with_state(|state| {
-            state
+        wait_until(&core, |core| {
+            core.state
                 .media_info
                 .as_ref()
                 .is_some_and(|info| !info.substituted)
-        }))
-        .await
+        })
+        .await?
     );
-    core.replay_current_envelope();
+    core.request(|core| core.replay_current_envelope()).await?;
     assert_eq!(wait_envelope(&core).await?.1, fingerprint);
-    assert!(!core.with_state(|state| {
-        state.adopt_envelope(old_slot.instance_id, &target.id, replacement_envelope)
-    }));
+    assert!(
+        !core
+            .request(move |core| {
+                core.state
+                    .adopt_envelope(old_instance, &target.id, replacement_envelope)
+            })
+            .await?
+    );
     assert_eq!(wait_envelope(&core).await?.1, fingerprint);
     drop(runtime);
     Ok(())
@@ -334,49 +356,56 @@ async fn prefetched_replacement_envelope_follows_gapless_instance() -> color_eyr
         replacement.display()
     );
     let (core, runtime) = core_with_script_persist(&script, persist.clone())?;
-    play(&core, &target);
-    assert!(wait_until(|| core.with_state(|state| state.media_info.is_some())).await);
-    core.replay_current_envelope();
+    play(&core, &target).await?;
+    assert!(wait_until(&core, |core| core.state.media_info.is_some()).await?);
+    core.request(|core| core.replay_current_envelope()).await?;
     assert_eq!(wait_envelope(&core).await?.1, fingerprint);
-    let old_slot = core
-        .with_state(|state| state.current_slot.clone())
+    let old_instance = current_instance(&core)
+        .await?
         .ok_or_else(|| color_eyre::eyre::eyre!("missing original slot"))?;
-    let next_slot = PlaybackSlot::new(target.id.clone());
-    core.with_state(|state| {
-        state.queue = entries([target.clone(), target.clone()]);
-        state.cursor = mineral_protocol::PlayCursor::InQueue(0);
-        state.prefetch.replace_opening(next_slot.clone());
-    });
-    crate::playback::start_prefetch(&core, target.clone(), next_slot.clone());
+    let next = target.clone();
+    let next_instance = core
+        .request(move |core| {
+            let next_slot = PlaybackSlot::new(next.id.clone());
+            let instance = next_slot.instance_id;
+            let state = &mut core.state;
+            state.queue = entries([next.clone(), next.clone()]);
+            state.cursor = mineral_protocol::PlayCursor::InQueue(0);
+            state.prefetch.replace_opening(next_slot.clone());
+            start_prefetch(&core.handle, next, next_slot);
+            instance
+        })
+        .await?;
     assert!(
-        wait_until(|| core.with_state(|state| {
+        wait_until(&core, |core| {
+            let state = &core.state;
             state.prefetch.is_armed()
                 && state
                     .prefetch
                     .slot()
                     .is_some_and(|slot| slot.envelope.is_some())
-        }))
-        .await
+        })
+        .await?
     );
     assert_eq!(wait_envelope(&core).await?.1, fingerprint);
 
     assert_eq!(
-        core.with_state(crate::gapless::adopt_queued),
+        core.request(|core| crate::gapless::adopt_queued(&mut core.state))
+            .await?,
         Some(target.id.clone())
     );
-    assert_eq!(
-        core.with_state(|state| state.current_slot.as_ref().map(|slot| slot.instance_id)),
-        Some(next_slot.instance_id)
-    );
+    assert_eq!(current_instance(&core).await?, Some(next_instance));
     let envelope = silent_envelope(&core);
     assert_eq!(wait_envelope(&core).await?.1, envelope);
     // A computation finishing after promotion still owns the same slot.
-    assert!(core.with_state(|state| {
-        state.adopt_envelope(next_slot.instance_id, &target.id, envelope.clone())
-    }));
-    assert!(!core.with_state(|state| {
-        state.adopt_envelope(old_slot.instance_id, &target.id, fingerprint.clone())
-    }));
+    let id = target.id.clone();
+    let current = envelope.clone();
+    let stale = fingerprint.clone();
+    core.request(move |core| {
+        assert!(core.state.adopt_envelope(next_instance, &id, current));
+        assert!(!core.state.adopt_envelope(old_instance, &id, stale));
+    })
+    .await?;
     assert_eq!(wait_envelope(&core).await?.1, envelope);
     assert_eq!(
         persist

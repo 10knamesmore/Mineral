@@ -11,15 +11,17 @@ use mineral_test::song;
 use pretty_assertions::assert_eq;
 
 use super::backends::RecordingChannel;
-use super::fixtures::{config_and_downloads, core_with_events, core_with_events_stats, test_core};
+use super::fixtures::{
+    config_and_downloads, core_with_events, core_with_events_stats, play, test_core,
+};
 use crate::client::ClientHandle;
 use crate::media_cache::MediaCache;
-use crate::player::PlayerCore;
+use crate::player::PlayerHandle;
 use crate::queue::songs;
 
 /// 造一个带 event hub 接收端的 core(配置宿主 / 属性下发断言用)。
 fn core_with_hub() -> color_eyre::Result<(
-    PlayerCore,
+    PlayerHandle,
     tokio::sync::broadcast::Receiver<mineral_protocol::Event>,
 )> {
     let (events_tx, events_rx) = tokio::sync::broadcast::channel(/*capacity*/ 16);
@@ -210,7 +212,7 @@ async fn terminal_prop_follows_report_and_clear() -> color_eyre::Result<()> {
             focused: true,
         },
     );
-    core.check_props();
+    core.request(|core| core.check_props()).await?;
     let terminal_of = |rx: &mut tokio::sync::broadcast::Receiver<Event>| {
         // check_props 首轮全量产出,滤出 terminal 一项。
         let mut found = None;
@@ -239,11 +241,11 @@ async fn terminal_prop_follows_report_and_clear() -> color_eyre::Result<()> {
         ]))
     );
     // 值不变:下一 tick 不再下发。
-    core.check_props();
+    core.request(|core| core.check_props()).await?;
     assert_eq!(terminal_of(&mut events_rx), None, "同值不得重复下发");
     // 断开清除:回 None。
     core.clear_terminal_state(/*conn*/ 0);
-    core.check_props();
+    core.request(|core| core.check_props()).await?;
     assert_eq!(
         terminal_of(&mut events_rx),
         Some(mineral_protocol::PropValue::None),
@@ -329,106 +331,108 @@ fn terminal_states_last_wins_and_fallback() {
 /// 整组插播与追加保序、不去重、不改当前曲；每组只发布一次，shuffle 原序同步。
 #[tokio::test]
 async fn queue_insert_next_and_append_keep_current() -> color_eyre::Result<()> {
-    let core = test_core()?;
-    core.play_queue(
-        vec![song("a"), song("b")],
-        0,
-        mineral_stats::QueueContext::Unknown,
-    )?;
-    let version = core.with_state(|st| {
-        st.prefetch_vetoed = vec![1];
-        st.queue_version
-    });
-    assert!(core.queue_insert_next(
-        vec![song("c"), song("c2"), song("c")],
-        mineral_stats::QueueContext::Manual,
-    ));
-    core.with_state(|st| {
-        assert_eq!(st.queue_version, version.next());
-        assert!(st.prefetch_vetoed.is_empty());
-    });
-    assert!(core.queue_append(
-        vec![song("d"), song("d2"), song("d")],
-        mineral_stats::QueueContext::Manual,
-    ));
-    core.with_state(|st| {
-        assert_eq!(
-            st.queue_songs(),
-            vec![
-                song("a"),
-                song("c"),
-                song("c2"),
-                song("c"),
-                song("b"),
-                song("d"),
-                song("d2"),
-                song("d")
-            ]
-        );
-        assert_eq!(st.cursor, mineral_protocol::PlayCursor::InQueue(0));
-        assert_eq!(st.current_song, Some(song("a")));
-        assert_eq!(st.queue_version, version.next().next());
-        assert_eq!(st.queue_context, mineral_stats::QueueContext::Unknown);
-        for index in [1, 2, 3, 5, 6, 7] {
-            assert_eq!(
-                st.queue
-                    .get(index)
-                    .and_then(|entry| entry.take_context())
-                    .as_deref(),
-                Some(&mineral_stats::QueueContext::Manual)
-            );
-        }
-    });
-    core.set_play_mode(PlayMode::Shuffle, mineral_stats::Actor::User);
-    assert!(core.queue_insert_next(
-        vec![song("e"), song("e2"), song("e")],
-        mineral_stats::QueueContext::Manual,
-    ));
-    assert!(core.queue_append(
-        vec![song("f"), song("f2"), song("f")],
-        mineral_stats::QueueContext::Manual,
-    ));
-    core.with_state(|st| {
-        assert_eq!(
-            st.queue_songs().get(1..4),
-            Some([song("e"), song("e2"), song("e")].as_slice())
-        );
-        assert_eq!(
-            st.queue_songs().get(st.queue.len() - 3..),
-            Some([song("f"), song("f2"), song("f")].as_slice())
-        );
-        assert_eq!(st.cursor, mineral_protocol::PlayCursor::InQueue(0));
-        assert_eq!(st.current_song, Some(song("a")));
-        assert_eq!(
-            st.original_queue.as_deref().map(songs),
-            Some(vec![
-                song("a"),
-                song("e"),
-                song("e2"),
-                song("e"),
-                song("c"),
-                song("c2"),
-                song("c"),
-                song("b"),
-                song("d"),
-                song("d2"),
-                song("d"),
-                song("f"),
-                song("f2"),
-                song("f")
-            ])
-        );
-    });
-    core.set_play_mode(PlayMode::Sequential, mineral_stats::Actor::User);
-    core.with_state(|st| {
-        assert_eq!(
-            st.queue_songs().get(1..4),
-            Some([song("e"), song("e2"), song("e")].as_slice())
-        );
-        assert_eq!(st.cursor, mineral_protocol::PlayCursor::InQueue(0));
-        assert_eq!(st.current_song, Some(song("a")));
-    });
-    Ok(())
+    test_core()?
+        .request(|core| {
+            core.play_queue(
+                vec![song("a"), song("b")],
+                0,
+                mineral_stats::QueueContext::Unknown,
+            )?;
+            core.state.prefetch_vetoed = vec![1];
+            let version = core.state.queue_version;
+            assert!(core.queue_insert_next(
+                vec![song("c"), song("c2"), song("c")],
+                mineral_stats::QueueContext::Manual,
+            ));
+            assert_eq!(core.state.queue_version, version.next());
+            assert!(core.state.prefetch_vetoed.is_empty());
+            assert!(core.queue_append(
+                vec![song("d"), song("d2"), song("d")],
+                mineral_stats::QueueContext::Manual,
+            ));
+            {
+                let st = &core.state;
+                assert_eq!(
+                    st.queue_songs(),
+                    vec![
+                        song("a"),
+                        song("c"),
+                        song("c2"),
+                        song("c"),
+                        song("b"),
+                        song("d"),
+                        song("d2"),
+                        song("d")
+                    ]
+                );
+                assert_eq!(st.cursor, mineral_protocol::PlayCursor::InQueue(0));
+                assert_eq!(st.current_song, Some(song("a")));
+                assert_eq!(st.queue_version, version.next().next());
+                assert_eq!(st.queue_context, mineral_stats::QueueContext::Unknown);
+                for index in [1, 2, 3, 5, 6, 7] {
+                    assert_eq!(
+                        st.queue
+                            .get(index)
+                            .and_then(|entry| entry.take_context())
+                            .as_deref(),
+                        Some(&mineral_stats::QueueContext::Manual)
+                    );
+                }
+            }
+            core.set_play_mode(PlayMode::Shuffle, mineral_stats::Actor::User);
+            assert!(core.queue_insert_next(
+                vec![song("e"), song("e2"), song("e")],
+                mineral_stats::QueueContext::Manual,
+            ));
+            assert!(core.queue_append(
+                vec![song("f"), song("f2"), song("f")],
+                mineral_stats::QueueContext::Manual,
+            ));
+            {
+                let st = &core.state;
+                assert_eq!(
+                    st.queue_songs().get(1..4),
+                    Some([song("e"), song("e2"), song("e")].as_slice())
+                );
+                assert_eq!(
+                    st.queue_songs().get(st.queue.len() - 3..),
+                    Some([song("f"), song("f2"), song("f")].as_slice())
+                );
+                assert_eq!(st.cursor, mineral_protocol::PlayCursor::InQueue(0));
+                assert_eq!(st.current_song, Some(song("a")));
+                assert_eq!(
+                    st.original_queue.as_deref().map(songs),
+                    Some(vec![
+                        song("a"),
+                        song("e"),
+                        song("e2"),
+                        song("e"),
+                        song("c"),
+                        song("c2"),
+                        song("c"),
+                        song("b"),
+                        song("d"),
+                        song("d2"),
+                        song("d"),
+                        song("f"),
+                        song("f2"),
+                        song("f")
+                    ])
+                );
+            }
+            core.set_play_mode(PlayMode::Sequential, mineral_stats::Actor::User);
+            {
+                let st = &core.state;
+                assert_eq!(
+                    st.queue_songs().get(1..4),
+                    Some([song("e"), song("e2"), song("e")].as_slice())
+                );
+                assert_eq!(st.cursor, mineral_protocol::PlayCursor::InQueue(0));
+                assert_eq!(st.current_song, Some(song("a")));
+            }
+            Ok(())
+        })
+        .await?
 }
 
 /// `stats.level` 热更会立即重配 recorder:覆盖为 off 时 A 不采集,
@@ -459,7 +463,7 @@ async fn config_reapply_hot_swaps_stats_level() -> color_eyre::Result<()> {
     )]);
     assert!(!service_update(&mut events_rx)?.play_counts.enabled);
     let gated = song("gated");
-    core.play_song(&gated);
+    play(&core, &gated).await?;
     core.record_play_end(StatsFinishReason::Eof, 30_000);
     // 撤覆盖 → 回 base(full)→ 播 B 记。
     config.apply_config_overrides(vec![override_op("stats.level", None)]);
@@ -468,7 +472,7 @@ async fn config_reapply_hot_swaps_stats_level() -> color_eyre::Result<()> {
         matches!(enabled, mineral_protocol::Event::ServiceInfoChanged { info } if info.play_counts.enabled)
     );
     let kept = song("kept");
-    core.play_song(&kept);
+    play(&core, &kept).await?;
     core.record_play_end(StatsFinishReason::Eof, 60_000);
     // poll 到 B 落库(带超时)。
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);

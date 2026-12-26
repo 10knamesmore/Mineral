@@ -97,23 +97,26 @@ async fn service_names_dispatch_stably_across_reload_and_disappear_on_detach()
             info: config.service_info()
         }
     );
-    assert!(core.queue_append(
-        vec![song("a"), song("b")],
-        mineral_stats::QueueContext::Unknown,
-    ));
+    assert!(
+        core.request(|core| core.queue_append(
+            vec![song("a"), song("b")],
+            mineral_stats::QueueContext::Unknown,
+        ))
+        .await?
+    );
     assert_eq!(
         client
             .queue_edit_async(QueueOp::ApplyTransform {
                 name: "keep second".to_owned(),
                 selected: None
             })
-            .await,
+            .await?,
         QueueEditOutcome::Applied {
-            queue_version: core.with_state(|state| state.queue_version),
+            queue_version: core.request(|core| core.state.queue_version).await?,
         }
     );
     assert_eq!(
-        core.with_state(|state| state.queue_songs()),
+        core.request(|core| core.state.queue_songs()).await?,
         vec![song("b")]
     );
 
