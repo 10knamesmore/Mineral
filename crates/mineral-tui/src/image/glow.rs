@@ -1,4 +1,7 @@
-//! 主封面的局部边缘光。封面只采样一次，动画只改变外圈各格的混色权重。
+//! 主封面的局部边缘光。动画改变各格的混色权重和取色坐标，复用封面的采样色。
+
+use std::f32::consts::TAU;
+use std::time::{Duration, Instant};
 
 use image::imageops::{sample_bilinear, thumbnail};
 use image::{DynamicImage, GenericImageView, Rgba, RgbaImage};
@@ -12,6 +15,7 @@ use super::geometry::fitted_area;
 use crate::config::CoverGlowPageConfig;
 use crate::render::anim::{Transition, lerp_u16, ticks16_from_ms};
 use crate::render::color::{lerp_byte, lerp_color};
+use crate::render::memo::Dependencies;
 use crate::render::theme::permille_of;
 
 #[derive(Clone, PartialEq)]
@@ -82,6 +86,13 @@ pub(crate) struct GlowFade {
 }
 
 impl GlowFade {
+    pub(super) fn dependencies(&self, images: &ImageEngine, inputs: &mut Dependencies<'_>) {
+        inputs.observe(&self.progress());
+        if self.visible.is_some() {
+            inputs.observe(&images.glow_drift.as_ref().map(|drift| drift.phase));
+        }
+    }
+
     pub(crate) fn progress(&self) -> Option<u16> {
         self.fade.as_ref().map(|fade| fade.anim.raw())
     }
@@ -167,27 +178,66 @@ impl GlowFade {
     }
 }
 
+pub(super) struct GlowDrift {
+    updated: Instant,
+
+    phase: f32,
+
+    strength: f32,
+
+    shift: f32,
+}
+
+impl GlowDrift {
+    /// 两组斜向波分别改变局部亮度和扩散半径，角度波使对边的亮斑错开。
+    fn modulation(&self, u: f32, v: f32) -> (f32, f32, f32, f32) {
+        let t = self.phase;
+        let x = u.clamp(0.0, 1.0);
+        let y = v.clamp(0.0, 1.0);
+        let angle = (v - 0.5).atan2(u - 0.5);
+        let l = (5.2 * x + 2.6 * y + t).sin();
+        let r = (5.7 * y - 2.4 * x - 1.37 * t).cos();
+        let light = 0.65 * l + 0.52 * r + 0.25 * (2.0 * angle - 0.77 * t).sin();
+        let width = 0.6 * r + 0.38 * (t + 4.0 * x + 3.0 * y).cos();
+        let du = self.shift * (0.74 * t + 4.1 * y).sin();
+        let dv = self.shift * (t - 3.5 * x).cos();
+        (
+            (u + du).clamp(0.0, 1.0),
+            (v + dv).clamp(0.0, 1.0),
+            1.0 + self.strength * light,
+            1.0 + self.strength * 0.62 * width,
+        )
+    }
+}
+
 struct Glow<'a> {
     rect: Rect,
 
     edges: &'a EdgeColors,
 
     falloff: f32,
+
+    drift: Option<&'a GlowDrift>,
 }
 
 impl Glow<'_> {
     fn color_at(&self, pos: Position, cell: (u16, u16), intensity: f32, base: Color) -> Color {
         let axis = |coord, start, length, pixels| {
             let offset = f32::from(coord) + 0.5 - f32::from(start);
-            let fraction = (offset / f32::from(length)).clamp(0.0, 1.0);
+            let fraction = offset / f32::from(length);
             (
                 fraction,
-                (offset - fraction * f32::from(length)) * f32::from(pixels),
+                (offset - offset.clamp(0.0, f32::from(length))) * f32::from(pixels),
             )
         };
         let (u, dx) = axis(pos.x, self.rect.x, self.rect.width, cell.0);
         let (v, dy) = axis(pos.y, self.rect.y, self.rect.height, cell.1);
-        let weight = intensity * (-(dx * dx + dy * dy) * self.falloff).exp();
+        let (u, v, light, width) = match self.drift {
+            Some(drift) => drift.modulation(u, v),
+            None => (u.clamp(0.0, 1.0), v.clamp(0.0, 1.0), 1.0, 1.0),
+        };
+        let weight =
+            intensity * light * (-(dx * dx + dy * dy) * self.falloff / (width * width)).exp();
         if permille_of(weight) == 0 {
             return base;
         }
@@ -200,6 +250,34 @@ impl Glow<'_> {
 }
 
 impl ImageEngine {
+    /// 浮光按实际经过的时间推进。只有浮光变化时，限制终端背景的刷新频率。
+    pub(crate) fn advance_glow(&mut self, now: Instant) {
+        let glow = self.glow_config();
+        let drift = glow.drift();
+        let cycle = *drift.cycle_secs();
+        let strength = drift.strength_pct().clamp(0.0, 100.0) / 100.0;
+        if !glow.enabled() || !drift.enabled() || strength == 0.0 || cycle <= 0.0 {
+            self.glow_drift = None;
+            return;
+        }
+        let shift = drift.color_shift_pct().clamp(0.0, 30.0) / 100.0 * strength * 2.0;
+        let state = self.glow_drift.get_or_insert(GlowDrift {
+            updated: now,
+            phase: 0.46,
+            strength,
+            shift,
+        });
+        state.strength = strength;
+        state.shift = shift;
+        let elapsed = now.saturating_duration_since(state.updated);
+        if elapsed >= Duration::from_millis(32) {
+            // 频率倍率精确到百分位，经过 100 个主周期后所有波同时回到起点。
+            state.phase =
+                (state.phase + elapsed.as_secs_f32() * TAU / cycle).rem_euclid(100.0 * TAU);
+            state.updated = now;
+        }
+    }
+
     /// 图片准备、页面飞行端点和绘制共用同一个留边后的矩形。
     pub(super) fn main_cover_area(&self, slot: Rect, page: &CoverGlowPageConfig) -> Rect {
         let cfg = self.glow_config();
@@ -255,6 +333,7 @@ impl ImageEngine {
             rect: frame.rect,
             edges: &frame.edges,
             falloff: 1.0 / (radius * radius),
+            drift: self.glow_drift.as_ref(),
         };
         let cover_rect = glow
             .fade

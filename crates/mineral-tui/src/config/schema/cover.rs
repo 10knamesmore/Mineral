@@ -105,6 +105,9 @@ pub struct CoverGlowConfig {
     /// 全屏在播项
     fullscreen: CoverGlowPageConfig,
 
+    /// 曲库和全屏共用的浮光，暂停播放时仍缓慢流动
+    drift: CoverGlowDriftConfig,
+
     /// 全屏边缘光的音乐响应
     pulse: CoverGlowPulseConfig,
 
@@ -120,6 +123,22 @@ pub struct CoverGlowPageConfig {
 
     /// 换图时的光色渐变时长（毫秒），0 表示立即切换
     fade_ms: u32,
+}
+
+/// 封面周围的亮度、扩散范围和采样位置随时间变化。
+#[config_section]
+pub struct CoverGlowDriftConfig {
+    /// 是否启用浮光；关闭后仍可随音乐脉冲变化
+    enabled: bool,
+
+    /// 动幅（0–100%），同时控制明暗、扩散和色移
+    strength_pct: f32,
+
+    /// 主波周期（秒），值越大流动越慢
+    cycle_secs: f32,
+
+    /// 颜色采样偏移量（0–30%），0 表示固定取色位置
+    color_shift_pct: f32,
 }
 
 /// 与 ambient.pulse 共用音频包络，单独控制泛光响应。

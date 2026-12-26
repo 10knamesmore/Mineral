@@ -103,6 +103,9 @@ impl App {
         self.state.ui.frame_now = now;
         self.state.ui.frame_area = area;
         self.state.resources.images.begin_preparation();
+        if advance {
+            self.state.resources.images.advance_glow(now);
+        }
         if !self.state.ui.browse.fullscreen.at_max() {
             self.state.ui.cover.transition = None;
             self.state.ui.cover.displayed = CoverSlot::Empty;

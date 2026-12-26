@@ -9,6 +9,7 @@ use super::key::ImageIdentity;
 use super::motion::MotionRequest;
 use super::{BlendStyle, GlowFade, ImageContent, ImageEngine, ImageRenderPhase, InlineImage};
 use crate::render::anim::{Transition, ticks16_from_ms};
+use crate::render::memo::Dependencies;
 
 /// 浏览和全屏分别保留最后实际显示的封面。首次加载完成后从背景淡入。
 #[derive(Default)]
@@ -199,6 +200,10 @@ impl ReadyImages<'_> {
             .main_cover_area(slot, self.engine.glow_config().fullscreen())
     }
 
+    pub(crate) fn glow_dependencies(self, glow: &GlowFade, inputs: &mut Dependencies<'_>) {
+        glow.dependencies(self.engine, inputs);
+    }
+
     pub(crate) fn prepare_glow(
         self,
         glow: &mut GlowFade,
@@ -221,7 +226,7 @@ impl ReadyImages<'_> {
         self.engine.paint_glow(glow, slot, target, pulse, spread);
     }
 
-    /// 曲库选中项使用静态光，全屏在播封面传入当前响度千分比。
+    /// 曲库和全屏共享浮光，全屏在播封面叠加当前响度千分比。
     pub(crate) fn render_main_cover(
         self,
         content: ImageContent<'_>,

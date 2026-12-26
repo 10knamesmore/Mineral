@@ -34,9 +34,9 @@ pub use behavior::{BehaviorConfig, FilterPlayScope, TrackPosMemory};
 pub use copy::{CopyConfig, CopyContext, CopyTemplate};
 pub use cover::{
     CoverCacheConfig, CoverCellFit, CoverConfig, CoverDecodePixelsConfig, CoverEdgeConfig,
-    CoverEdgeMode, CoverGlowConfig, CoverGlowFlightConfig, CoverGlowPageConfig,
-    CoverGlowPulseConfig, CoverProtocolMode, CoverTransitionConfig, CoverTransitionStyle,
-    KmeansConfig, SlideConfig, ZoomConfig,
+    CoverEdgeMode, CoverGlowConfig, CoverGlowDriftConfig, CoverGlowFlightConfig,
+    CoverGlowPageConfig, CoverGlowPulseConfig, CoverProtocolMode, CoverTransitionConfig,
+    CoverTransitionStyle, KmeansConfig, SlideConfig, ZoomConfig,
 };
 pub use keys::{KeyBinding, KeysConfig};
 pub use layout::{FsSpectrumConfig, LayoutConfig, MenuAlign};

@@ -16,6 +16,7 @@ use tokio::sync::oneshot;
 
 use super::cache::{CoverCache, ImageCache};
 use super::edge::EdgeFilter;
+use super::glow::GlowDrift;
 use super::graphics::{GraphicsProtocol, TerminalGraphics, window_cell_pixels};
 use super::halfblock::HalfblockImage;
 #[cfg(test)]
@@ -86,6 +87,9 @@ pub struct ImageEngine {
 
     /// 同一帧只有一个主封面转场，临时图片不进入稳态 LRU。
     pub(super) motion: CoverMotion,
+
+    /// 选中项、全屏和飞行层共用同一时钟，切换封面不重置相位。
+    pub(super) glow_drift: Option<GlowDrift>,
 
     /// 由图片引擎独占的下载与终端成品编码 worker。
     workers: ImageWorkers,
@@ -189,6 +193,7 @@ impl ImageEngine {
             terminal_images: ImageCache::new(protocol_budget),
             graphics_placements: Vec::new(),
             motion: CoverMotion::default(),
+            glow_drift: None,
             workers: ImageWorkers { fetcher, encoder },
             encode_pending: FxHashSet::default(),
             encode_failures: FxHashMap::default(),

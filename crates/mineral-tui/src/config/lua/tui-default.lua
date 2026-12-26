@@ -214,6 +214,7 @@ return {
       under_cover = true,
       browse = { enabled = true, fade_ms = 250 },
       fullscreen = { enabled = true, fade_ms = 700 },
+      drift = { enabled = true, strength_pct = 45.0, cycle_secs = 12.0, color_shift_pct = 12.0 },
       pulse = { enabled = true, intensity = 0.2, sigma = 0.25 },
       flight = { enabled = true, spread = 1.0 },
     },
