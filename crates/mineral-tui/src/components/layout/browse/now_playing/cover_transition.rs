@@ -75,7 +75,8 @@ pub(super) fn draw(
             .paint_glow(&state.panel.glow, cover_area, frame.buffer_mut(), None, 1.0);
         let cover_area = state.images.browse_cover_area(cover_area);
         let square = state.images.square_area(cover_area);
-        if state.images.render_motion(square, frame.buffer_mut()) {
+        if state.images.is_kitty() {
+            state.images.render_motion(square, frame.buffer_mut());
             return;
         }
         let from = cover_cells(state, cover_area, from.as_ref());

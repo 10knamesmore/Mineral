@@ -6,7 +6,7 @@ use crate::components::layout::flight;
 use crate::components::layout::shared::compute::{compute, compute_fullscreen, compute_search};
 use crate::components::layout::shared::transform;
 use crate::components::lifecycle::{Component, ComponentView};
-use crate::image::{GlowFade, ImageContent, ImageNeeds, ImageRenderPhase};
+use crate::image::{CoverSlot, GlowFade, ImageContent, ImageNeeds, ImageRenderPhase};
 use crate::render::ambient::{self, AmbientField};
 use crate::runtime::state::{AppState, CoverTransition};
 use ratatui::layout::{Position, Rect};
@@ -58,6 +58,8 @@ pub(crate) struct FrameView<'a> {
     /// 全屏切歌封面的既定过渡。
     pub(super) cover_transition: Option<&'a CoverTransition>,
 
+    pub(super) fullscreen_cover: &'a CoverSlot,
+
     pub(super) cover_glow: &'a GlowFade,
 
     /// 待机唱片的既定旋转相位。
@@ -101,6 +103,10 @@ impl App {
         self.state.ui.frame_now = now;
         self.state.ui.frame_area = area;
         self.state.resources.images.begin_preparation();
+        if !self.state.ui.browse.fullscreen.at_max() {
+            self.state.ui.cover.transition = None;
+            self.state.ui.cover.displayed = CoverSlot::Empty;
+        }
         let layout = self.state.cfg.layout();
         let normal = compute(area, layout);
         let full = compute_fullscreen(area, layout);
@@ -324,6 +330,7 @@ impl App {
             images: state.resources.images.ready(),
             playing: state.models.playback.track.as_ref(),
             cover_transition: state.ui.cover.transition.as_ref(),
+            fullscreen_cover: &state.ui.cover.displayed,
             cover_glow: &state.ui.cover.glow,
             vinyl: &state.ui.vinyl,
             search_flight: (!state.ui.channel_search.active.settled())
@@ -394,16 +401,35 @@ fn prepare_fullscreen_cover(area: Rect, steady: Option<Rect>, state: &mut AppSta
         .track
         .as_ref()
         .and_then(|track| track.cover_url.as_ref());
-    let display = ImageContent::Display { url };
     if state.ui.browse.fullscreen.at_max() {
-        let transition = state.ui.cover.transition.as_ref();
-        let content = transition.map_or(display, |active| {
-            active.content(state.cfg.cover_transition())
-        });
-        state
-            .resources
-            .images
-            .prepare_display(content, area, ImageRenderPhase::Stable);
+        state.ui.cover.prepare(
+            url,
+            state.models.playback.advance,
+            area,
+            images,
+            &state.cfg,
+            advance,
+        );
+        if let Some(active) = &state.ui.cover.transition {
+            let content = active.content(state.cfg.cover_transition());
+            state
+                .resources
+                .images
+                .prepare_display(content, area, ImageRenderPhase::Stable);
+            if Some(&active.to_url) != url
+                && let Some(url) = url
+            {
+                state.resources.images.prepare(url, area);
+            }
+        } else {
+            let mut needs = ImageNeeds::new(images);
+            state
+                .ui
+                .cover
+                .displayed
+                .prepare(&mut needs, url, area, ImageRenderPhase::Stable);
+            state.resources.images.reconcile(needs.finish());
+        }
         let urls = state
             .queue_neighbor_indexes(*state.cfg.prefetch().prewarm_ahead())
             .into_iter()
@@ -420,10 +446,11 @@ fn prepare_fullscreen_cover(area: Rect, steady: Option<Rect>, state: &mut AppSta
             state.resources.images.prepare(&url, area);
         }
     } else {
-        state
-            .resources
-            .images
-            .prepare_display(display, area, ImageRenderPhase::Resizing);
+        state.resources.images.prepare_display(
+            ImageContent::Display { url },
+            area,
+            ImageRenderPhase::Resizing,
+        );
         if let (Some(url), Some(steady)) = (url, steady) {
             let mut images = ImageNeeds::new(state.resources.images.ready());
             if state.ui.browse.fullscreen.on() {

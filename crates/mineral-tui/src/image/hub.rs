@@ -78,7 +78,7 @@ pub struct ImageEngine {
 
     /// 终端图片成品缓存(字节预算 LRU;越 `cover.cache.protocol` 逐出最久未渲染)。
     /// 成品保留协议渲染状态与资源，render 命中后无需每帧重编；逐出的图片滚回时
-    /// 后台重编，其间使用 halfblock。
+    /// 后台重编，Kitty 等待成品就绪。
     pub terminal_images: ImageCache<PreparedImage>,
 
     /// 本次准备要求的行内图片 placement；输出提交时生成协议指令。
@@ -311,6 +311,18 @@ impl ImageEngine {
     /// 返回当前生效的终端图协议。
     pub(crate) fn graphics_protocol(&self) -> GraphicsProtocol {
         self.graphics.protocol()
+    }
+
+    pub(super) fn cover_failed(&self, url: &MediaUrl, key: Option<&TerminalImageKey>) -> bool {
+        self.decode_failures.contains(url)
+            || key.is_some_and(|key| {
+                self.encode_input(key).is_some_and(|input| {
+                    self.encode_failures.contains_key(&EncodeIdentity {
+                        key: key.clone(),
+                        input,
+                    })
+                })
+            })
     }
 
     /// 插入一条测试用终端图片成品。

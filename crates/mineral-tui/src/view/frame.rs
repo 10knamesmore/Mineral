@@ -364,7 +364,11 @@ pub(super) fn draw_fullscreen_cover(frame: &mut Frame<'_>, area: Rect, app: &Fra
         return;
     };
     let display = ImageContent::Display {
-        url: track.cover_url.as_ref(),
+        url: if app.fullscreen.at_max() {
+            app.fullscreen_cover.url()
+        } else {
+            track.cover_url.as_ref()
+        },
     };
     let (content, phase) = if app.fullscreen.at_max() {
         let content = app.cover_transition.map_or(display, |transition| {

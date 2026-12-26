@@ -1,8 +1,4 @@
-//! 根据图片内容和渲染阶段统一选择终端成品或 halfblock。
-//!
-//! 稳定区域可以复用缓存的终端成品；区域逐帧变化或离屏合成只使用纯 cell
-//! halfblock。准备入口协调解码与编码；绘制只读取就绪成品，未就绪时显示低清图片。
-//! 完整源图片未就绪时优先显示真实低清 preview；preview 也未就绪时保留调用方背景。
+//! 主封面按会话协议绘制。Kitty 只显示已就绪的图片，半块字符终端可使用低清预览。
 
 use std::sync::Arc;
 
@@ -38,9 +34,6 @@ pub(crate) enum BlendStyle {
     Slide {
         /// 两个画布之间保留的列数。
         gap: u16,
-
-        /// Kitty 成品就绪时允许逐列滑动。
-        high_resolution: bool,
     },
 
     /// 旧图放大退场，新图缩小落定。
@@ -55,7 +48,6 @@ impl From<&CoverTransitionConfig> for BlendStyle {
         match config.style() {
             CoverTransitionStyle::Slide => Self::Slide {
                 gap: *config.slide().gap(),
-                high_resolution: *config.slide().high_resolution(),
             },
             CoverTransitionStyle::Zoom => Self::Zoom {
                 scale: *config.zoom().scale(),
@@ -68,7 +60,7 @@ impl From<&CoverTransitionConfig> for BlendStyle {
 /// 一次图片渲染所需的内容。
 #[derive(Clone, Copy)]
 pub(crate) enum ImageContent<'a> {
-    /// 显示单张 URL 图片；完整图片未解码时显示 preview，preview 也未就绪时不绘制。
+    /// 显示单张 URL 图片。
     Display {
         /// 真实图片 URL。
         url: Option<&'a MediaUrl>,
@@ -121,10 +113,10 @@ pub(crate) enum ImageRenderPhase {
     /// 列表仍在滚动，可以显示已有成品但不提交新的昂贵编码任务。
     Scrolling,
 
-    /// 图片区域逐帧变化；大图使用 halfblock，行内缩略图复用可逐格搬运的 Kitty 成品。
+    /// 图片区域逐帧变化，由转场层准备移动中的 Kitty 图片。
     Resizing,
 
-    /// 渲染到离屏 cell buffer；大图使用 halfblock，行内缩略图复用纯 Unicode 占位字符。
+    /// 渲染到离屏 cell buffer，可搬运已就绪的 Kitty 占位字符。
     Offscreen,
 }
 
@@ -216,14 +208,7 @@ impl ImageEngine {
                 progress,
                 advance,
             } if phase == ImageRenderPhase::Stable
-                && self.graphics_protocol() == GraphicsProtocol::Kitty
-                && !matches!(
-                    style,
-                    BlendStyle::Slide {
-                        high_resolution: false,
-                        ..
-                    }
-                ) =>
+                && self.graphics_protocol() == GraphicsProtocol::Kitty =>
             {
                 // 稳态图按两端尺寸保活，移动中的窗口不进入缓存。
                 self.prepare_single(Some(from), area, phase);
@@ -258,7 +243,9 @@ impl ImageEngine {
             self.cache.observe_visible(url);
         }
         let target = square_subarea(area, self.cell_pixels());
-        if phase == ImageRenderPhase::Scrolling
+        let kitty = self.graphics_protocol() == GraphicsProtocol::Kitty;
+        if !kitty
+            && phase == ImageRenderPhase::Scrolling
             && let Some(url) = url
             && !target.is_empty()
         {
@@ -278,15 +265,17 @@ impl ImageEngine {
             self.demand_decode(url);
         }
         let Some((identity, image)) = self.resolve_display(url) else {
-            if let Some(url) = url {
+            if !kitty && let Some(url) = url {
                 self.preview_images.observe(&self.preview_key(url, target));
             }
             return;
         };
-        if matches!(
-            phase,
-            ImageRenderPhase::Resizing | ImageRenderPhase::Offscreen
-        ) {
+        if !kitty
+            && matches!(
+                phase,
+                ImageRenderPhase::Resizing | ImageRenderPhase::Offscreen
+            )
+        {
             return;
         }
         let Some(target) = self.fitted_image_area(target, &image) else {
@@ -322,7 +311,7 @@ impl ImageEngine {
         square_subarea(area, self.cell_pixels())
     }
 
-    /// 显示单图；完整图片未解码时优先显示 preview，否则保留现有背景。
+    /// Kitty 缺图时保留背景；半块字符终端优先复用预览。
     fn render_display(
         &self,
         url: Option<&MediaUrl>,
@@ -331,6 +320,12 @@ impl ImageEngine {
         phase: ImageRenderPhase,
     ) {
         let target = square_subarea(area, self.cell_pixels());
+        if self.graphics_protocol() == GraphicsProtocol::Kitty {
+            if let Some((image, rect)) = url.and_then(|url| self.kitty_cover(url, target)) {
+                image.render_inline(rect, buf);
+            }
+            return;
+        }
         let Some((identity, image)) = self.resolve_display(url) else {
             if let Some(url) = url {
                 let key = self.preview_key(url, target);
@@ -363,26 +358,8 @@ impl ImageEngine {
         );
     }
 
-    fn kitty_slide_gap(&self, style: BlendStyle, phase: ImageRenderPhase) -> Option<u16> {
-        match style {
-            BlendStyle::Slide {
-                gap,
-                high_resolution: true,
-            } if phase == ImageRenderPhase::Stable
-                && self.graphics_protocol() == GraphicsProtocol::Kitty =>
-            {
-                Some(gap)
-            }
-            _ => None,
-        }
-    }
-
-    fn kitty_cover(
-        &self,
-        url: &MediaUrl,
-        image: &DynamicImage,
-        viewport: Rect,
-    ) -> Option<(&KittyImage, Rect)> {
+    fn kitty_cover(&self, url: &MediaUrl, viewport: Rect) -> Option<(&KittyImage, Rect)> {
+        let image = self.cache.get(url)?;
         let area = self.fitted_image_area(viewport, image)?;
         let key = self.terminal_key(ImageIdentity::Url(url.clone()), area);
         let PreparedImage::Kitty(cover) = self.terminal_images.get(&key)? else {
@@ -408,23 +385,31 @@ impl ImageEngine {
         if self.render_motion(target, buf) {
             return;
         }
+        if self.graphics_protocol() == GraphicsProtocol::Kitty {
+            if self.edge_filter().is_none()
+                && phase == ImageRenderPhase::Stable
+                && let BlendStyle::Slide { gap } = content.style
+                && let Some((old, old_area)) = self.kitty_cover(content.from, target)
+                && let Some((new, new_area)) = self.kitty_cover(content.to, target)
+            {
+                let (outgoing, incoming) =
+                    slide_offsets(target.width, gap, content.progress, content.advance);
+                old.render_shifted(old_area, target, outgoing, buf);
+                new.render_shifted(new_area, target, incoming, buf);
+            } else if let Some((image, rect)) = self
+                .kitty_cover(content.from, target)
+                .or_else(|| self.kitty_cover(content.to, target))
+            {
+                image.render_inline(rect, buf);
+            }
+            return;
+        }
         let (Some(from_image), Some(to_image)) =
             (self.cache.get(content.from), self.cache.get(content.to))
         else {
             self.render_display(Some(content.to), area, buf, phase);
             return;
         };
-        if self.edge_filter().is_none()
-            && let Some(gap) = self.kitty_slide_gap(content.style, phase)
-            && let Some((old, old_area)) = self.kitty_cover(content.from, from_image, target)
-            && let Some((new, new_area)) = self.kitty_cover(content.to, to_image, target)
-        {
-            let (outgoing, incoming) =
-                slide_offsets(target.width, gap, content.progress, content.advance);
-            old.render_shifted(old_area, target, outgoing, buf);
-            new.render_shifted(new_area, target, incoming, buf);
-            return;
-        }
         let composite = compose_transition(BlendFrame {
             from: from_image,
             to: to_image,
@@ -541,7 +526,7 @@ struct BlendFrame<'a> {
     advance: Option<AdvanceKind>,
 }
 
-/// 两张图共享同一段行程；编码完成时从 halfblock 切到 Kitty 也保持列位置。
+/// 两种终端协议使用相同的列位移和间隔。
 pub(super) fn slide_offsets(
     width: u16,
     gap: u16,
@@ -580,7 +565,7 @@ fn compose_transition(frame: BlendFrame<'_>) -> Result<RgbaImage, resize::Error>
         u16::try_from(px_h / 2).unwrap_or(u16::MAX),
     );
     let sample = |source, dx| sample_pixels(source, cells, cell_pixels, cell_fit, edge, dx);
-    if let BlendStyle::Slide { gap, .. } = style {
+    if let BlendStyle::Slide { gap } = style {
         let (outgoing, incoming) = slide_offsets(cells.0, gap, progress_permille, advance);
         let mut pixels = RgbaImage::new(px_w, px_h);
         replace(

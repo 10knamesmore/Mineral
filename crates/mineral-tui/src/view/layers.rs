@@ -43,11 +43,13 @@ impl PaintView for RootLayer<'_> {
         if self.full {
             inputs.optional(app.playing);
             inputs.optional(app.cover_transition);
+            inputs.observe(&app.fullscreen_cover.progress());
             inputs.observe(&app.cover_glow.progress());
             app.images.dependencies(
                 inputs,
                 [
                     app.playing.and_then(|song| song.cover_url.clone()),
+                    app.fullscreen_cover.url().cloned(),
                     app.cover_transition
                         .map(|transition| transition.from_url.clone()),
                     app.cover_transition

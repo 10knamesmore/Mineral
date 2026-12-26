@@ -1,4 +1,4 @@
-//! 详情帧的头图、元数据和列表绘制。稳态使用终端图片，离屏帧使用 halfblock；两者均只读显示状态。
+//! 详情帧的头图、元数据和列表绘制；稳态与离屏帧均只读显示状态。
 
 use super::DetailPaint;
 use ratatui::Frame;
@@ -53,7 +53,7 @@ pub(super) fn draw_frame_real(
     draw_body(buf, body, dframe, state, theme);
 }
 
-/// 把一帧渲染到离屏 Buffer：完整图走 halfblock，否则尝试 preview，均缺失时留空。
+/// 把一帧渲染到离屏 Buffer，缺图时保留背景。
 pub(super) fn render_frame_to(
     buf: &mut Buffer,
     inner: Rect,

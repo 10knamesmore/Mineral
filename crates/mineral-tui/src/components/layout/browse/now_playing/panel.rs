@@ -74,7 +74,15 @@ impl crate::components::lifecycle::Prepare for NowPlaying {
         }
         if input.switch.at_min() || input.switch.at_max() {
             let url = if input.switch.at_min() { from } else { to };
-            images.display(url, cover_area, phase);
+            let transition = cx.frame.config.cover_transition();
+            self.cover.select(
+                images.ready(),
+                cover_area,
+                url,
+                transition.enabled().then_some(*transition.duration_ms()),
+                cx.advance,
+            );
+            self.cover.prepare(images, url, cover_area, phase);
             if input.switch.at_min()
                 && let Some(url) = &input.upcoming_cover
             {
@@ -91,7 +99,7 @@ impl crate::components::lifecycle::Prepare for NowPlaying {
             images.display(from, cover_area, ImageRenderPhase::Stable);
         } else {
             for url in [from, to].into_iter().flatten() {
-                images.display(Some(url), cover_area, ImageRenderPhase::Resizing);
+                images.visible(url);
                 images.prewarm(url, cover_area);
             }
             images.cover_fade(

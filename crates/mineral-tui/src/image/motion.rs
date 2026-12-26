@@ -63,12 +63,6 @@ pub(super) struct CoverMotion {
 }
 
 impl CoverMotion {
-    pub(super) fn has_frame(&self, viewport: Rect) -> bool {
-        self.frame
-            .as_ref()
-            .is_some_and(|frame| frame.request.viewport == viewport)
-    }
-
     pub(super) fn begin(&mut self) {
         self.requested = false;
     }
@@ -249,10 +243,22 @@ impl ImageEngine {
             end.map_or(Ok(()), |end| self.paint_endpoint(dst, view, end, dx))
         };
         match request.style {
-            BlendStyle::Slide { gap, .. } => {
+            BlendStyle::Slide { gap } => {
                 let (a, b) = slide_offsets(view.width, gap, request.progress, request.advance);
                 paint(&mut pixels, from, a)?;
                 paint(&mut pixels, to, b)?;
+            }
+            BlendStyle::Fade if from.is_none() || to.is_none() => {
+                paint(&mut pixels, from.or(to), 0)?;
+                let opacity = if from.is_none() {
+                    request.progress
+                } else {
+                    1000 - request.progress
+                };
+                for pixel in pixels.pixels_mut() {
+                    let alpha = (u32::from(pixel[3]) * u32::from(opacity) + 500) / 1000;
+                    pixel[3] = u8::try_from(alpha).unwrap_or(u8::MAX);
+                }
             }
             style => {
                 let mut next = canvas();

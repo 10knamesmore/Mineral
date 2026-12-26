@@ -92,15 +92,14 @@ pub(crate) fn render(
     let Some(viewport) = plan.viewport(images, progress) else {
         return;
     };
-    if let Some(FlightEnd {
-        content: FlightContent::Vinyl,
-        ..
-    }) = &plan.to
-        && images.has_motion(viewport)
-    {
-        vinyl::render_to(frame.buffer_mut(), viewport, spin, theme);
-    }
-    if images.render_motion(viewport, frame.buffer_mut()) {
+    if images.is_kitty() {
+        if matches!(
+            plan.to.as_ref().map(|end| &end.content),
+            Some(FlightContent::Vinyl)
+        ) {
+            vinyl::render_to(frame.buffer_mut(), viewport, spin, theme);
+        }
+        images.render_motion(viewport, frame.buffer_mut());
         return;
     }
     match (&plan.from, &plan.to) {
@@ -161,7 +160,7 @@ pub(crate) fn render(
 pub(crate) fn prepare(plan: &FlightPlan, images: &mut ImageNeeds<'_>, progress: u16) {
     for end in [plan.from.as_ref(), plan.to.as_ref()].into_iter().flatten() {
         if let FlightContent::Cover(url) = &end.content {
-            images.display(Some(url), end.area, ImageRenderPhase::Resizing);
+            images.visible(url);
             images.prewarm(url, end.area);
         }
     }

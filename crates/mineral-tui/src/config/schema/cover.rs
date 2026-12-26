@@ -235,7 +235,7 @@ pub struct SlideConfig {
     /// 两个封面画布的间隔（列）
     gap: u16,
 
-    /// Kitty 两张图就绪时使用高清滑动，关闭后使用半块字符
+    /// Kitty 两张图就绪时使用高清滑动，关闭后直接切换高清图
     high_resolution: bool,
 }
 

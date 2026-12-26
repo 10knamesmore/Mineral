@@ -2,9 +2,10 @@
 
 use mineral_model::MediaUrl;
 use mineral_protocol::AdvanceKind;
+use ratatui::layout::Rect;
 
-use crate::config::{CoverTransitionConfig, CoverTransitionStyle};
-use crate::image::{BlendStyle, GlowFade, ImageContent, ReadyImages};
+use crate::config::{CoverTransitionConfig, CoverTransitionStyle, TuiConfig};
+use crate::image::{BlendStyle, CoverSlot, GlowFade, ImageContent, ReadyImages};
 use crate::render::anim::{Transition, ticks16_from_ms};
 use crate::render::palette::CoverPalette;
 
@@ -52,45 +53,48 @@ pub(crate) struct CoverPresentation {
 
     pub(crate) transition: Option<CoverTransition>,
 
-    /// 上一拍显示的封面身份，用于确定下一次转场的退场图片。
-    displayed_cover: Option<MediaUrl>,
+    pub(crate) displayed: CoverSlot,
 }
 
 impl CoverPresentation {
-    /// 推进切歌转场；只有稳态全屏且新旧图片都已解码时开始合成。
-    pub(crate) fn tick(
+    /// 在全屏布局确定后选择封面。Kitty 新图的目标尺寸就绪后才开始计时。
+    pub(crate) fn prepare(
         &mut self,
-        current_cover: Option<MediaUrl>,
+        current_cover: Option<&MediaUrl>,
         advance: Option<AdvanceKind>,
-        fullscreen_stable: bool,
+        area: Rect,
         images: ReadyImages<'_>,
-        config: &CoverTransitionConfig,
-        frame_tick_ms: u64,
+        cfg: &TuiConfig,
+        tick: bool,
     ) {
-        if let Some(active) = self.transition.as_mut() {
+        let config = cfg.cover_transition();
+        if tick && let Some(active) = self.transition.as_mut() {
             active.anim.tick();
             if active.anim.at_max() {
                 self.transition = None;
             }
         }
-        if !fullscreen_stable {
-            self.displayed_cover = current_cover;
-            self.transition = None;
+        let previous = self.displayed.url().cloned();
+        self.displayed.select(
+            images,
+            area,
+            current_cover,
+            config.enabled().then_some(*config.duration_ms()),
+            tick,
+        );
+        if previous.as_ref() == self.displayed.url() {
             return;
         }
-        if self.displayed_cover == current_cover {
-            return;
-        }
-        let previous = std::mem::replace(&mut self.displayed_cover, current_cover);
         self.transition = None;
-        let (Some(from_url), Some(to_url)) = (previous, self.displayed_cover.as_ref()) else {
+        let (Some(from_url), Some(to_url)) = (previous, self.displayed.url()) else {
             return;
         };
         if !*config.enabled()
             || !images.contains_decoded(&from_url)
             || !images.contains_decoded(to_url)
             || (*config.style() == CoverTransitionStyle::Slide
-                && images.same_picture(&from_url, to_url))
+                && (images.same_picture(&from_url, to_url)
+                    || (images.is_kitty() && !config.slide().high_resolution())))
         {
             return;
         }
@@ -98,7 +102,10 @@ impl CoverPresentation {
             from_url,
             to_url: to_url.clone(),
             advance,
-            anim: Transition::expanding(ticks16_from_ms(*config.duration_ms(), frame_tick_ms)),
+            anim: Transition::expanding(ticks16_from_ms(
+                *config.duration_ms(),
+                *cfg.animation().frame_tick_ms(),
+            )),
         });
     }
 }

@@ -22,7 +22,7 @@ mod motion;
 mod prepared_image;
 mod presentation;
 mod render;
-pub(crate) use presentation::{ImageNeeds, ReadyImages};
+pub(crate) use presentation::{CoverSlot, ImageNeeds, ReadyImages};
 mod resize;
 mod thumbnail;
 
