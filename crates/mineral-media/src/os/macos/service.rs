@@ -6,8 +6,9 @@
 
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, SendError, Sender, channel};
-use std::thread;
 use std::time::Duration;
+
+use mineral_runtime::Spawner;
 
 use super::command::register_commands;
 use super::convert::secs;
@@ -60,9 +61,7 @@ impl MediaService {
     ) -> Result<Self> {
         let _ = config;
         let (tx, rx) = channel::<Update>();
-        thread::Builder::new()
-            .name("mineral-nowplaying".to_owned())
-            .spawn(move || run_thread(&rx, &on_command))
+        Spawner::spawn_thread("mineral-nowplaying", move || run_thread(&rx, &on_command))
             .map_err(|source| Error::SpawnThread { source })?;
         Ok(Self { tx })
     }

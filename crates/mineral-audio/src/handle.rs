@@ -4,11 +4,11 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::thread;
 use std::time::Duration;
 
 use mineral_model::{AudioSnapshot, OutputDevice, OutputTarget};
 use mineral_playback::OpenedMedia;
+use mineral_runtime::Spawner;
 use parking_lot::Mutex;
 use ringbuf::traits::{Consumer, Split};
 use ringbuf::{HeapCons, HeapRb};
@@ -151,12 +151,10 @@ impl AudioHandle {
             ready_tx,
             playback,
         };
-        thread::Builder::new()
-            .name(String::from("mineral-audio"))
-            .spawn(move || {
-                engine::run(&cmd_rx, &io, mode, &params);
-            })
-            .map_err(|source| Error::SpawnThread { source })?;
+        Spawner::spawn_thread("mineral-audio", move || {
+            engine::run(&cmd_rx, &io, mode, &params);
+        })
+        .map_err(|source| Error::SpawnThread { source })?;
 
         match ready_rx.recv() {
             Ok(Ok(())) => {}

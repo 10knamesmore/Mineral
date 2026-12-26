@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use mineral_common::revision::Revision;
 use mineral_log::{debug, trace};
+use mineral_runtime::Spawner;
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use sea_orm::DatabaseConnection;
@@ -47,6 +48,9 @@ struct Index {
 
 /// 真实后端(启用态)。
 struct Backend {
+    /// Runs blocking file operations on the runtime that opened the cache.
+    spawner: Spawner,
+
     /// Database connection supplied by the cache owner.
     pool: DatabaseConnection,
 
@@ -119,6 +123,7 @@ impl CacheIndex {
         let rows = table.load(&pool).await?;
 
         let backend = Backend {
+            spawner: Spawner::current(),
             pool,
             table,
             root,
@@ -239,15 +244,17 @@ impl CacheIndex {
         let subdir = subdir.to_owned();
         let file_name = file_name.to_owned();
         let src = src.to_path_buf();
-        let (relpath, bytes) = tokio::task::spawn_blocking(move || {
-            place_file(&root, &subdir, &file_name, &src, existing)
-        })
-        .await
-        .map_err(|source| crate::Error::Task {
-            operation: "move file into cache",
-            root: task_root,
-            source,
-        })??;
+        let (relpath, bytes) = backend
+            .spawner
+            .spawn_blocking("persist.cache.move_file", move || {
+                place_file(&root, &subdir, &file_name, &src, existing)
+            })
+            .await
+            .map_err(|source| crate::Error::Task {
+                operation: "move file into cache",
+                root: task_root,
+                source,
+            })??;
 
         let last_access = backend.insert_mirror(key, relpath.clone(), bytes);
         backend
@@ -285,15 +292,17 @@ impl CacheIndex {
         let subdir = subdir.to_owned();
         let file_name = file_name.to_owned();
         let data = data.to_vec();
-        let (relpath, bytes) = tokio::task::spawn_blocking(move || {
-            write_bytes_file(&root, &subdir, &file_name, &data, existing)
-        })
-        .await
-        .map_err(|source| crate::Error::Task {
-            operation: "write bytes into cache",
-            root: task_root,
-            source,
-        })??;
+        let (relpath, bytes) = backend
+            .spawner
+            .spawn_blocking("persist.cache.write_bytes", move || {
+                write_bytes_file(&root, &subdir, &file_name, &data, existing)
+            })
+            .await
+            .map_err(|source| crate::Error::Task {
+                operation: "write bytes into cache",
+                root: task_root,
+                source,
+            })??;
 
         let last_access = backend.insert_mirror(key, relpath.clone(), bytes);
         backend

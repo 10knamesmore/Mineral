@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mineral_model::{LyricLine, to_lrc_string};
+use mineral_runtime::Spawner;
 use mpris_server::{LoopStatus, Metadata, PlaybackStatus, Player, Time};
 use serde::Serialize;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, error::SendError};
@@ -69,10 +70,10 @@ impl MediaService {
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<()>>();
         let dbus_name = config.dbus_name.clone();
         let identity = config.display_name.clone();
-        std::thread::Builder::new()
-            .name("mineral-mpris".to_owned())
-            .spawn(move || run_thread(&dbus_name, &identity, &on_command, rx, &ready_tx))
-            .map_err(|source| Error::SpawnThread { source })?;
+        Spawner::spawn_thread("mineral-mpris", move || {
+            run_thread(&dbus_name, &identity, &on_command, rx, &ready_tx);
+        })
+        .map_err(|source| Error::SpawnThread { source })?;
         match ready_rx.recv() {
             Ok(result) => result.map(|()| Self { tx }),
             Err(source) => Err(Error::StartupInterrupted { source }),
@@ -148,7 +149,7 @@ fn run_thread(
                 return;
             }
         };
-        tokio::task::spawn_local(player.run());
+        Spawner::spawn_local("media.mpris.player", player.run());
         let _ = ready_tx.send(Ok(()));
         while let Some(update) = rx.recv().await {
             apply_update(&player, update).await;

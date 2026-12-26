@@ -1,5 +1,6 @@
 //! daemon 脚本线程的生命周期：移交 VM，Drop 停机并 join。
 
+use mineral_runtime::Spawner;
 use mlua::Lua;
 
 use crate::dispatch;
@@ -48,10 +49,10 @@ impl ScriptRuntime {
         })?;
         let (tx, rx) = std::sync::mpsc::channel();
         let commands = host.commands.clone();
-        let handle = std::thread::Builder::new()
-            .name("mineral-script".to_owned())
-            .spawn(move || dispatch::run_loop(&lua, &host, &watchdog, &rx))
-            .map_err(Error::Thread)?;
+        let handle = Spawner::spawn_thread("mineral-script", move || {
+            dispatch::run_loop(&lua, &host, &watchdog, &rx);
+        })
+        .map_err(Error::Thread)?;
         sender.attach(tx.clone());
         commands.activate();
         mineral_log::debug!(target: "script", "daemon script runtime activated");

@@ -6,6 +6,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use mineral_runtime::Spawner;
 use serde::{Deserialize, Serialize};
 use tokio::time::sleep;
 
@@ -80,19 +81,20 @@ pub(crate) struct WriteLock {
 
 impl WriteLock {
     pub(crate) async fn acquire() -> Result<Self> {
-        let file = tokio::task::spawn_blocking(|| {
-            let directory = mineral_paths::data_dir()?;
-            fs::create_dir_all(&directory)?;
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .mode(0o600)
-                .open(directory.join("apple-music.lock"))?;
-            Ok::<_, Error>(file)
-        })
-        .await??;
+        let file = Spawner::current()
+            .spawn_blocking("apple_music.credentials.open_lock", || {
+                let directory = mineral_paths::data_dir()?;
+                fs::create_dir_all(&directory)?;
+                let file = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .mode(0o600)
+                    .open(directory.join("apple-music.lock"))?;
+                Ok::<_, Error>(file)
+            })
+            .await??;
         // A blocking lock acquisition would outlive a cancelled request and delay shutdown.
         loop {
             match file.try_lock() {

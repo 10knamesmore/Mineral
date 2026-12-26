@@ -9,6 +9,7 @@ use std::time::Duration;
 use futures_util::future::{BoxFuture, Shared};
 use futures_util::{FutureExt, StreamExt, stream};
 use mineral_playback::{BufferedPrefix, TransferState};
+use mineral_runtime::Spawner;
 use parking_lot::Mutex;
 use reqwest::Client;
 use tokio::runtime::Handle;
@@ -63,6 +64,8 @@ pub(crate) struct SegmentStore {
     pub cancellation: CancellationToken,
 
     pub runtime: Handle,
+
+    pub(in crate::playback) spawner: Spawner,
 
     pub transfer: TransferState,
 
@@ -119,6 +122,7 @@ impl SegmentStore {
             transfer: TransferState::new(None),
             cancellation,
             runtime: Handle::current(),
+            spawner: Spawner::current(),
             encoded_file: OnceCell::new(),
             initialization,
             key,
@@ -162,7 +166,7 @@ impl SegmentStore {
     /// The producer owns acquisition independently of decoder reads and optional capture.
     pub(crate) fn acquire(self: &Arc<Self>) {
         let store = self.clone();
-        self.runtime.spawn(async move {
+        self.spawner.spawn("apple_music.acquire", async move {
             // Queue only a bounded window: a seek can acquire the next released
             // preparation slot instead of waiting behind the rest of the song.
             let mut acquisition = stream::iter(0..store.segments.len())
@@ -217,7 +221,7 @@ impl SegmentStore {
                 // continues for background acquisition and other consumers.
                 let preparation = segment.prepared.get_or_init(|| {
                     let store = self.clone();
-                    let worker = self.runtime.spawn(async move {
+                    let worker = self.spawner.spawn("apple_music.segment.prepare", async move {
                         tokio::select! {
                             biased;
                             () = store.cancellation.cancelled() => Err(Error::Cancelled),
@@ -335,10 +339,11 @@ impl SegmentStore {
         let timeline = self.timeline(index, &fragment).await?;
         let resource_offset = segment.source.resource_offset()?;
         let store = self.clone();
-        tokio::task::spawn_blocking(move || {
-            store.prepare_segment_buffer(index, &bytes, resource_offset, fragment, timeline)
-        })
-        .await?
+        self.spawner
+            .spawn_blocking("apple_music.segment.buffer", move || {
+                store.prepare_segment_buffer(index, &bytes, resource_offset, fragment, timeline)
+            })
+            .await?
     }
 
     /// Decrypts and remuxes in memory, off the async I/O workers.

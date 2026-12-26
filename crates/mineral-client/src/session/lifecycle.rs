@@ -9,6 +9,7 @@ use mineral_protocol::{
     Request, RequestId, SessionMessage, SubscribeRequest, SubscriptionDemand, SubscriptionId,
     SubscriptionTopic, Wire,
 };
+use mineral_runtime::Spawner;
 use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};
 use tokio::sync::mpsc;
@@ -340,14 +341,15 @@ pub(crate) async fn open_session(
     let (tx, rx) = mpsc::channel(config.outbound_capacity.max(1));
     let (control, control_rx) = mpsc::unbounded_channel();
     let (sink, source) = wire.split();
-    let writer = tokio::spawn(writer_loop(
-        sink,
-        rx,
-        control_rx,
-        Arc::clone(&shared),
-        config,
-    ));
-    let reader = tokio::spawn(reader_loop(source, Arc::clone(&shared), control.clone()));
+    let spawner = Spawner::current();
+    let writer = spawner.spawn(
+        "client.session.writer",
+        writer_loop(sink, rx, control_rx, Arc::clone(&shared), config),
+    );
+    let reader = spawner.spawn(
+        "client.session.reader",
+        reader_loop(source, Arc::clone(&shared), control.clone()),
+    );
     // 丢弃 JoinHandle 让读写任务独立运行;任一侧断连都会通知另一侧收尾。
     drop(writer);
     drop(reader);

@@ -11,6 +11,7 @@ use std::{path::PathBuf, sync::Arc};
 use arc_swap::ArcSwapOption;
 use mineral_channel_core::store::NamespaceStore;
 use mineral_model::CachePolicy;
+use mineral_runtime::Spawner;
 use tokio::sync::Mutex;
 
 use catalog::Catalog;
@@ -85,11 +86,12 @@ impl LocalLibrary {
     async fn load_catalog(&self) -> Result<Catalog> {
         let roots = self.roots.clone();
         let cover_dir = self.cover_dir.clone();
-        let catalog = tokio::task::spawn_blocking(move || {
-            let context = scan::run(&roots, cover_dir)?;
-            scan::build(context)
-        })
-        .await??;
+        let catalog = Spawner::current()
+            .spawn_blocking("local.scan_catalog", move || {
+                let context = scan::run(&roots, cover_dir)?;
+                scan::build(context)
+            })
+            .await??;
         let songs = catalog
             .files
             .values()

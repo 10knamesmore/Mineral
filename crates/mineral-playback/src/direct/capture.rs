@@ -6,9 +6,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use mineral_runtime::Spawner;
 use tempfile::NamedTempFile;
 use thiserror::Error;
-use tokio::task::{JoinError, spawn_blocking};
+use tokio::task::JoinError;
 
 use super::buffer::DownloadBuffer;
 use crate::{CaptureReceipt, CaptureTarget, CapturedMedia};
@@ -33,12 +34,19 @@ pub enum CaptureError {
 }
 
 /// Capture shares immutable chunks but not the reader's lifetime guard.
-pub(super) fn capture(buffer: Arc<DownloadBuffer>, target: CaptureTarget) -> CaptureReceipt {
+pub(super) fn capture(
+    buffer: Arc<DownloadBuffer>,
+    target: CaptureTarget,
+    spawner: Spawner,
+) -> CaptureReceipt {
     CaptureReceipt::new(async move {
         let chunks = buffer.completed_chunks().await?;
         // A completed download can be cached even if its playback reader is now gone.
         drop(buffer);
-        let captured = spawn_blocking(move || write_capture(&chunks, target.path().to_path_buf()))
+        let captured = spawner
+            .spawn_blocking("playback.direct.capture", move || {
+                write_capture(&chunks, target.path().to_path_buf())
+            })
             .await
             .map_err(CaptureError::from)??;
         Ok(captured)

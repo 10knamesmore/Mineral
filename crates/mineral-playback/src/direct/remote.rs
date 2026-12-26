@@ -3,10 +3,11 @@
 use std::io;
 use std::ops::Range;
 
+use mineral_runtime::Spawner;
 use reqwest::header::{self, HeaderValue};
 use reqwest::{Client, Response, StatusCode};
 use thiserror::Error;
-use tokio::{select, spawn};
+use tokio::select;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -132,7 +133,8 @@ pub(super) async fn open_remote(
     let lifetime = cancellation.clone().drop_guard();
     let buffer = DownloadBuffer::new(byte_len, cancellation.clone());
     let producer = buffer.clone();
-    spawn(async move {
+    let spawner = Spawner::current();
+    spawner.spawn("playback.direct.download", async move {
         select! {
             biased;
             () = producer.cancellation.cancelled() => {}
@@ -141,7 +143,7 @@ pub(super) async fn open_remote(
     });
     buffer.startup(prefetch_bytes).await?;
     let read_control = ReadControl::new(cancellation);
-    let capture = target.map(|target| capture(buffer.clone(), target));
+    let capture = target.map(|target| capture(buffer.clone(), target, spawner));
     Ok(OpenedRemote {
         byte_len: buffer.length(),
         transfer: buffer.transfer.clone(),

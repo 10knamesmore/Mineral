@@ -90,10 +90,15 @@ pub(super) async fn open(
     mineral_log::info!(target: "apple_music", song_id = %info.song_id.qualified(), elapsed_ms = started.elapsed().as_millis(), "contiguous startup audio ready");
     let control = ReadControl::new(cancellation.clone());
     let packets = {
-        let store = store.clone();
+        let packet_store = store.clone();
         let control = control.clone();
         let lifetime = lifetime.clone();
-        tokio::task::spawn_blocking(move || AudioPackets::new(store, control, lifetime)).await??
+        store
+            .spawner
+            .spawn_blocking("apple_music.packets.open", move || {
+                AudioPackets::new(packet_store, control, lifetime)
+            })
+            .await??
     };
     let reader = CompleteFileReader::new(store.clone(), control.clone(), lifetime.clone());
     let media = OpenedMedia::new(

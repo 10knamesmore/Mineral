@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use mineral_common::revision::Revision;
 use mineral_playback::OpenedMedia;
+use mineral_runtime::Spawner;
 
 use super::convert::PcmConverter;
 use super::render::{Decoding, SharedPlayback};
@@ -20,26 +21,24 @@ pub(super) fn spawn(
     tick: Duration,
 ) -> Result<()> {
     let cancellation = media.cancellation().clone();
-    thread::Builder::new()
-        .name(format!("mineral-decode-{id}"))
-        .spawn(move || {
-            if let Err(error) = decode(media, &playback, id, tick)
-                && !cancellation.is_cancelled()
+    Spawner::spawn_thread(format!("mineral-decode-{id}"), move || {
+        if let Err(error) = decode(media, &playback, id, tick)
+            && !cancellation.is_cancelled()
+        {
+            mineral_log::error!(target: "audio", error = mineral_log::chain(&error), "audio decoding failed");
+            if let Some(track) = playback
+                .state
+                .lock()
+                .tracks
+                .iter_mut()
+                .flatten()
+                .find(|track| track.id == id)
             {
-                mineral_log::error!(target: "audio", error = mineral_log::chain(&error), "audio decoding failed");
-                if let Some(track) = playback
-                    .state
-                    .lock()
-                    .tracks
-                    .iter_mut()
-                    .flatten()
-                    .find(|track| track.id == id)
-                {
-                    track.decoding = Decoding::Failed(Arc::new(error));
-                }
+                track.decoding = Decoding::Failed(Arc::new(error));
             }
-        })
-        .map_err(|source| Error::SpawnThread { source })?;
+        }
+    })
+    .map_err(|source| Error::SpawnThread { source })?;
     Ok(())
 }
 

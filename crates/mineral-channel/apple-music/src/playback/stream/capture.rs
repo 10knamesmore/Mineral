@@ -18,9 +18,15 @@ pub(in crate::playback) fn capture(
     target: &CaptureTarget,
 ) -> CaptureReceipt {
     let destination = target.path().to_path_buf();
-    let worker = tokio::spawn(async move {
+    let spawner = store.spawner.clone();
+    let worker = spawner.spawn("apple_music.capture", async move {
         let prepared = store.complete_segments(store.cancellation.clone()).await?;
-        tokio::task::spawn_blocking(move || capture_file(&store, &prepared, destination)).await?
+        let writer = store.spawner.clone();
+        writer
+            .spawn_blocking("apple_music.capture.write", move || {
+                capture_file(&store, &prepared, destination)
+            })
+            .await?
     });
     CaptureReceipt::new(async move { worker.await.map_err(Error::from)?.map_err(Into::into) })
 }

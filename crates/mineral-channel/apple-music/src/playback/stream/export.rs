@@ -29,13 +29,15 @@ pub(super) async fn complete_bytes(
 
 async fn build_bytes(store: &Arc<SegmentStore>) -> Result<Arc<[u8]>> {
     let prepared = store.complete_segments(store.cancellation.clone()).await?;
-    let store = store.clone();
-    tokio::task::spawn_blocking(move || {
-        let mut output = Cursor::new(Vec::new());
-        write_mp4(&store, &prepared, &mut output)?;
-        Ok(Arc::from(output.into_inner()))
-    })
-    .await?
+    let source = store.clone();
+    store
+        .spawner
+        .spawn_blocking("apple_music.export", move || {
+            let mut output = Cursor::new(Vec::new());
+            write_mp4(&source, &prepared, &mut output)?;
+            Ok(Arc::from(output.into_inner()))
+        })
+        .await?
 }
 
 /// Writes already prepared segments without building a second whole-track audio buffer.

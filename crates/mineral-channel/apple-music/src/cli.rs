@@ -7,6 +7,7 @@ use std::time::Duration;
 use clap::{Args, Subcommand};
 use indicatif::{ProgressBar, ProgressFinish};
 use inquire::{InquireError, Password, PasswordDisplayMode};
+use mineral_runtime::Spawner;
 
 use crate::account::{AccountClient, StoredAppleMusicAuth, from_token, save_login};
 use crate::{AppleMusicConfig, Error, Result};
@@ -67,9 +68,14 @@ pub async fn run(cli: AppleMusicCli, config: &AppleMusicConfig) -> ExitCode {
 }
 
 async fn login(config: &AppleMusicConfig) -> Result<()> {
+    let spawner = Spawner::current();
     let interactive = io::stdin().is_terminal();
     loop {
-        let token = tokio::task::spawn_blocking(move || read_token(interactive)).await??;
+        let token = spawner
+            .spawn_blocking("apple_music.login.read_token", move || {
+                read_token(interactive)
+            })
+            .await??;
         match validate_with_spinner(config, &token, interactive).await {
             Ok(auth) => {
                 let path = tokio::select! {
