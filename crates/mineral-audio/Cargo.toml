@@ -13,6 +13,7 @@ mineral-common = { workspace = true }
 mineral-log          = { workspace = true }
 mineral-model        = { workspace = true }
 mineral-playback     = { workspace = true }
+mineral-runtime      = { workspace = true }
 
 thiserror       = { workspace = true }
 derive-getters  = { workspace = true }

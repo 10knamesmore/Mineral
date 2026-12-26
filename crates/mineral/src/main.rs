@@ -3,7 +3,7 @@
 use std::process::ExitCode;
 
 use color_eyre::eyre::WrapErr;
-use tokio::runtime::{Builder, Runtime};
+use mineral_runtime::Runtime;
 
 use crate::error::{Error, Result};
 
@@ -35,9 +35,5 @@ fn run() -> color_eyre::Result<ExitCode> {
 
 /// 为各进程的异步 worker 与阻塞线程池命名，便于在性能分析中区分。
 fn named_runtime(name: &'static str) -> Result<Runtime> {
-    Builder::new_multi_thread()
-        .enable_all()
-        .thread_name(name)
-        .build()
-        .map_err(Error::Runtime)
+    Runtime::new(name).map_err(Error::Runtime)
 }

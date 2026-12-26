@@ -3118,6 +3118,7 @@ dependencies = [
  "mineral-persist",
  "mineral-playback",
  "mineral-protocol",
+ "mineral-runtime",
  "mineral-script",
  "mineral-server",
  "mineral-stats",
@@ -3147,6 +3148,7 @@ dependencies = [
  "mineral-log",
  "mineral-model",
  "mineral-playback",
+ "mineral-runtime",
  "mineral-test",
  "objc2",
  "objc2-av-foundation",
@@ -3192,6 +3194,7 @@ dependencies = [
  "mineral-model",
  "mineral-paths",
  "mineral-playback",
+ "mineral-runtime",
  "parking_lot",
  "prost",
  "rand 0.8.6",
@@ -3283,6 +3286,7 @@ dependencies = [
  "mineral-log",
  "mineral-model",
  "mineral-playback",
+ "mineral-runtime",
  "mineral-server",
  "mineral-test",
  "rustc-hash 2.1.2",
@@ -3364,6 +3368,7 @@ dependencies = [
  "mineral-log",
  "mineral-model",
  "mineral-protocol",
+ "mineral-runtime",
  "mineral-test",
  "parking_lot",
  "rustc-hash 2.1.2",
@@ -3435,6 +3440,7 @@ dependencies = [
  "color-eyre",
  "mineral-log",
  "mineral-model",
+ "mineral-runtime",
  "mpris-server",
  "objc2",
  "objc2-app-kit",
@@ -3483,6 +3489,7 @@ dependencies = [
  "color-eyre",
  "mineral-common",
  "mineral-log",
+ "mineral-runtime",
  "parking_lot",
  "rustc-hash 2.1.2",
  "sea-orm",
@@ -3499,6 +3506,7 @@ dependencies = [
  "bytes",
  "color-eyre",
  "mineral-model",
+ "mineral-runtime",
  "parking_lot",
  "rangemap",
  "reqwest",
@@ -3538,6 +3546,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "mineral-runtime"
+version = "0.6.2"
+dependencies = [
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "mineral-script"
 version = "0.6.2"
 dependencies = [
@@ -3549,6 +3565,7 @@ dependencies = [
  "mineral-model",
  "mineral-paths",
  "mineral-protocol",
+ "mineral-runtime",
  "mineral-test",
  "mlua",
  "nix",
@@ -3588,6 +3605,7 @@ dependencies = [
  "mineral-persist",
  "mineral-playback",
  "mineral-protocol",
+ "mineral-runtime",
  "mineral-script",
  "mineral-stats",
  "mineral-test",
@@ -3685,6 +3703,7 @@ dependencies = [
  "mineral-paths",
  "mineral-persist",
  "mineral-protocol",
+ "mineral-runtime",
  "mineral-script",
  "mineral-spectrum",
  "mineral-test",

@@ -39,6 +39,7 @@ mineral-model        = { workspace = true }
 mineral-paths        = { workspace = true }
 mineral-persist      = { workspace = true }
 mineral-protocol     = { workspace = true }
+mineral-runtime      = { workspace = true }
 mineral-script       = { workspace = true }
 nix                  = { workspace = true }
 rand                 = { workspace = true }

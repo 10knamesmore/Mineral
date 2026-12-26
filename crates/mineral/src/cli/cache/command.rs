@@ -5,6 +5,7 @@ use std::time::SystemTime;
 
 use clap::Subcommand;
 use mineral_persist::CacheStats;
+use mineral_runtime::Spawner;
 use mineral_server::ServerStore;
 
 use super::render::{self, AudioEntry, AudioInput, CoverInput};
@@ -57,14 +58,15 @@ pub async fn run(command: CacheCommand) -> Result<()> {
 async fn status(detail: bool) -> Result<()> {
     // 音频容量归 daemon，封面容量归 TUI；两份加载都不执行 setup。
     let dir = mineral_paths::config_dir()?;
-    let ((config, warnings), (tui_config, tui_warnings)) = tokio::task::spawn_blocking(move || {
-        Ok::<_, mineral_config::Error>((
-            mineral_server::config::load_daemon(&dir.join("daemon.lua"))?,
-            mineral_tui::config::load_tui(&dir.join("tui.lua"))?,
-        ))
-    })
-    .await
-    .map_err(Error::ConfigTask)??;
+    let ((config, warnings), (tui_config, tui_warnings)) = Spawner::current()
+        .spawn_blocking("cache-config", move || {
+            Ok::<_, mineral_config::Error>((
+                mineral_server::config::load_daemon(&dir.join("daemon.lua"))?,
+                mineral_tui::config::load_tui(&dir.join("tui.lua"))?,
+            ))
+        })
+        .await
+        .map_err(Error::ConfigTask)??;
     report_warnings("daemon.lua", &warnings);
     report_warnings("tui.lua", &tui_warnings);
     // sqlite `mode=rwc` 只建文件不建父目录,fresh env 下需先确保 data_dir 存在。

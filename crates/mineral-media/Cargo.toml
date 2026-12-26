@@ -11,6 +11,7 @@ rust-version.workspace = true
 [dependencies]
 thiserror     = { workspace = true }
 mineral-model = { workspace = true }
+mineral-runtime = { workspace = true }
 typed-builder = { workspace = true }
 
 # Linux 走 MPRIS:mpris-server(zbus 官方),支持设任意 metadata 字段

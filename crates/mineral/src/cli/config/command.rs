@@ -3,6 +3,7 @@
 use std::io::IsTerminal;
 
 use clap::Subcommand;
+use mineral_runtime::Spawner;
 
 /// config subcommand
 #[derive(Debug, Subcommand)]
@@ -16,12 +17,13 @@ pub enum ConfigCommand {
 
 /// 在阻塞任务中生成资产或校验两份配置,不访问第三份共享用户文件。
 pub async fn run(command: ConfigCommand) -> crate::error::Result<()> {
-    tokio::task::spawn_blocking(move || match command {
-        ConfigCommand::Init => init(),
-        ConfigCommand::Check => check(),
-    })
-    .await
-    .map_err(crate::error::Error::ConfigTask)?
+    Spawner::current()
+        .spawn_blocking("config", move || match command {
+            ConfigCommand::Init => init(),
+            ConfigCommand::Check => check(),
+        })
+        .await
+        .map_err(crate::error::Error::ConfigTask)?
 }
 
 /// 初始化两个宿主资产并逐项打印写入结果。

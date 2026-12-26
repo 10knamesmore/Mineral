@@ -12,6 +12,7 @@ members = [
     "crates/mineral-playback",
     "crates/mineral-paths",
     "crates/mineral-protocol",
+    "crates/mineral-runtime",
     "crates/mineral-server",
     "crates/mineral-spectrum",
     "crates/mineral-test",
@@ -86,6 +87,7 @@ mineral-playback        = { path = "crates/mineral-playback", version = "0.6.2" 
 mineral-model           = { path = "crates/mineral-model", version = "0.6.2" }
 mineral-paths           = { path = "crates/mineral-paths", version = "0.6.2" }
 mineral-protocol        = { path = "crates/mineral-protocol", version = "0.6.2" }
+mineral-runtime         = { path = "crates/mineral-runtime" }
 mineral-server          = { path = "crates/mineral-server", version = "0.6.2" }
 mineral-spectrum        = { path = "crates/mineral-spectrum", version = "0.6.2" }
 mineral-test            = { path = "crates/mineral-test" }

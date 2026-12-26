@@ -10,6 +10,7 @@ rust-version.workspace = true
 
 [dependencies]
 mineral-common = { workspace = true }
+mineral-runtime = { workspace = true }
 thiserror   = { workspace = true }
 sea-orm     = { workspace = true }
 tokio       = { workspace = true }
