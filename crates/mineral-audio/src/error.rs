@@ -14,10 +14,16 @@ use rubato::{ResampleError, ResamplerConstructionError};
 use thiserror::Error;
 
 use crate::DecoderError;
+#[cfg(target_os = "macos")]
+use crate::RendererError;
 
 /// Failures exposed by the audio engine.
 #[derive(Debug, Error)]
 pub enum Error {
+    #[cfg(target_os = "macos")]
+    #[error("AVFoundation audio output")]
+    Renderer(#[from] RendererError),
+
     /// The audio worker could not be started.
     #[error("spawn audio thread")]
     SpawnThread {

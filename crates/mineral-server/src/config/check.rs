@@ -80,6 +80,9 @@ fn backend_name(backend: &BackendKind) -> &'static str {
     match backend {
         BackendKind::Auto => "auto",
         BackendKind::Null => "null",
+        BackendKind::Cpal => "cpal",
+        #[cfg(target_os = "macos")]
+        BackendKind::AvFoundation => "avfoundation",
     }
 }
 

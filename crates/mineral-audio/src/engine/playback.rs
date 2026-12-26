@@ -1,4 +1,4 @@
-//! Audio control and snapshots. Decoder workers and CPAL share one playback state.
+//! Audio control and snapshots. Decoder workers and output share one playback state.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -107,6 +107,7 @@ impl Engine {
             source_format: None,
             duration: None,
             samples: VecDeque::with_capacity(capacity),
+            submitted_samples: 0,
             origin: Duration::ZERO,
             rendered_frames: 0,
             seek_position: None,
@@ -167,6 +168,8 @@ impl Engine {
 
     pub(super) fn update_snapshot(&mut self, snapshot: &Arc<Mutex<AudioSnapshot>>) {
         self.output.refresh_device();
+        #[cfg(target_os = "macos")]
+        self.output.pump();
         let mut state = self.playback.state.lock();
         if let Some(index) = state.current
             && let Some(track) = state.track(index)

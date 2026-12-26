@@ -68,7 +68,7 @@ fn wait_for_work(
         }
         if let Some(output) = &state.output
             && (generation != Some(track.generation)
-                || (!ended && track.samples.len() < output.capacity_samples))
+                || (!ended && track.writable_samples(output.capacity_samples) > 0))
         {
             if let Some(control) = &track.read_control {
                 control.begin_read();
@@ -222,7 +222,7 @@ fn decode(media: OpenedMedia, playback: &SharedPlayback, id: u64, tick: Duration
             }
             let channels = usize::from(work.output.channels.get());
             let writable =
-                (capacity - track.samples.len()).min(pending.len()) / channels * channels;
+                track.writable_samples(capacity).min(pending.len()) / channels * channels;
             track.samples.extend(pending.by_ref().take(writable));
             if ended && pending.len() == 0 {
                 track.decoding = Decoding::Ended;

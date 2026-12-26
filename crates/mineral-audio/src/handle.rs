@@ -43,12 +43,19 @@ pub struct EngineParams {
 /// 引擎启动时的音频后端选择。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AudioMode {
-    /// 自动:打开默认输出设备；暂时无设备时保留引擎以接收后续设备选择。
+    /// 自动选择后端。
     #[default]
     Auto,
 
     /// 强制 null:不碰设备,直接空跑。用于无音频环境 / e2e 测试确定性复现降级。
     ForceNull,
+
+    /// 强制 CPAL 后端。
+    ForceCpal,
+
+    /// 强制 AVFoundation 后端(仅 macOS)。
+    #[cfg(target_os = "macos")]
+    ForceAvFoundation,
 }
 
 /// 共享内部状态:命令通道 + snapshot + seek mailbox(latest-wins)。
@@ -110,11 +117,11 @@ impl AudioHandle {
     /// 启动 engine 线程并返回 (handle, spectrum tap)。
     ///
     /// # Params:
-    ///   - `mode`: [`AudioMode::Auto`] 拿不到设备时降级 null;[`AudioMode::ForceNull`] 直接空跑。
+    ///   - `mode`: 音频后端选择;`Auto` 自动选择,`ForceNull` 空跑,`ForceCpal` 强制 CPAL;macOS 上 `ForceAvFoundation` 强制 AVFoundation。
     ///   - `params`: 引擎启动参数(初始音量 / tick / prefetch / tap 容量),来自配置。
     ///
     /// # Return:
-    ///   `Err` 仅在引擎线程 spawn / runtime 构建等**真错**时返回;无音频设备**不**算错(降级)。
+    ///   引擎启动或指定后端打开失败时返回错误。`Auto` 在设备不可用时等待后续选择。
     pub fn spawn(mode: AudioMode, params: EngineParams) -> Result<(Self, SpectrumTap)> {
         let (cmd_tx, cmd_rx) = mpsc::channel::<AudioCommand>();
         let snapshot = Arc::new(Mutex::new(AudioSnapshot {

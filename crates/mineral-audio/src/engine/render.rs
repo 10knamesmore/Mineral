@@ -93,6 +93,10 @@ pub(super) struct Track {
 
     pub(super) samples: VecDeque<f32>,
 
+    /// Prefix retained for presentation and replay after an output flush.
+    /// Only the unsubmitted suffix counts against the decoder's PCM budget.
+    pub(super) submitted_samples: usize,
+
     pub(super) origin: Duration,
 
     pub(super) rendered_frames: u64,
@@ -141,6 +145,9 @@ impl SharedPlayback {
         let capacity_samples = usize::try_from(frames * u64::from(pcm.channels.get()))
             .map_err(|source| Error::BufferCapacity { source })?;
         let mut state = self.state.lock();
+        for track in state.tracks.iter_mut().flatten() {
+            track.submitted_samples = 0;
+        }
         if let Some(previous) = &state.output
             && previous.pcm != pcm
         {
@@ -182,12 +189,24 @@ impl SharedPlayback {
         {
             return;
         }
-        state.render(data, pcm);
+        let frames = data.len() / usize::from(pcm.channels.get());
+        let mut output = data.iter_mut();
+        let gain = state.gain;
+        state.consume(frames, pcm, |sample| {
+            if let Some(out) = output.next() {
+                *out = T::from_sample(sample * gain);
+            }
+        });
         drop(state);
     }
 }
 
 impl Track {
+    pub(super) fn writable_samples(&self, capacity: usize) -> usize {
+        // A flush can return more than a full decoder buffer to the pending queue.
+        capacity.saturating_sub(self.samples.len() - self.submitted_samples)
+    }
+
     pub(super) fn position(&self, rate: NonZeroU32) -> Duration {
         self.origin + frames_duration(self.rendered_frames, rate)
     }
@@ -199,6 +218,7 @@ impl Track {
         }
         self.generation = self.generation.next();
         self.samples.clear();
+        self.submitted_samples = 0;
         self.origin = rendered_position;
         self.rendered_frames = 0;
         self.seek_position = Some(position);
@@ -237,18 +257,15 @@ impl PlaybackState {
         self.last_position = Duration::ZERO;
     }
 
-    fn render<T>(&mut self, data: &mut [T], pcm: PcmFormat)
-    where
-        T: Sample + FromSample<f32>,
-    {
+    /// Advance the track, gapless boundary and spectrum together. Queued renderers
+    /// keep the samples here until their presentation timestamps have passed.
+    pub(super) fn consume(&mut self, mut frames: usize, pcm: PcmFormat, mut emit: impl FnMut(f32)) {
         let channels = usize::from(pcm.channels.get());
-        let gain = self.gain;
         self.rendering = false;
-        let mut frames = data.chunks_exact_mut(channels).peekable();
-        while frames.peek().is_some() {
-            let Some(index) = self.current else {
+        while let Some(index) = self.current {
+            if self.paused && frames == 0 {
                 break;
-            };
+            }
             let Some(track) = self.track_mut(index).as_mut() else {
                 break;
             };
@@ -269,13 +286,15 @@ impl PlaybackState {
                 }
                 continue;
             }
-            let Some(frame) = frames.next() else {
+            if frames == 0 {
                 break;
-            };
+            }
+            frames -= 1;
+            track.submitted_samples = track.submitted_samples.saturating_sub(channels);
             let mut mono = 0.0;
-            for (output, sample) in frame.iter_mut().zip(track.samples.drain(..channels)) {
+            for sample in track.samples.drain(..channels) {
                 mono += sample;
-                *output = T::from_sample(sample * gain);
+                emit(sample);
             }
             track.rendered_frames += 1;
             self.rendering = true;

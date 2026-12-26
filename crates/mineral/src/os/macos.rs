@@ -6,6 +6,11 @@
 use crate::daemon;
 use crate::error::{Error, Result};
 
+// Core Audio associates spatial audio preferences with the main bundle identifier.
+#[used]
+#[unsafe(link_section = "__TEXT,__info_plist")]
+static INFO_PLIST: [u8; include_bytes!("Info.plist").len()] = *include_bytes!("Info.plist");
+
 /// 初始化系统媒体应用并运行 daemon，直到服务退出。
 pub(crate) fn run_daemon() -> Result<()> {
     let app = mineral_media::macos_init_app()?;

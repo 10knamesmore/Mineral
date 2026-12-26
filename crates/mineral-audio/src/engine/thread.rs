@@ -28,7 +28,7 @@ pub(crate) struct EngineIo {
     /// Engine startup result channel.
     pub(crate) ready_tx: mpsc::SyncSender<crate::Result<()>>,
 
-    /// Prepared PCM and playback state shared with workers and CPAL.
+    /// Prepared PCM and playback state shared with workers and the output stream.
     pub(crate) playback: Arc<SharedPlayback>,
 }
 
@@ -57,14 +57,17 @@ fn engine_main(
     mode: AudioMode,
     params: &EngineParams,
 ) -> crate::Result<()> {
-    let output = match mode {
-        AudioMode::ForceNull => None,
-        AudioMode::Auto => Some(Output::open(Arc::clone(&io.playback))),
-    };
-    let Some(output) = output else {
+    if mode == AudioMode::ForceNull {
         io.snapshot.lock().backend = AudioBackend::Null;
         let _ = io.ready_tx.send(Ok(()));
         return run_null_mode(commands);
+    }
+    let output = match Output::open(Arc::clone(&io.playback), mode) {
+        Ok(output) => output,
+        Err(error) => {
+            let _ = io.ready_tx.send(Err(error));
+            return Ok(());
+        }
     };
     let tick = Duration::from_millis(*params.tick_ms());
     let mut engine = Engine::new(output, Arc::clone(&io.playback), tick);

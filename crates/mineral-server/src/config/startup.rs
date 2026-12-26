@@ -153,6 +153,9 @@ pub fn resolve_audio_mode(env_null: bool, backend: BackendKind) -> AudioMode {
     match backend {
         BackendKind::Null => AudioMode::ForceNull,
         BackendKind::Auto => AudioMode::Auto,
+        BackendKind::Cpal => AudioMode::ForceCpal,
+        #[cfg(target_os = "macos")]
+        BackendKind::AvFoundation => AudioMode::ForceAvFoundation,
     }
 }
 

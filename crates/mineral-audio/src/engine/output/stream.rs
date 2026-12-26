@@ -1,4 +1,4 @@
-//! 建立指定设备的 CPAL 输出流，并保留建流时真正采用的格式。
+//! 建立指定设备的输出流，并保留引擎向后端提交的 PCM 格式。
 
 use std::num::{NonZeroU16, NonZeroU32};
 use std::sync::Arc;
@@ -8,30 +8,44 @@ use cpal::traits::{DeviceTrait, StreamTrait};
 use cpal::{FromSample, SizedSample, StreamError};
 use mineral_common::revision::{AtomicRevision, Revision};
 use mineral_model::{AudioOutput, OutputTarget};
+#[cfg(target_os = "macos")]
+use objc2::available;
+#[cfg(target_os = "macos")]
+use objc2::rc::autoreleasepool;
+#[cfg(target_os = "macos")]
+use objc2_foundation::NSBundle;
 
+#[cfg(target_os = "macos")]
+use super::avfoundation;
 use super::devices;
 use crate::decoder::PcmFormat;
 use crate::engine::render::SharedPlayback;
-use crate::{Error, Result};
+use crate::{AudioMode, Error, Result};
 
 /// 缓冲请求以约 50 ms 音频时长为目标；帧数随后取最近的 2 的幂。
 const OUTPUT_BUFFERS_PER_SECOND: u32 = 20;
 
 /// 一条已启动的系统流及其回调状态。
 pub(super) struct DeviceStream {
-    /// Owned system stream; dropping it retires this device callback.
-    stream: cpal::Stream,
+    driver: Driver,
 
     /// 该流使用的设备与配置。
     pub(super) info: Arc<AudioOutput>,
 
     pub(super) format: PcmFormat,
+}
 
-    /// 系统异步报告的流错误。
-    failed: Arc<AtomicBool>,
+enum Driver {
+    Cpal {
+        stream: cpal::Stream,
 
-    /// 输出回调修订，用于停滞检测。
-    callback_sequence: Arc<AtomicRevision>,
+        failed: Arc<AtomicBool>,
+
+        callback_sequence: Arc<AtomicRevision>,
+    },
+
+    #[cfg(target_os = "macos")]
+    AvFoundation(avfoundation::Stream),
 }
 
 impl DeviceStream {
@@ -40,73 +54,190 @@ impl DeviceStream {
         target: OutputTarget,
         playback: Arc<SharedPlayback>,
         generation: Revision,
+        mode: AudioMode,
     ) -> Result<Self> {
         let device = devices::resolve(&target)?;
         let (device_id, device_name) = devices::describe(&device)?;
         let supported = device
             .default_output_config()
             .map_err(|source| Error::OutputConfig { source })?;
-        let sample_format = supported.sample_format();
         let mut config = supported.config();
-        config.buffer_size = cpal::BufferSize::Fixed(nearest_power_of_two(
-            config.sample_rate / OUTPUT_BUFFERS_PER_SECOND,
-        ));
-        let channels = NonZeroU16::new(config.channels).ok_or(Error::ZeroChannels)?;
         let sample_rate = NonZeroU32::new(config.sample_rate).ok_or(Error::ZeroSampleRate)?;
-        let format = PcmFormat {
-            channels,
-            sample_rate,
+        let cpal = || -> Result<_> {
+            config.buffer_size = cpal::BufferSize::Fixed(nearest_power_of_two(
+                config.sample_rate / OUTPUT_BUFFERS_PER_SECOND,
+            ));
+            let format = PcmFormat {
+                sample_rate,
+                channels: NonZeroU16::new(config.channels).ok_or(Error::ZeroChannels)?,
+            };
+            let sample_format = supported.sample_format();
+            let driver = open_cpal(
+                &device,
+                &config,
+                sample_format,
+                format,
+                playback,
+                generation,
+            )?;
+            Ok((driver, format, sample_format))
         };
-        let failed = Arc::new(AtomicBool::new(false));
-        let callback_sequence = Arc::new(AtomicRevision::default());
-        let state = CallbackState {
-            playback,
-            format,
-            generation,
-            failed: Arc::clone(&failed),
-            sequence: Arc::clone(&callback_sequence),
+        #[cfg(target_os = "macos")]
+        let avfoundation = || -> Result<_> {
+            let uid = match target {
+                OutputTarget::SystemDefault => None,
+                OutputTarget::Device(_) => {
+                    Some(device.id().map_err(|source| Error::DeviceId { source })?.1)
+                }
+            };
+            let stream =
+                autoreleasepool(|_| avfoundation::Stream::new(sample_rate.get(), uid.as_deref()))?;
+            let format = PcmFormat {
+                sample_rate,
+                channels: NonZeroU16::new(2).ok_or(Error::ZeroChannels)?,
+            };
+            Ok((
+                Driver::AvFoundation(stream),
+                format,
+                cpal::SampleFormat::F32,
+            ))
         };
-        let stream = build_output_stream(&device, &config, sample_format, state)?;
-        stream
-            .play()
-            .map_err(|source| Error::PlayStream { source })?;
+        let (driver, format, sample_format) = match mode {
+            #[cfg(target_os = "macos")]
+            AudioMode::ForceAvFoundation => avfoundation()?,
+            #[cfg(target_os = "macos")]
+            AudioMode::Auto if supported.channels() == 2 && spatial_audio_host() => {
+                avfoundation().or_else(|error| {
+                    mineral_log::warn!(target: "audio", error = mineral_log::chain(&error), "AVFoundation unavailable; opening CPAL");
+                    cpal()
+                })?
+            }
+            AudioMode::Auto | AudioMode::ForceCpal => cpal()?,
+            AudioMode::ForceNull => return Err(Error::OutputDisabled),
+        };
         let info = AudioOutput {
             target,
             device_id,
             device_name,
-            sample_rate_hz: config.sample_rate,
-            channels: config.channels,
+            sample_rate_hz: format.sample_rate.get(),
+            channels: format.channels.get(),
             sample_format: sample_format.to_string(),
         };
         Ok(Self {
-            stream,
+            driver,
             info: Arc::new(info),
             format,
-            failed,
-            callback_sequence,
         })
+    }
+
+    pub(super) fn backend(&self) -> AudioMode {
+        match self.driver {
+            Driver::Cpal { .. } => AudioMode::ForceCpal,
+            #[cfg(target_os = "macos")]
+            Driver::AvFoundation(_) => AudioMode::ForceAvFoundation,
+        }
     }
 
     /// CPAL 是否已报告本流失效。
     pub(super) fn failed(&self) -> bool {
-        self.failed.load(Ordering::Relaxed)
+        match &self.driver {
+            Driver::Cpal { failed, .. } => failed.load(Ordering::Relaxed),
+            #[cfg(target_os = "macos")]
+            Driver::AvFoundation(_) => false,
+        }
     }
 
-    /// 当前输出回调修订。
-    pub(super) fn callback_sequence(&self) -> Revision {
-        self.callback_sequence.load(Ordering::Relaxed)
+    #[cfg(target_os = "macos")]
+    pub(super) fn suspend(&mut self, playback: &SharedPlayback) -> Result<()> {
+        match &mut self.driver {
+            Driver::AvFoundation(stream) => {
+                autoreleasepool(|_| stream.suspend(playback, self.format))
+            }
+            Driver::Cpal { .. } => Ok(()),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn pump(&mut self, playback: &SharedPlayback) -> Result<()> {
+        match &mut self.driver {
+            Driver::AvFoundation(stream) => autoreleasepool(|_| stream.pump(playback, self.format)),
+            Driver::Cpal { .. } => Ok(()),
+        }
+    }
+
+    pub(super) fn progress(&self) -> Revision {
+        match &self.driver {
+            Driver::Cpal {
+                callback_sequence, ..
+            } => callback_sequence.load(Ordering::Relaxed),
+            #[cfg(target_os = "macos")]
+            Driver::AvFoundation(stream) => stream.progress,
+        }
+    }
+
+    pub(super) fn expects_progress(&self) -> bool {
+        match &self.driver {
+            Driver::Cpal { .. } => true,
+            #[cfg(target_os = "macos")]
+            Driver::AvFoundation(stream) => stream.running,
+        }
     }
 
     /// 暂停并重启同一条系统流，保留播放队列。
-    pub(super) fn restart(&self) -> Result<()> {
-        self.stream
-            .pause()
-            .map_err(|source| Error::PauseStream { source })?;
-        self.stream
-            .play()
-            .map_err(|source| Error::PlayStream { source })?;
+    pub(super) fn restart(&mut self) -> Result<()> {
+        match &mut self.driver {
+            Driver::Cpal { stream, .. } => {
+                stream
+                    .pause()
+                    .map_err(|source| Error::PauseStream { source })?;
+                stream
+                    .play()
+                    .map_err(|source| Error::PlayStream { source })?;
+            }
+            #[cfg(target_os = "macos")]
+            Driver::AvFoundation(stream) => stream.reset(),
+        }
         Ok(())
     }
+}
+
+/// Control Center associates its spatial mode with the playing application's bundle.
+#[cfg(target_os = "macos")]
+fn spatial_audio_host() -> bool {
+    cfg!(target_arch = "aarch64")
+        && available!(macos = 12.3)
+        && autoreleasepool(|_| {
+            let bundle = NSBundle::mainBundle();
+            bundle.bundleIdentifier().is_some()
+        })
+}
+
+fn open_cpal(
+    device: &cpal::Device,
+    config: &cpal::StreamConfig,
+    sample_format: cpal::SampleFormat,
+    format: PcmFormat,
+    playback: Arc<SharedPlayback>,
+    generation: Revision,
+) -> Result<Driver> {
+    let failed = Arc::new(AtomicBool::new(false));
+    let callback_sequence = Arc::new(AtomicRevision::default());
+    let state = CallbackState {
+        playback,
+        format,
+        generation,
+        failed: Arc::clone(&failed),
+        sequence: Arc::clone(&callback_sequence),
+    };
+    let stream = build_output_stream(device, config, sample_format, state)?;
+    stream
+        .play()
+        .map_err(|source| Error::PlayStream { source })?;
+    Ok(Driver::Cpal {
+        stream,
+        failed,
+        callback_sequence,
+    })
 }
 
 /// One device callback's format, identity, and shared playback state.

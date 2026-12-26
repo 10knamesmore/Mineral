@@ -1,4 +1,4 @@
-//! Replaces CPAL streams after successful device selection while retaining playback state.
+//! Replaces output streams after successful device selection while retaining playback state.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -10,14 +10,22 @@ use super::devices;
 use super::stream::DeviceStream;
 use super::watchdog::{OutputActivity, OutputWatchdog, WatchdogSample};
 use crate::engine::render::SharedPlayback;
+use crate::{AudioMode, Result};
 
-/// 系统默认路由检查间隔与回调停滞超时。
+/// 系统默认路由检查间隔与 CPAL 回调停滞超时。
 const DEVICE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+
+// Cold-starting the AirPods spatial mixer can take over a second before
+// AVFoundation advances its clock, even when the PCM queue is full.
+#[cfg(target_os = "macos")]
+const RENDERER_STALL_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// 引擎持有的输出流；流代次决定哪个设备回调可以消费 PCM。
 pub(crate) struct Output {
     /// 实际系统输出；失去设备后为空。
     stream: Option<DeviceStream>,
+
+    mode: AudioMode,
 
     /// Playback and prepared PCM survive replacement of the device stream.
     playback: Arc<SharedPlayback>,
@@ -40,9 +48,10 @@ pub(crate) struct Output {
 
 impl Output {
     /// 尝试打开系统默认设备；没有设备时保留控制面等待后续选择。
-    pub(crate) fn open(playback: Arc<SharedPlayback>) -> Self {
+    pub(crate) fn open(playback: Arc<SharedPlayback>, mode: AudioMode) -> Result<Self> {
         let mut output = Self {
             stream: None,
+            mode,
             playback,
             generation: Revision::default(),
             target: OutputTarget::SystemDefault,
@@ -51,9 +60,12 @@ impl Output {
             watchdog: OutputWatchdog::new(DEVICE_CHECK_INTERVAL),
         };
         if let Err(error) = output.select(OutputTarget::SystemDefault) {
+            if mode != AudioMode::Auto {
+                return Err(error);
+            }
             mineral_log::warn!(target: "audio", error = mineral_log::chain(&error), "no output device; waiting for an available output");
         }
-        output
+        Ok(output)
     }
 
     /// 读取已成功打开且未报告失效的输出配置。
@@ -73,14 +85,32 @@ impl Output {
     pub(crate) fn select(&mut self, target: OutputTarget) -> crate::Result<()> {
         mineral_log::info!(target: "audio", selection = ?target, "opening audio output");
         let generation = self.generation.next();
-        let stream = DeviceStream::open(target.clone(), Arc::clone(&self.playback), generation)?;
-        mineral_log::info!(target: "audio", device_id = %stream.info.device_id, device_name = %stream.info.device_name, sample_rate_hz = stream.info.sample_rate_hz, channels = stream.info.channels, sample_format = %stream.info.sample_format, "audio output selected");
+        let stream = DeviceStream::open(
+            target.clone(),
+            Arc::clone(&self.playback),
+            generation,
+            self.mode,
+        )?;
+        #[cfg(target_os = "macos")]
+        if let Some(previous) = &mut self.stream
+            && let Err(error) = previous.suspend(&self.playback)
+        {
+            mineral_log::warn!(target: "audio", error = mineral_log::chain(&error), "old output lost before switching devices");
+        }
+        mineral_log::info!(target: "audio", mode = ?self.mode, backend = ?stream.backend(), device_id = %stream.info.device_id, device_name = %stream.info.device_name, sample_rate_hz = stream.info.sample_rate_hz, channels = stream.info.channels, sample_format = %stream.info.sample_format, "audio output selected");
         self.playback.configure(stream.format, generation)?;
+        let stall_timeout = DEVICE_CHECK_INTERVAL;
+        #[cfg(target_os = "macos")]
+        let stall_timeout = if stream.backend() == AudioMode::ForceAvFoundation {
+            RENDERER_STALL_TIMEOUT
+        } else {
+            stall_timeout
+        };
         self.generation = generation;
         self.stream = Some(stream);
         self.target = target;
         self.system_default_id = devices::default_id();
-        self.watchdog = OutputWatchdog::new(DEVICE_CHECK_INTERVAL);
+        self.watchdog = OutputWatchdog::new(stall_timeout);
         Ok(())
     }
 
@@ -95,6 +125,18 @@ impl Output {
             return;
         }
         self.last_device_check = Instant::now();
+        #[cfg(target_os = "macos")]
+        if self
+            .stream
+            .as_ref()
+            .is_some_and(|stream| stream.backend() == AudioMode::ForceAvFoundation)
+            && matches!(self.target, OutputTarget::Device(_))
+            && devices::resolve(&self.target).is_err()
+        {
+            mineral_log::warn!(target: "audio", selection = ?self.target, "selected output disconnected; pausing playback");
+            self.playback.state.lock().paused = true;
+            self.stream = None;
+        }
         let default_id = devices::default_id();
         let previous_default = std::mem::replace(&mut self.system_default_id, default_id.clone());
         let changed = default_id != previous_default;
@@ -123,15 +165,27 @@ impl Output {
         }
     }
 
-    /// 播放期间回调持续停滞达到超时后，重启同一条系统流。
+    /// Drive queued renderers on the engine thread before publishing a snapshot.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn pump(&mut self) {
+        if let Some(stream) = &mut self.stream
+            && let Err(error) = stream.pump(&self.playback)
+        {
+            mineral_log::error!(target: "audio", error = mineral_log::chain(&error), "audio renderer failed; pausing playback");
+            self.playback.state.lock().paused = true;
+            self.stream = None;
+        }
+    }
+
+    /// 播放期间输出持续停滞达到超时后，重启同一条系统流。
     pub(crate) fn recover_if_stalled(&mut self, playing: bool, position_ms: u64) {
-        let Some(stream) = &self.stream else {
+        let Some(stream) = &mut self.stream else {
             return;
         };
-        let sequence = stream.callback_sequence();
+        let sequence = stream.progress();
         if !self.watchdog.should_restart(WatchdogSample {
             observed_at: Instant::now(),
-            activity: if playing {
+            activity: if playing && stream.expects_progress() {
                 OutputActivity::Active
             } else {
                 OutputActivity::Idle
