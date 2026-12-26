@@ -11,6 +11,7 @@ use isahc::HttpClient;
 use isahc::config::Configurable;
 use mineral_model::{MediaUrl, SourceKind};
 use mineral_persist::CacheIndex;
+use mineral_runtime::Spawner;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::image::key::PreviewTarget;
@@ -52,17 +53,21 @@ impl CoverFetcher {
         let cache = Self::open_cache(store, cover_capacity).await;
         let concurrency = (*cfg.download_workers()).max(1);
         let cfg = Arc::new(cfg);
-        tokio::spawn(async move {
+        let spawner = Spawner::current();
+        spawner.clone().spawn("tui.cover.fetch", async move {
             stream::unfold(request_rx, |mut request_rx| async move {
                 request_rx.recv().await.map(|request| (request, request_rx))
             })
             .for_each_concurrent(concurrency, |request| {
+                let spawner = &spawner;
                 let client = &client;
                 let cache = cache.as_ref();
                 let cfg = &cfg;
                 let completion_tx = &completion_tx;
                 async move {
-                    if let Some(completion) = complete_request(request, client, cache, cfg).await {
+                    if let Some(completion) =
+                        complete_request(request, client, cache, cfg, spawner).await
+                    {
                         let _ = completion_tx.send(completion);
                     }
                 }

@@ -2,9 +2,10 @@
 
 use std::io;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::thread::{self, Builder, JoinHandle};
+use std::thread::{self, JoinHandle};
 
 use arboard::{Clipboard, Error as ClipboardError};
+use mineral_runtime::Spawner;
 use tokio::sync::oneshot;
 
 /// 一次在剪贴板线程执行的写入；捕获的数据必须由任务拥有。
@@ -41,9 +42,7 @@ pub(crate) struct ClipboardWorker {
 impl ClipboardWorker {
     pub(super) fn spawn() -> Result<Self, ClipboardWriteError> {
         let (requests, receiver) = mpsc::channel();
-        let thread = Builder::new()
-            .name("mineral-clipboard".to_owned())
-            .spawn(move || run(receiver))
+        let thread = Spawner::spawn_thread("mineral-clipboard", move || run(receiver))
             .map_err(ClipboardWriteError::StartWorker)?;
         Ok(Self { requests, thread })
     }

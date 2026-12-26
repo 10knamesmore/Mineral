@@ -6,6 +6,7 @@ use crate::config::CoverConfig;
 use image::DynamicImage;
 use isahc::HttpClient;
 use mineral_persist::CacheIndex;
+use mineral_runtime::Spawner;
 
 use crate::image::CoverFingerprint;
 use crate::image::colors::extract_palette;
@@ -47,6 +48,7 @@ pub(super) struct PreviewResult {
 ///   - `client`: Remote 图片 HTTP 客户端
 ///   - `cache`: 可用的磁盘缓存
 ///   - `cfg`: 解码与取色配置
+///   - `spawner`: 下载 worker 所在的 runtime
 ///
 /// # Return:
 ///   可直接缓存并渲染的 preview;取源或生成失败返回 `None`
@@ -55,6 +57,7 @@ pub(super) async fn fetch_preview(
     client: &HttpClient,
     cache: Option<&Arc<CacheIndex>>,
     cfg: &Arc<CoverConfig>,
+    spawner: &Spawner,
 ) -> Option<(CoverPreviewReady, Option<CoverReady>)> {
     let PreviewRequest {
         source,
@@ -67,7 +70,8 @@ pub(super) async fn fetch_preview(
 
     let result = {
         let cfg = Arc::clone(cfg);
-        let preview = tokio::task::spawn_blocking(
+        let preview = spawner.spawn_blocking(
+            "tui.cover.preview",
             move || -> Result<PreviewResult, crate::image::decode::Error> {
                 let sample = |image: &DynamicImage| -> Result<_, crate::image::resize::Error> {
                     let preview = match target {
@@ -112,9 +116,8 @@ pub(super) async fn fetch_preview(
                     }),
                 })
             },
-        )
-        .await;
-        match preview {
+        );
+        match preview.await {
             Ok(Ok(result)) => Some(result),
             Ok(Err(error)) => {
                 mineral_log::warn!(target: "cover", url = %url, error = mineral_log::chain(&error), "preview generation failed");

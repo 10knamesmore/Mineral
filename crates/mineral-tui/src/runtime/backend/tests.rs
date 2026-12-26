@@ -13,6 +13,7 @@ use mineral_protocol::{
     Subscription, SubscriptionDemand, SubscriptionId, SubscriptionTopic, UpdateEnvelope,
     UpdatePayload, Wire,
 };
+use mineral_runtime::Spawner;
 use tokio::net::UnixStream;
 use tokio::time::timeout;
 
@@ -39,7 +40,8 @@ fn update(subscription: SubscriptionId, version: Revision, event: Event) -> Sess
 #[tokio::test]
 async fn album_read_recovers_after_socket_backpressure() -> color_eyre::Result<()> {
     let (client_socket, server_socket) = UnixStream::pair()?;
-    let client = tokio::spawn(async move {
+    let spawner = Spawner::current();
+    let client = spawner.spawn("tui.test.album_read", async move {
         Client::from_wire(
             Box::new(SocketWire::from_stream(client_socket)),
             "album-read",
@@ -57,7 +59,7 @@ async fn album_read_recovers_after_socket_backpressure() -> color_eyre::Result<(
         ServerHello::accept(),
     )))
     .await?;
-    let backend = ClientBackend::new(client.await??);
+    let backend = ClientBackend::new(client.await??, spawner);
     let notices = backend.subscribe(SubscriptionTopic::Events(Subscription::Toast))?;
     receive(&mut wire).await?;
 

@@ -9,6 +9,7 @@ use std::sync::Arc;
 use futures_util::{StreamExt, stream};
 use image::DynamicImage;
 use mineral_common::revision::Revision;
+use mineral_runtime::Spawner;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::SendError;
 use tokio::task::JoinError;
@@ -82,15 +83,17 @@ impl CoverEncoder {
         let (request_tx, request_rx) = mpsc::unbounded_channel::<EncodeRequest>();
         let (completion_tx, completion_rx) = mpsc::unbounded_channel();
         let graphics = Arc::clone(graphics);
-        tokio::spawn(async move {
+        let spawner = Spawner::current();
+        spawner.clone().spawn("tui.cover.encoder", async move {
             stream::unfold(request_rx, |mut request_rx| async move {
                 request_rx.recv().await.map(|request| (request, request_rx))
             })
             .for_each_concurrent(workers.max(1), |request| {
+                let spawner = &spawner;
                 let graphics = &graphics;
                 let completion_tx = &completion_tx;
                 async move {
-                    let completion = encode_blocking(request, graphics).await;
+                    let completion = encode_blocking(request, graphics, spawner).await;
                     let _ = completion_tx.send(completion);
                 }
             })
@@ -138,15 +141,22 @@ impl CoverEncoder {
 /// # Params:
 ///   - `req`: 编码请求(图片身份、像素源与目标尺寸)
 ///   - `graphics`: 本次会话固定的输出能力
-async fn encode_blocking(req: EncodeRequest, graphics: &Arc<TerminalGraphics>) -> EncodeCompletion {
+///   - `spawner`: 编码 worker 所在的 runtime
+async fn encode_blocking(
+    req: EncodeRequest,
+    graphics: &Arc<TerminalGraphics>,
+    spawner: &Spawner,
+) -> EncodeCompletion {
     let EncodeRequest { identity, image } = req;
     let graphics = Arc::clone(graphics);
     let key = identity.key.clone();
-    let result =
-        tokio::task::spawn_blocking(move || PreparedImage::encode(&image, &key, &graphics))
-            .await
-            .map_err(EncodeError::Join)
-            .and_then(|result| result.map_err(EncodeError::Prepare));
+    let result = spawner
+        .spawn_blocking("tui.cover.encode", move || {
+            PreparedImage::encode(&image, &key, &graphics)
+        })
+        .await
+        .map_err(EncodeError::Join)
+        .and_then(|result| result.map_err(EncodeError::Prepare));
     EncodeCompletion { identity, result }
 }
 

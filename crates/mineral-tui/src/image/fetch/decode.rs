@@ -7,6 +7,7 @@ use image::{DynamicImage, RgbaImage};
 use isahc::HttpClient;
 use mineral_model::{MediaUrl, SourceKind};
 use mineral_persist::CacheIndex;
+use mineral_runtime::Spawner;
 
 use crate::image::CoverFingerprint;
 use crate::image::colors::extract_palette;
@@ -21,14 +22,16 @@ pub(super) async fn fetch_original(
     url: &MediaUrl,
     client: &HttpClient,
     cache: Option<&Arc<CacheIndex>>,
+    spawner: &Spawner,
 ) -> Result<RgbaImage, OriginalImageError> {
     let bytes = load_source(source, url, client, cache)
         .await
         .ok_or(OriginalImageError::Source)?;
-    let image = tokio::task::spawn_blocking(move || {
-        image::load_from_memory(&bytes).map(DynamicImage::into_rgba8)
-    })
-    .await??;
+    let image = spawner
+        .spawn_blocking("tui.cover.original", move || {
+            image::load_from_memory(&bytes).map(DynamicImage::into_rgba8)
+        })
+        .await??;
     Ok(image)
 }
 
@@ -48,7 +51,7 @@ pub(super) struct DecodedCover {
 ///
 /// 命中:读盘原始压缩字节 → 解码。未命中(仅 Remote):下载 → 解码，并把下载字节写回
 /// 缓存(`<source>/<hash>.<ext>`)。解码是 CPU 密集活儿，经
-/// [`tokio::task::spawn_blocking`] 落 blocking 池，
+/// [`Spawner::spawn_blocking`] 落 blocking 池，
 /// 不占 runtime worker。Local:直接读盘解码,不进缓存。
 ///
 /// # Params:
@@ -58,6 +61,7 @@ pub(super) struct DecodedCover {
 ///   - `cache`: 磁盘缓存(可缺;`None` 直连不缓存)
 ///   - `cfg`: 封面段配置(kmeans)
 ///   - `pixels`: 提交请求时的解码目标
+///   - `spawner`: 下载 worker 所在的 runtime
 ///
 /// # Return:
 ///   解码后的图 + 色板;任一步失败返回 `None`。
@@ -68,11 +72,13 @@ pub(super) async fn fetch_and_decode(
     cache: Option<&Arc<CacheIndex>>,
     cfg: &Arc<CoverConfig>,
     pixels: CoverDecodePixelsConfig,
+    spawner: &Spawner,
 ) -> Option<DecodedCover> {
     let source_bytes = load_source(source, url, client, cache).await?;
     let cfg = Arc::clone(cfg);
 
-    let decoded = tokio::task::spawn_blocking(
+    let decoded = spawner.spawn_blocking(
+        "tui.cover.decode",
         move || -> Result<DecodedCover, crate::image::decode::Error> {
             let image = crate::image::decode::display(&source_bytes, &pixels)?;
             mineral_log::debug!(target: "cover",
@@ -87,10 +93,9 @@ pub(super) async fn fetch_and_decode(
                 palette,
             })
         },
-    )
-    .await;
+    );
 
-    match decoded {
+    match decoded.await {
         Ok(Ok(decoded)) => Some(decoded),
         Ok(Err(e)) => {
             mineral_log::warn!(target: "cover", url = %url, error = mineral_log::chain(&e), "decode failed");

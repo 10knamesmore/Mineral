@@ -11,6 +11,7 @@ use mineral_protocol::{
     AdvanceSubscription, DownloadId, DownloadTarget, Event, QueueContextWire, QueueOp,
     ReadActivity, ReadIntent, Request, SubscriptionId, SubscriptionTopic,
 };
+use mineral_runtime::Spawner;
 
 use super::completion::{Completion, CompletionQueue};
 use super::port::{Backend, PlaybackCommand};
@@ -20,6 +21,9 @@ pub(crate) struct ClientBackend {
     /// 会话 client。
     client: Client,
 
+    /// 在会话所属的 runtime 上等待操作回执。
+    spawner: Spawner,
+
     /// 完成事件队列。
     completions: Arc<CompletionQueue>,
 }
@@ -27,9 +31,10 @@ pub(crate) struct ClientBackend {
 impl ClientBackend {
     /// 接管已建立订阅的客户端会话。
     #[must_use]
-    pub(crate) fn new(client: Client) -> Self {
+    pub(crate) fn new(client: Client, spawner: Spawner) -> Self {
         Self {
             client,
+            spawner,
             completions: CompletionQueue::new(),
         }
     }
@@ -43,14 +48,9 @@ impl ClientBackend {
         let queue = Arc::clone(&self.completions);
         match pending {
             Ok(pending) => {
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    handle.spawn(async move {
-                        queue.push(wrap(pending.outcome().await));
-                    });
-                } else {
-                    // 没有 runtime 就无法等待结果;丢弃结果句柄并记录警告。
-                    mineral_log::warn!(target: "tui", "无 tokio runtime,操作结论无法回流");
-                }
+                self.spawner.spawn("tui.backend.pending", async move {
+                    queue.push(wrap(pending.outcome().await));
+                });
             }
             Err(error) => {
                 queue.push(wrap(Outcome::Unknown {

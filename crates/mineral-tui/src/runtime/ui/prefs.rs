@@ -5,8 +5,9 @@
 
 use std::sync::Arc;
 
-use crate::persistence::TuiStore;
+use mineral_runtime::Spawner;
 
+use crate::persistence::TuiStore;
 use crate::runtime::state::LyricExtra;
 use crate::runtime::track_pos::{self, TrackPosMap};
 
@@ -98,11 +99,11 @@ impl UiPrefs {
     ///   - `extra`: 当前档位
     pub fn save_lyric_extra(&self, extra: LyricExtra) {
         let Some(store) = &self.store else { return };
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        let Ok(spawner) = Spawner::try_current() else {
             return;
         };
         let store = Arc::clone(store);
-        handle.spawn(async move {
+        spawner.spawn("tui.prefs.lyric_extra", async move {
             if let Err(e) = store.set_pref(LYRIC_EXTRA_KEY, extra.name()).await {
                 mineral_log::warn!(target: "prefs", error = mineral_log::chain(&e), "歌词副轨档落盘失败");
             }
@@ -118,7 +119,7 @@ impl UiPrefs {
     ///   - `map`: 当前内存表
     pub fn save_track_positions(&self, map: &TrackPosMap) {
         let Some(store) = &self.store else { return };
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        let Ok(spawner) = Spawner::try_current() else {
             return;
         };
         let rows = match track_pos::to_rows(map) {
@@ -129,7 +130,7 @@ impl UiPrefs {
             }
         };
         let store = Arc::clone(store);
-        handle.spawn(async move {
+        spawner.spawn("tui.prefs.track_positions", async move {
             if let Err(e) = store.replace_track_positions(&rows).await {
                 mineral_log::warn!(target: "prefs", error = mineral_log::chain(&e), "歌单位置记忆表落盘失败");
             }

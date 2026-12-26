@@ -10,6 +10,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use mineral_runtime::Spawner;
 use tokio::signal::unix::{SignalKind, signal};
 
 /// 安装退出信号监听失败。
@@ -30,7 +31,7 @@ pub enum Error {
 
 /// 起后台 task 监听退出信号,返回 shutdown 标志(收到信号后变 `true`)。
 ///
-/// 必须在 tokio runtime 上下文里调用(`signal` / `tokio::spawn` 都依赖它)。
+/// 必须在 Tokio runtime 上下文里注册信号并启动监听任务。
 /// 日志在 task 内打 —— 普通 async 代码,既安全又能直接带上信号名。
 ///
 /// # Return:
@@ -42,7 +43,7 @@ pub(crate) fn spawn_watcher() -> Result<Arc<AtomicBool>, Error> {
 
     let flag = Arc::new(AtomicBool::new(false));
     let watch = Arc::clone(&flag);
-    tokio::spawn(async move {
+    Spawner::current().spawn("tui.signal.watch", async move {
         let name = tokio::select! {
             _ = term.recv() => "SIGTERM",
             _ = interrupt.recv() => "SIGINT",

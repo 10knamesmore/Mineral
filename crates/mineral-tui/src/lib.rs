@@ -27,6 +27,7 @@ use std::time::Duration;
 use mineral_client::Client;
 use mineral_client::operation::SubmitError;
 use mineral_protocol::{Subscription, SubscriptionTopic};
+use mineral_runtime::Spawner;
 
 use app::App;
 use image::fetch::CoverFetcher;
@@ -76,10 +77,12 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// 这次求值产生的配置用于构造客户端资源，同一个 VM 保留到 App 中执行复制回调。
 pub async fn run() -> Result<()> {
     let config_path = mineral_paths::config_dir()?.join("tui.lua");
-    let startup =
-        tokio::task::spawn_blocking(move || runtime::tui_script::TuiStartup::load(config_path))
-            .await
-            .map_err(Error::ConfigTask)??;
+    let startup = Spawner::current()
+        .spawn_blocking("tui.config.load", move || {
+            runtime::tui_script::TuiStartup::load(config_path)
+        })
+        .await
+        .map_err(Error::ConfigTask)??;
     let cfg = Arc::clone(&startup.config);
     // tui.db 一次打开,封面缓存索引与 UI 偏好共用一个连接池;打不开整体降级
     // (封面不缓存、偏好不存不读),其余照常。
@@ -159,7 +162,7 @@ async fn run_app(
     tui.manage_kitty_images(kitty_images);
     let images = ImageEngine::new(Arc::clone(&cfg), cover_fetcher, graphics, cell_pixels);
     let mut app = App::new(
-        Arc::new(ClientBackend::new(client)),
+        Arc::new(ClientBackend::new(client, Spawner::current())),
         bootstrap,
         images,
         tui.launch_cursor(),
