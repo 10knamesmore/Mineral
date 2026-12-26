@@ -20,6 +20,7 @@ use tokio::task::JoinHandle;
 use mineral_log::chain;
 use mineral_model::{Song, SourceKind};
 use mineral_protocol::PlaybackOrigin as WirePlaybackOrigin;
+use mineral_runtime::Spawner;
 use mineral_stats::{
     Actor, AudioBackend, BehaviorEvent, FinishReason, LifecyclePhase, LifecycleWho,
     PlayAudioSnapshot, PlayOrigin, PlayRecord, PlaybackOrigin, QueueContext, Retention,
@@ -228,7 +229,10 @@ impl StatsRecorder {
     pub fn spawn(store: StatsStore, params: StatsParams) -> (Self, JoinHandle<()>) {
         let params = Arc::new(ArcSwap::from_pointee(params));
         let (tx, rx) = mpsc::channel::<StatsCommand>(CHANNEL_CAPACITY);
-        let handle = tokio::spawn(run(rx, store.clone(), Arc::clone(&params)));
+        let handle = Spawner::current().spawn(
+            "server.stats.recorder",
+            run(rx, store.clone(), Arc::clone(&params)),
+        );
         (
             Self {
                 params,

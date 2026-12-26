@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use mineral_protocol::{Event, FailureNotice, TextSpan, ToastKind};
+use mineral_runtime::Spawner;
 use mineral_script::{ScriptHost, ScriptRuntime, ScriptSender, install_daemon_api};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -30,15 +31,17 @@ pub fn spawn_script_reloader(
     sender: ScriptSender,
     parts: ScriptReloadParts,
 ) {
-    tokio::spawn(async move {
-        let initialized = tokio::task::spawn_blocking(move || Reloader {
-            last: mtime_of(&daemon_path),
-            path: daemon_path,
-            runtime,
-            sender,
-            parts,
-        })
-        .await;
+    let spawner = Spawner::current();
+    spawner.clone().spawn("server.script.reload", async move {
+        let initialized = spawner
+            .spawn_blocking("server.script.reload.init", move || Reloader {
+                last: mtime_of(&daemon_path),
+                path: daemon_path,
+                runtime,
+                sender,
+                parts,
+            })
+            .await;
         let mut reloader = match initialized {
             Ok(reloader) => reloader,
             Err(error) => {
@@ -48,11 +51,12 @@ pub fn spawn_script_reloader(
         };
         loop {
             tokio::time::sleep(POLL_INTERVAL).await;
-            let polled = tokio::task::spawn_blocking(move || {
-                reloader.poll();
-                reloader
-            })
-            .await;
+            let polled = spawner
+                .spawn_blocking("server.script.reload.poll", move || {
+                    reloader.poll();
+                    reloader
+                })
+                .await;
             reloader = match polled {
                 Ok(reloader) => reloader,
                 Err(error) => {

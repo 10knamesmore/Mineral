@@ -8,6 +8,7 @@ use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
 use mineral_channel_core::MusicChannel;
 use mineral_model::Song;
+use mineral_runtime::Spawner;
 use rustc_hash::FxHashMap;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
@@ -58,13 +59,18 @@ impl TaggingQueue {
         }
         let (tx, rx) = unbounded_channel();
         let shutdown = CancellationToken::new();
-        tokio::spawn(run_tagging(
-            rx,
-            channels.to_vec(),
-            http.cloned(),
-            workers.max(1),
-            shutdown.clone(),
-        ));
+        let spawner = Spawner::current();
+        spawner.spawn(
+            "server.tagging.queue",
+            run_tagging(
+                rx,
+                channels.to_vec(),
+                http.cloned(),
+                workers.max(1),
+                shutdown.clone(),
+                spawner.clone(),
+            ),
+        );
         Self {
             tx: Some(tx),
             shutdown,
@@ -93,12 +99,14 @@ async fn run_tagging(
     http: Option<reqwest::Client>,
     concurrency: usize,
     shutdown: CancellationToken,
+    spawner: Spawner,
 ) {
     let album_cache = assemble::AlbumCache::default();
     let channels = channels.as_slice();
     let http = http.as_ref();
     let album_cache = &album_cache;
     let shutdown = &shutdown;
+    let spawner = &spawner;
     let mut pending = VecDeque::new();
     let mut waiters = FxHashMap::<PathBuf, Vec<oneshot::Sender<()>>>::default();
     let mut running = FuturesUnordered::new();
@@ -110,7 +118,7 @@ async fn run_tagging(
                 break;
             };
             running.push(async move {
-                process(&job, channels, http, album_cache, shutdown).await;
+                process(&job, channels, http, album_cache, shutdown, spawner).await;
                 job.path
             });
         }

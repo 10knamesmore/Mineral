@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use mineral_channel_core::MusicChannel;
+use mineral_runtime::Spawner;
 use tokio_util::sync::CancellationToken;
 
 use super::assemble;
@@ -24,6 +25,7 @@ pub(super) async fn process(
     http: Option<&reqwest::Client>,
     album_cache: &assemble::AlbumCache,
     shutdown: &CancellationToken,
+    spawner: &Spawner,
 ) {
     let song = &job.song;
     let Some(channel) = channels.iter().find(|ch| ch.source() == song.source()) else {
@@ -36,7 +38,11 @@ pub(super) async fn process(
         tags = assemble::collect(channel.as_ref(), http, song, album_cache) => tags,
     };
     let path = job.path.clone();
-    let result = tokio::task::spawn_blocking(move || write::write_tags(&path, &tags)).await;
+    let result = spawner
+        .spawn_blocking("server.tagging.write", move || {
+            write::write_tags(&path, &tags)
+        })
+        .await;
     match result {
         Ok(Ok(write::WriteOutcome::Tagged)) => {
             mineral_log::info!(target: "tagging", song_id = song.id.as_str(), path = %job.path.display(), "已写入内嵌 tag");

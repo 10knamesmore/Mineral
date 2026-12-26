@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use mineral_model::{BitRate, Song};
 use mineral_playback::{OpenOptions, PlaybackRegistry, PlaybackRequest};
 use mineral_protocol::{DownloadFailure, DownloadId};
+use mineral_runtime::Spawner;
 use tokio_util::sync::CancellationToken;
 
 use super::environment::DownloadEnv;
@@ -275,18 +276,19 @@ pub(crate) async fn download_song(
     let progress_reporter = Arc::clone(&reporter);
     let cancellation = attempt.cancellation.clone();
     let part_for_write = part.clone();
-    let write_result = tokio::task::spawn_blocking(move || {
-        drain_opened(
-            reader,
-            &part_for_write,
-            export_quality,
-            byte_len,
-            &cancellation,
-            &progress_reporter,
-            speed_tick,
-        )
-    })
-    .await?;
+    let write_result = Spawner::current()
+        .spawn_blocking("server.download.writer", move || {
+            drain_opened(
+                reader,
+                &part_for_write,
+                export_quality,
+                byte_len,
+                &cancellation,
+                &progress_reporter,
+                speed_tick,
+            )
+        })
+        .await?;
     if let Err(error) = write_result {
         remove_owned_partial(&part).await;
         return Err(error);
