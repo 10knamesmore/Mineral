@@ -1,10 +1,12 @@
 [package]
-name = "mineral-runtime"
-version.workspace = true
-edition.workspace = true
+name        = "mineral-runtime"
+description = "Mineral 宿主运行时与后台任务调度"
+version.workspace      = true
+edition.workspace      = true
+license.workspace      = true
+repository.workspace   = true
+authors.workspace      = true
 rust-version.workspace = true
-license.workspace = true
-publish = false
 
 [dependencies]
 tokio.workspace = true
