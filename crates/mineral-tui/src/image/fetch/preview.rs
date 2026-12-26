@@ -75,7 +75,8 @@ pub(super) async fn fetch_preview(
                             pixels,
                             cells,
                             cell_fit,
-                        } => HalfblockImage::encode(image, pixels, cells, cell_fit),
+                            edge,
+                        } => HalfblockImage::encode(image, pixels, cells, cell_fit, edge),
                         PreviewTarget::Thumbnail { pixels } => {
                             HalfblockImage::thumbnail(image, pixels)
                         }

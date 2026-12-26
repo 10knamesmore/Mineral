@@ -3,6 +3,8 @@
 use crate::config::CoverCellFit;
 use mineral_model::MediaUrl;
 
+use super::edge::EdgeFilter;
+
 /// 图片在终端中的目标像素尺寸。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct PixelSize {
@@ -55,6 +57,8 @@ pub(crate) enum PreviewTarget {
 
         /// 本次请求使用的图片边缘适配方式。
         cell_fit: CoverCellFit,
+
+        edge: Option<EdgeFilter>,
     },
 
     /// 行内封面的等比采样上限，不补边，最终尺寸由 Kitty placement 决定。
@@ -66,11 +70,13 @@ impl PreviewTarget {
         cells: (u16, u16),
         cell_pixels: (u16, u16),
         cell_fit: CoverCellFit,
+        edge: Option<EdgeFilter>,
     ) -> Self {
         Self::Cover {
             pixels: PixelSize::from_cells(cells, cell_pixels),
             cells,
             cell_fit,
+            edge,
         }
     }
 
@@ -87,7 +93,8 @@ impl PreviewTarget {
                 pixels,
                 cells,
                 cell_fit,
-            } => TerminalImageKey::rasterized(identity, pixels, cells, cell_fit),
+                edge,
+            } => TerminalImageKey::rasterized(identity, pixels, cells, cell_fit, edge),
             Self::Thumbnail { pixels } => TerminalImageKey::thumbnail(identity, pixels),
         }
     }
@@ -117,8 +124,8 @@ pub(crate) enum ImageIdentity {
 /// 一张终端图片成品的缓存身份。
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum TerminalImageKey {
-    /// 保持原样的 Kitty 源图片；显示尺寸属于 placement。
-    Source(ImageIdentity),
+    /// 保持源尺寸的 Kitty 图片；显示尺寸属于 placement。
+    Source(ImageIdentity, Option<EdgeFilter>),
 
     /// 行内封面的低清像素或 Kitty 成品，由各自的缓存持有，独立于完整解码图。
     Thumbnail {
@@ -142,13 +149,15 @@ pub(crate) enum TerminalImageKey {
 
         /// 图片边缘的适配方式；热更后不能复用另一种方式的成品。
         cell_fit: CoverCellFit,
+
+        edge: Option<EdgeFilter>,
     },
 }
 
 impl TerminalImageKey {
-    /// 构造只按图片身份缓存的源图片键。
-    pub(crate) const fn source(identity: ImageIdentity) -> Self {
-        Self::Source(identity)
+    /// 源尺寸图片可以跨 placement 复用。
+    pub(crate) const fn source(identity: ImageIdentity, edge: Option<EdgeFilter>) -> Self {
+        Self::Source(identity, edge)
     }
 
     /// 构造按低清采样上限缓存的 Kitty 缩略图键。
@@ -163,24 +172,27 @@ impl TerminalImageKey {
     ///   - `pixels`: 目标像素尺寸
     ///   - `cells`: 半块输出的字符网格
     ///   - `cell_fit`: 本次生成使用的格边适配方式
+    ///   - `edge`: 本次生成使用的圆角与边缘处理
     pub(crate) const fn rasterized(
         identity: ImageIdentity,
         pixels: PixelSize,
         cells: (u16, u16),
         cell_fit: CoverCellFit,
+        edge: Option<EdgeFilter>,
     ) -> Self {
         Self::Rasterized {
             identity,
             pixels,
             cells,
             cell_fit,
+            edge,
         }
     }
 
     /// 返回原始图片身份。
     pub(crate) const fn identity(&self) -> &ImageIdentity {
         match self {
-            Self::Source(identity)
+            Self::Source(identity, _)
             | Self::Thumbnail { identity, .. }
             | Self::Rasterized { identity, .. } => identity,
         }
@@ -191,7 +203,7 @@ impl TerminalImageKey {
     pub(crate) const fn cell_fit(&self) -> CoverCellFit {
         match self {
             Self::Rasterized { cell_fit, .. } => *cell_fit,
-            Self::Source(_) | Self::Thumbnail { .. } => CoverCellFit::Contain,
+            Self::Source(..) | Self::Thumbnail { .. } => CoverCellFit::Contain,
         }
     }
 

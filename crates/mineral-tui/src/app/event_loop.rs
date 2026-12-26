@@ -156,25 +156,7 @@ impl App {
 
     /// 推进图片引擎、图片相关预取与封面配色消费。
     fn tick_images(&mut self) {
-        let current_cover = self
-            .state
-            .models
-            .playback
-            .track
-            .as_ref()
-            .and_then(|track| track.cover_url.clone());
-        // 当前曲的进入档位是 server 事实:切歌转场据此定向,`Prev` 之外都按下一首。
-        let advance = self.state.models.playback.advance;
-        let fullscreen_stable = self.state.ui.browse.fullscreen.at_max();
         self.state.resources.images.tick();
-        self.state.ui.cover.tick(
-            current_cover,
-            advance,
-            fullscreen_stable,
-            self.state.resources.images.ready(),
-            self.state.cfg.cover_transition(),
-            *self.state.cfg.animation().frame_tick_ms(),
-        );
         let queue_covers = self.overlays.queue_cover_candidates(&self.state);
         crate::runtime::prefetch::tick(&mut self.state, &*self.client, queue_covers);
         self.sync_cover_palette();

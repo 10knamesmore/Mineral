@@ -34,15 +34,15 @@ pub(crate) fn draw(
     };
 
     if !cover_in_flight {
-        // Mineral 聚合歌单无自带封面：拼贴就绪时显示合成图，未就绪时留空。
-        let cover = &state.input.collection_cover;
-        state.images.render(
+        state.images.render_main_cover(
             ImageContent::Display {
-                url: cover.as_ref(),
+                url: state.panel.cover.url(),
             },
             cover_area,
             frame.buffer_mut(),
             state.phase,
+            &state.panel.glow,
+            None,
         );
     }
 

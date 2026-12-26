@@ -7,12 +7,15 @@ use ratatui::style::Color;
 use super::frame::{draw_fullscreen_cover, nonempty};
 
 use super::preparation::FrameView;
+use crate::components::layout::browse::now_playing::main_cover;
 use crate::components::layout::browse::{lyrics, spectrum};
 use crate::components::layout::flight;
 use crate::components::layout::search::panel;
 use crate::components::layout::shared::compute::Areas;
 use crate::components::layout::shared::{text, transform};
 use crate::components::layout::transition;
+use crate::image::square_cells;
+use crate::render::anim::lerp_u16;
 use crate::runtime::state::SearchFocus;
 
 /// 浏览与搜索共用一次进度；两列内容在途中交接，封面与播放信息持续移动。
@@ -131,7 +134,10 @@ pub(super) fn fullscreen(frame: &mut Frame<'_>, normal: &Areas, full: &Areas, ap
         lyrics::draw_transition(frame, normal.lyrics, to, &app.lyrics, app.env.theme, raw);
     }
     match cover {
-        Some(cover) => flight::render(frame, cover, eased, app.images, app.vinyl, app.env.theme),
+        Some(cover) => {
+            fullscreen_glow(frame, normal, full, app, eased);
+            flight::render(frame, cover, eased, app.images, app.vinyl, app.env.theme);
+        }
         None => {
             if let Some(area) = areas.cover.and_then(nonempty) {
                 draw_fullscreen_cover(frame, area, app);
@@ -139,6 +145,49 @@ pub(super) fn fullscreen(frame: &mut Frame<'_>, normal: &Areas, full: &Areas, ap
         }
     }
     persistent_transport(frame, areas.transport, app);
+}
+
+fn fullscreen_glow(
+    frame: &mut Frame<'_>,
+    normal: &Areas,
+    full: &Areas,
+    app: &FrameView<'_>,
+    progress: u16,
+) {
+    let settings = app.env.config.cover().glow().flight();
+    if !*settings.enabled() {
+        return;
+    }
+    let (Some([from, _, _]), Some(to)) = (normal.right.and_then(main_cover::sections), full.cover)
+    else {
+        return;
+    };
+    // 离开面板后放宽裁切，让光晕在屏幕上自然衰减；两端仍与面板边界重合。
+    let slot = transform::lerp_rect(from, to, progress);
+    let clip = transform::lerp_rect(slot, frame.area(), progress.min(1000 - progress));
+    let source = app.images.square_area(app.images.browse_cover_area(from));
+    let destination = if app.playing.is_some() {
+        app.images.square_area(app.images.fullscreen_cover_area(to))
+    } else {
+        square_cells(to)
+    };
+    let glow = app
+        .selected
+        .panel
+        .glow
+        .flight(app.cover_glow, source, destination, progress);
+    let t = f32::from(progress) / 1000.0;
+    let spread = 1.0 + (settings.spread().max(0.0) - 1.0) * 4.0 * t * (1.0 - t);
+    let pulse = app
+        .ambient_pulse
+        .level_permille(app.env.config.ambient().pulse());
+    app.images.paint_glow(
+        &glow,
+        clip,
+        frame.buffer_mut(),
+        Some(lerp_u16(0, pulse, progress)),
+        spread,
+    );
 }
 
 /// 全屏退场面板只改变可见窗口，不让临时宽高重新排版正文。

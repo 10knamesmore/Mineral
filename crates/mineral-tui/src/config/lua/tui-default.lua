@@ -199,6 +199,25 @@ return {
   cover = {
     protocol = "auto",
     cell_fit = "crop",
+    edge = {
+      enabled = true,
+      mode = "blur_feather",
+      width_pct = 5.2,
+      blur_pct = 4.0,
+      radius_pct = 8.2,
+    },
+    glow = {
+      enabled = true,
+      intensity = 0.4,
+      sigma = 0.2,
+      padding = 0.1,
+      under_cover = true,
+      browse = { enabled = true, fade_ms = 250 },
+      fullscreen = { enabled = true, fade_ms = 700 },
+      drift = { enabled = true, strength_pct = 45.0, cycle_secs = 12.0, color_shift_pct = 12.0 },
+      pulse = { enabled = true, intensity = 0.2, sigma = 0.25 },
+      flight = { enabled = true, spread = 1.0 },
+    },
     http_timeout_secs = 30,
     debounce_ms = 32,
     download_workers = 12,
@@ -226,6 +245,7 @@ return {
     enabled = true,
     style = "fade",
     duration_ms = 350,
+    slide = { gap = 2, high_resolution = true },
     zoom = {
       scale = 1.12,
     },

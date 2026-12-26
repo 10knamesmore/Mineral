@@ -37,21 +37,22 @@ pub(super) fn draw(
     // 两端本来就是同一张封面(URL 相同,或 Netease 那种同图多 URL 的内容指纹相同)时没有
     // 可看的交叉渐变:按稳态贴成品图,免得中途把已经清晰的图退回 halfblock 再闪回来。
     if same_picture(state, from.as_ref(), to) {
-        state.images.render(
+        state.images.render_main_cover(
             ImageContent::Display { url: from.as_ref() },
             cover_area,
             frame.buffer_mut(),
             ImageRenderPhase::Stable,
+            &state.panel.glow,
+            None,
         );
         return;
     }
-    let square = state.images.square_area(cover_area);
 
     if let (Some(from), Some(to)) = (&from, &to)
         && state.images.contains_decoded(from)
         && state.images.contains_decoded(to)
     {
-        state.images.render(
+        state.images.render_main_cover(
             ImageContent::Blend {
                 from,
                 to,
@@ -60,13 +61,24 @@ pub(super) fn draw(
                 // 视图切换没有推进档位:两端是同一首歌 / 两张不同选中项的封面。
                 advance: None,
             },
-            square,
+            cover_area,
             frame.buffer_mut(),
-            ImageRenderPhase::Resizing,
+            ImageRenderPhase::Stable,
+            &state.panel.glow,
+            None,
         );
     } else {
         // Blend 缺一张完整图时会直接显示目标图；分开绘制可保留真实 preview，
         // 并让没有可用像素的一端渐变到当前背景。
+        state
+            .images
+            .paint_glow(&state.panel.glow, cover_area, frame.buffer_mut(), None, 1.0);
+        let cover_area = state.images.browse_cover_area(cover_area);
+        let square = state.images.square_area(cover_area);
+        if state.images.is_kitty() {
+            state.images.render_motion(square, frame.buffer_mut());
+            return;
+        }
         let from = cover_cells(state, cover_area, from.as_ref());
         let to = cover_cells(state, cover_area, to);
         fade_available_cells(frame.buffer_mut(), square, &from, &to, progress, theme);

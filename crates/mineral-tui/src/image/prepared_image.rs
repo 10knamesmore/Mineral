@@ -11,7 +11,7 @@ use crate::config::CoverCellFit;
 use crate::image::graphics::{GraphicsProtocol, TerminalGraphics};
 use crate::image::key::TerminalImageKey;
 use crate::image::kitty::shared_memory;
-use crate::image::kitty::{KittyImage, KittyImageHandle};
+use crate::image::kitty::{CoverRaster, KittyImage, KittyImageHandle};
 use crate::image::resize::{self, PixelFit, scale_to_pixels, thumbnail};
 
 /// 终端图片编码失败。
@@ -52,39 +52,51 @@ impl PreparedImage {
         key: &TerminalImageKey,
         graphics: &TerminalGraphics,
     ) -> Result<Self, Error> {
-        let fitted = match key {
-            TerminalImageKey::Source(_) => {
+        let (fitted, edge) = match key {
+            TerminalImageKey::Source(_, None) => {
                 return Ok(Self::Kitty(KittyImage::encode(source, graphics)?));
             }
+            TerminalImageKey::Source(_, Some(edge)) => (source.to_rgba8(), Some(*edge)),
             TerminalImageKey::Thumbnail { pixels, .. } => {
-                thumbnail(source, pixels.width(), pixels.height())?
+                let image = thumbnail(source, pixels.width(), pixels.height())?;
+                return Ok(Self::Kitty(KittyImage::encode(&image, graphics)?));
             }
             TerminalImageKey::Rasterized {
                 pixels,
                 cells,
                 cell_fit,
+                edge,
                 ..
             } => {
                 if graphics.protocol() == GraphicsProtocol::Halfblocks {
                     return Ok(Self::Halfblock(HalfblockImage::encode(
-                        source, *pixels, *cells, *cell_fit,
+                        source, *pixels, *cells, *cell_fit, *edge,
                     )?));
                 }
                 // Kitty placement 保持源比例；截边和拉伸必须先改变上传像素。
-                match cell_fit {
-                    CoverCellFit::Crop => {
-                        DynamicImage::ImageRgba8(scale_to_pixels(source, *pixels, PixelFit::Crop)?)
+                let image = match cell_fit {
+                    CoverCellFit::Crop => scale_to_pixels(source, *pixels, PixelFit::Crop)?,
+                    CoverCellFit::Stretch => scale_to_pixels(source, *pixels, PixelFit::Stretch)?,
+                    CoverCellFit::Contain => {
+                        thumbnail(source, pixels.width(), pixels.height())?.into_rgba8()
                     }
-                    CoverCellFit::Stretch => DynamicImage::ImageRgba8(scale_to_pixels(
-                        source,
-                        *pixels,
-                        PixelFit::Stretch,
-                    )?),
-                    CoverCellFit::Contain => thumbnail(source, pixels.width(), pixels.height())?,
-                }
+                };
+                (image, *edge)
             }
         };
-        Ok(Self::Kitty(KittyImage::encode(&fitted, graphics)?))
+        let blurred = edge.and_then(|filter| filter.blurred(&fitted));
+        let image = DynamicImage::ImageRgba8(fitted);
+        let display = edge.map(|filter| {
+            let mut pixels = image.to_rgba8();
+            filter.apply_visible(&mut pixels, blurred.as_ref(), 0, image.width());
+            DynamicImage::ImageRgba8(pixels)
+        });
+        let mut kitty = KittyImage::encode(display.as_ref().unwrap_or(&image), graphics)?;
+        kitty.raster = Some(CoverRaster {
+            fitted: image.into_rgba8(),
+            blurred,
+        });
+        Ok(Self::Kitty(kitty))
     }
 
     /// 为行内转场保留 Kitty 图片；半块字符成品不提供行内缩略图。
@@ -160,9 +172,15 @@ mod tests {
         ] {
             let identity = ImageIdentity::Url(MediaUrl::remote("https://example.com/cover.png")?);
             let key = if cell_fit == CoverCellFit::Contain {
-                TerminalImageKey::source(identity)
+                TerminalImageKey::source(identity, None)
             } else {
-                TerminalImageKey::rasterized(identity, pixels, (area.width, area.height), cell_fit)
+                TerminalImageKey::rasterized(
+                    identity,
+                    pixels,
+                    (area.width, area.height),
+                    cell_fit,
+                    None,
+                )
             };
             let mut image = PreparedImage::encode(&source, &key, &graphics)?;
             let mut buffer = Buffer::empty(area);

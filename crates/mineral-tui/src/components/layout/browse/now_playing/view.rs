@@ -69,6 +69,8 @@ impl crate::components::lifecycle::PaintView for NowPlayingView<'_> {
         inputs.observe(&self.input.duration_ms);
         inputs.observe(&self.input.switch.raw());
         inputs.observe(&self.phase);
+        self.images.glow_dependencies(&self.panel.glow, inputs);
+        inputs.observe(&self.panel.cover.progress());
         self.panel
             .title
             .dependencies(inputs, self.frame.config.animation(), self.frame.now);
@@ -76,6 +78,7 @@ impl crate::components::lifecycle::PaintView for NowPlayingView<'_> {
             inputs,
             [
                 self.input.collection_cover.clone(),
+                self.panel.cover.url().cloned(),
                 self.input
                     .track
                     .and_then(|entry| entry.data.song.cover_url.clone()),

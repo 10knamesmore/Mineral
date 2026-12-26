@@ -54,7 +54,8 @@ fn fullscreen_end(full: &Areas, state: &AppState) -> Option<FlightEnd> {
         });
     };
     let url = track.cover_url.clone()?;
-    resolve_end(area, url, state)
+    let target = state.resources.images.ready().fullscreen_cover_area(area);
+    resolve_end(target, url, state)
 }
 
 /// browse 端:now_playing 面板内主封面区 + 当前选中实体封面(几何与面板绘制共享同一源)。
@@ -62,7 +63,8 @@ fn browse_end(normal: &Areas, state: &AppState) -> Option<FlightEnd> {
     let panel = normal.right?;
     let [cover_area, _, _] = main_cover::sections(panel)?;
     let url = crate::view::now_playing::url(state)?;
-    resolve_end(cover_area, url, state)
+    let target = state.resources.images.ready().browse_cover_area(cover_area);
+    resolve_end(target, url, state)
 }
 
 /// search 端:detail 面板头图区 + 栈顶帧实体封面(几何与面板绘制共享同一源)。

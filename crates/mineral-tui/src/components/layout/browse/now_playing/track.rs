@@ -40,13 +40,15 @@ pub(crate) fn draw(
     };
 
     if !cover_in_flight {
-        state.images.render(
+        state.images.render_main_cover(
             ImageContent::Display {
-                url: song.cover_url.as_ref(),
+                url: state.panel.cover.url(),
             },
             cover_area,
             frame.buffer_mut(),
             state.phase,
+            &state.panel.glow,
+            None,
         );
     }
 

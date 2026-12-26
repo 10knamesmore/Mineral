@@ -2,7 +2,7 @@
 //!
 //! 渲染线程只提交缓存未命中的请求；worker 在 blocking pool 中完成格边适配与编码。
 //! worker 使用启动时固定的图片协议，请求携带目标尺寸与格边策略。Kitty 原样模式复用
-//! 原图，行内封面使用低清像素；编码期间继续显示 halfblock，不等待后台任务。
+//! 原图，行内封面使用低清像素；编码期间主线程继续绘制已就绪的图片。
 
 use std::sync::Arc;
 
@@ -181,6 +181,7 @@ mod tests {
             PixelSize::from_cells((target.width, target.height), (8, 16)),
             (target.width, target.height),
             crate::config::CoverCellFit::Contain,
+            None,
         );
         encoder.request(EncodeRequest {
             identity: EncodeIdentity {
@@ -225,9 +226,8 @@ mod tests {
         let source = image::DynamicImage::ImageRgb8(image::RgbImage::new(3000, 3000));
         let mut keys = Vec::new();
         for title in ["swiss-army-romance", "places-you-have-come-to-fear"] {
-            let key = TerminalImageKey::source(ImageIdentity::Url(MediaUrl::remote(&format!(
-                "https://example.com/{title}.jpg"
-            ))?));
+            let url = MediaUrl::remote(&format!("https://example.com/{title}.jpg"))?;
+            let key = TerminalImageKey::source(ImageIdentity::Url(url), None);
             let image = PreparedImage::Kitty(KittyImage::encode(&source, &graphics)?);
             let bytes = image.resident_bytes();
             assert!(

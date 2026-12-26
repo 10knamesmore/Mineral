@@ -5,7 +5,7 @@ use mineral_config_macros::config_section;
 /// 氛围背景配置。
 #[config_section]
 pub struct AmbientConfig {
-    /// 是否启用
+    /// 是否启用全屏氛围背景
     enabled: bool,
 
     /// 渐变场浓度 0-1:0 = 纯主题底色

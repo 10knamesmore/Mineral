@@ -29,20 +29,27 @@ impl PaintView for RootLayer<'_> {
         inputs.observe(&(self.full, self.search));
         inputs.observe(&app.ambient_reveal.progress());
         let ambient_cfg = env.config.ambient();
-        if app.ambient_reveal.active() && (*ambient_cfg.enabled() || !app.ambient.settled_at_base())
-        {
+        let background = app.ambient_reveal.active()
+            && (*ambient_cfg.enabled() || !app.ambient.settled_at_base());
+        if background {
             inputs.observe(app.ambient);
-            if *ambient_cfg.pulse().enabled() {
-                inputs.observe(&app.ambient_pulse.level_permille(ambient_cfg.pulse()));
-            }
+        }
+        let glow = env.config.cover().glow();
+        let reactive_cover =
+            self.full && *glow.enabled() && *glow.fullscreen().enabled() && *glow.pulse().enabled();
+        if (background && *ambient_cfg.pulse().enabled()) || reactive_cover {
+            inputs.observe(&app.ambient_pulse.level_permille(ambient_cfg.pulse()));
         }
         if self.full {
             inputs.optional(app.playing);
             inputs.optional(app.cover_transition);
+            inputs.observe(&app.fullscreen_cover.progress());
+            app.images.glow_dependencies(app.cover_glow, inputs);
             app.images.dependencies(
                 inputs,
                 [
                     app.playing.and_then(|song| song.cover_url.clone()),
+                    app.fullscreen_cover.url().cloned(),
                     app.cover_transition
                         .map(|transition| transition.from_url.clone()),
                     app.cover_transition

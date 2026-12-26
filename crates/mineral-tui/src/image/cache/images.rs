@@ -275,6 +275,7 @@ mod tests {
                 PixelSize::from_cells(dims, (1, 1)),
                 dims,
                 crate::config::CoverCellFit::Contain,
+                None,
             ),
             protocol,
             bytes,
@@ -288,6 +289,7 @@ mod tests {
             PixelSize::from_cells(dims, (1, 1)),
             dims,
             crate::config::CoverCellFit::Contain,
+            None,
         ))
     }
 
@@ -303,6 +305,7 @@ mod tests {
             PixelSize::from_cells(dims, (1, 1)),
             dims,
             crate::config::CoverCellFit::Contain,
+            None,
         );
         cache.observe(&key);
         if let Some(image) = cache.get(&key) {

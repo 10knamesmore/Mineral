@@ -42,6 +42,7 @@ impl crate::components::lifecycle::Prepare for NowPlaying {
         let Some([cover_area, kv, _]) = super::main_cover::sections(area) else {
             return;
         };
+        let cover_area = images.ready().browse_cover_area(cover_area);
         if !input.switch.at_min()
             && let Some(entry) = input.track
         {
@@ -52,16 +53,36 @@ impl crate::components::lifecycle::Prepare for NowPlaying {
                 now,
             );
         }
-        if cover_in_flight {
-            return;
-        }
         let from = input.collection_cover.as_ref();
         let to = input
             .track
             .and_then(|entry| entry.data.song.cover_url.as_ref());
+        let selected = match input.switch.current() {
+            View::Collections => from,
+            View::Tracks => to,
+        };
+        let glow = cx.frame.config.cover().glow().browse();
+        images.ready().prepare_glow(
+            &mut self.glow,
+            cover_area,
+            selected,
+            glow.enabled().then_some(*glow.fade_ms()),
+            cx.advance,
+        );
+        if cover_in_flight {
+            return;
+        }
         if input.switch.at_min() || input.switch.at_max() {
             let url = if input.switch.at_min() { from } else { to };
-            images.display(url, cover_area, phase);
+            let transition = cx.frame.config.cover_transition();
+            self.cover.select(
+                images.ready(),
+                cover_area,
+                url,
+                transition.enabled().then_some(*transition.duration_ms()),
+                cx.advance,
+            );
+            self.cover.prepare(images, url, cover_area, phase);
             if input.switch.at_min()
                 && let Some(url) = &input.upcoming_cover
             {
@@ -78,9 +99,15 @@ impl crate::components::lifecycle::Prepare for NowPlaying {
             images.display(from, cover_area, ImageRenderPhase::Stable);
         } else {
             for url in [from, to].into_iter().flatten() {
-                images.display(Some(url), cover_area, ImageRenderPhase::Resizing);
+                images.visible(url);
                 images.prewarm(url, cover_area);
             }
+            images.cover_fade(
+                from.map(|url| (url, cover_area)),
+                to.map(|url| (url, cover_area)),
+                images.ready().square_area(cover_area),
+                input.switch.eased_in_out(),
+            );
         }
     }
 }
