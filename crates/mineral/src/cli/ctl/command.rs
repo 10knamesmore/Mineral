@@ -475,6 +475,49 @@ fn parse_volume_absolute(raw: &str) -> Result<u8, ParseError> {
         })
 }
 
+/// 自建歌单管理命令，按完整来源身份定位。
+#[derive(Subcommand, Debug, Clone)]
+pub enum PlaylistCommand {
+    /// rename a saved playlist
+    Rename {
+        /// qualified playlist id (source:id)
+        #[arg(value_parser = parse_playlist_id)]
+        id: mineral_model::PlaylistId,
+
+        /// new playlist name
+        name: String,
+    },
+
+    /// delete a saved playlist, keeping songs and playback intact
+    Delete {
+        /// qualified playlist id (source:id)
+        #[arg(value_parser = parse_playlist_id)]
+        id: mineral_model::PlaylistId,
+    },
+}
+
+impl PlaylistCommand {
+    /// JSON 信封中的命令路径。
+    pub(super) fn path(&self) -> &'static str {
+        match self {
+            Self::Rename { .. } => "playlist rename",
+            Self::Delete { .. } => "playlist delete",
+        }
+    }
+}
+
+/// CLI 接受完整身份，避免同名歌单定位歧义。
+fn parse_playlist_id(raw: &str) -> Result<mineral_model::PlaylistId, ParseError> {
+    let (source, value) = raw
+        .split_once(':')
+        .filter(|(source, value)| !source.is_empty() && !value.is_empty())
+        .ok_or(ParseError::PlaylistId)?;
+    Ok(mineral_model::PlaylistId::new(
+        mineral_model::SourceKind::from_name(source),
+        value,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{ModeArg, QueueCommand, SeekSpec, VolumeSpec};
@@ -566,47 +609,4 @@ mod tests {
             "queue transform"
         );
     }
-}
-
-/// 自建歌单管理命令，按完整来源身份定位。
-#[derive(Subcommand, Debug, Clone)]
-pub enum PlaylistCommand {
-    /// rename a saved playlist
-    Rename {
-        /// qualified playlist id (source:id)
-        #[arg(value_parser = parse_playlist_id)]
-        id: mineral_model::PlaylistId,
-
-        /// new playlist name
-        name: String,
-    },
-
-    /// delete a saved playlist, keeping songs and playback intact
-    Delete {
-        /// qualified playlist id (source:id)
-        #[arg(value_parser = parse_playlist_id)]
-        id: mineral_model::PlaylistId,
-    },
-}
-
-impl PlaylistCommand {
-    /// JSON 信封中的命令路径。
-    pub(super) fn path(&self) -> &'static str {
-        match self {
-            Self::Rename { .. } => "playlist rename",
-            Self::Delete { .. } => "playlist delete",
-        }
-    }
-}
-
-/// CLI 接受完整身份，避免同名歌单定位歧义。
-fn parse_playlist_id(raw: &str) -> Result<mineral_model::PlaylistId, ParseError> {
-    let (source, value) = raw
-        .split_once(':')
-        .filter(|(source, value)| !source.is_empty() && !value.is_empty())
-        .ok_or(ParseError::PlaylistId)?;
-    Ok(mineral_model::PlaylistId::new(
-        mineral_model::SourceKind::from_name(source),
-        value,
-    ))
 }
