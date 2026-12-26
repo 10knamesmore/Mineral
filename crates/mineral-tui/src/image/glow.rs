@@ -9,6 +9,7 @@ use ratatui::style::Color;
 
 use super::ImageEngine;
 use super::geometry::fitted_area;
+use crate::config::CoverGlowPageConfig;
 use crate::render::anim::{Transition, lerp_u16, ticks16_from_ms};
 use crate::render::color::{lerp_byte, lerp_color};
 use crate::render::theme::permille_of;
@@ -85,13 +86,21 @@ impl GlowFade {
         self.fade.as_ref().map(|fade| fade.anim.raw())
     }
 
-    /// 飞行层只采样两端当前的光晕。待机唱片没有边缘色，随移动淡出曲库光晕。
-    pub(crate) fn flight(&self, full: &Self, destination: Rect, progress: u16) -> Self {
+    /// 仅一端有光时，透明度随页面切换，外框仍跟随封面飞行。
+    pub(crate) fn flight(
+        &self,
+        full: &Self,
+        source: Rect,
+        destination: Rect,
+        progress: u16,
+    ) -> Self {
         let mut visible = GlowFrame::blend(self.visible.as_ref(), full.visible.as_ref(), progress);
-        if full.visible.is_none()
-            && let Some(frame) = &mut visible
-        {
-            frame.move_toward(destination, progress);
+        if let Some(frame) = &mut visible {
+            if full.visible.is_none() {
+                frame.move_toward(destination, progress);
+            } else if self.visible.is_none() {
+                frame.move_toward(source, 1000 - progress);
+            }
         }
         Self {
             visible,
@@ -104,14 +113,13 @@ impl GlowFade {
         images: &ImageEngine,
         area: Rect,
         url: Option<&MediaUrl>,
-        duration_ms: u32,
+        duration_ms: Option<u32>,
         advance: bool,
     ) {
-        let cfg = images.ambient();
-        if !*cfg.enabled() || !*cfg.cover_glow() {
+        let Some(duration_ms) = duration_ms.filter(|_| *images.glow_config().enabled()) else {
             *self = Self::default();
             return;
-        }
+        };
         let destination = self.fade.as_ref().map_or(&self.visible, |fade| &fade.to);
         let target = if let Some(url) = url {
             let (Some(image), Some(edges)) = (images.cache.get(url), images.cache.edges(url))
@@ -193,13 +201,16 @@ impl Glow<'_> {
 
 impl ImageEngine {
     /// 图片准备、页面飞行端点和绘制共用同一个留边后的矩形。
-    pub(super) fn main_cover_area(&self, slot: Rect) -> Rect {
-        let cfg = self.ambient();
-        if !*cfg.enabled() || !*cfg.cover_glow() {
+    pub(super) fn main_cover_area(&self, slot: Rect, page: &CoverGlowPageConfig) -> Rect {
+        let cfg = self.glow_config();
+        if !*cfg.enabled() || !*page.enabled() {
             return slot;
         }
         let side = self.square_area(slot).height;
-        let rows = side / 10;
+        let padding = permille_of(cfg.padding().clamp(0.0, 0.5));
+        let rows = u16::try_from(u32::from(side) * u32::from(padding) / 1000)
+            .unwrap_or(side / 2)
+            .min(side.saturating_sub(1) / 2);
         let (cw, ch) = self.cell_pixels();
         let columns = u32::from(rows) * u32::from(ch) / u32::from(cw.max(1));
         let mut area = slot.inner(Margin {
@@ -216,23 +227,23 @@ impl ImageEngine {
         &self,
         glow: &GlowFade,
         slot: Rect,
-        blending: bool,
         buf: &mut Buffer,
         pulse: Option<u16>,
+        spread: f32,
     ) {
-        let cfg = self.ambient();
+        let cfg = self.glow_config();
         let Some(frame) = &glow.visible else {
             return;
         };
-        if !*cfg.enabled() || !*cfg.cover_glow() || frame.rect.is_empty() {
+        if !*cfg.enabled() || frame.rect.is_empty() {
             return;
         }
         let level = pulse
             .filter(|_| *cfg.pulse().enabled())
             .map_or(0.0, |value| f32::from(value) / 1000.0);
-        let depth = cfg.pulse().depth();
+        let depth = cfg.pulse();
         let intensity = cfg.intensity() + level * depth.intensity();
-        let sigma = cfg.sigma() * (1.0 + level * depth.sigma());
+        let sigma = cfg.sigma() * spread * (1.0 + level * depth.sigma());
         if sigma <= 0.0 || intensity <= 0.0 {
             return;
         }
@@ -251,8 +262,7 @@ impl ImageEngine {
             .and_then(|fade| fade.to.as_ref())
             .map_or(frame.rect, |target| target.rect);
         for pos in slot.intersection(buf.area).positions() {
-            // 滑动间隙和不同宽高比的留白会露出原图下方的底色。
-            if !blending && cover_rect.contains(pos) {
+            if !*cfg.under_cover() && cover_rect.contains(pos) {
                 continue;
             }
             let Some(cell) = buf.cell_mut(pos) else {

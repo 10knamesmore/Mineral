@@ -6,6 +6,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Color;
 
+use crate::image::edge::EdgeFilter;
 use crate::image::geometry::fitted_area;
 use crate::image::key::PixelSize;
 use crate::image::resize::{
@@ -27,11 +28,24 @@ impl HalfblockImage {
     ///   - `target_pixels`: 终端区域的真实像素尺寸
     ///   - `cells`: 目标 cell 宽高
     ///   - `cell_fit`: 仅在原图的最小字符外框内处理边缘，不铺满外部预览画布
+    ///   - `edge`: 缩小后、加入画布之前处理轮廓
     pub(super) fn encode(
         source: &DynamicImage,
         target_pixels: PixelSize,
         cells: (u16, u16),
         cell_fit: CoverCellFit,
+        edge: Option<EdgeFilter>,
+    ) -> Result<Self, Error> {
+        Self::encode_shifted(source, target_pixels, cells, cell_fit, edge, 0)
+    }
+
+    fn encode_shifted(
+        source: &DynamicImage,
+        target_pixels: PixelSize,
+        cells: (u16, u16),
+        cell_fit: CoverCellFit,
+        edge: Option<EdgeFilter>,
+        dx: i32,
     ) -> Result<Self, Error> {
         if cells.0 == 0
             || cells.1 == 0
@@ -64,12 +78,21 @@ impl HalfblockImage {
             _ => sample_halfblocks(source, bounds, fitted_cells)?,
         };
         // 只对图片自身的 cell 外框滤波，避免 preview 的大画布把像素漏到外框之外。
-        let fitted = resize_transparent(
+        let mut fitted = resize_transparent(
             &DynamicImage::ImageRgba8(sampled),
             u32::from(area.width),
             u32::from(area.height) * 2,
         )?
         .into_rgba8();
+        if let Some(edge) = edge {
+            let blurred = edge.blurred(&fitted);
+            edge.apply_visible(
+                &mut fitted,
+                blurred.as_ref(),
+                i64::from(area.x) + i64::from(dx),
+                width,
+            );
+        }
         image::imageops::overlay(
             &mut pixels,
             &fitted,
@@ -171,12 +194,16 @@ pub(in crate::image) fn sample_pixels(
     cells: (u16, u16),
     cell_pixels: (u16, u16),
     cell_fit: CoverCellFit,
+    edge: Option<EdgeFilter>,
+    dx: i32,
 ) -> Result<RgbaImage, Error> {
-    HalfblockImage::encode(
+    HalfblockImage::encode_shifted(
         source,
         PixelSize::from_cells(cells, cell_pixels),
         cells,
         cell_fit,
+        edge,
+        dx,
     )
     .map(|image| image.pixels)
 }
@@ -250,6 +277,7 @@ mod tests {
                 PixelSize::from_cells(cells, cell_pixels),
                 cells,
                 crate::config::CoverCellFit::Contain,
+                None,
             )?;
             assert_eq!(image.pixels.dimensions(), (16, 16));
             assert_eq!(image.resident_bytes(), 16 * 16 * 4);
@@ -286,6 +314,7 @@ mod tests {
                 target,
                 cells,
                 crate::config::CoverCellFit::Contain,
+                None,
             )?;
             for blue in [40, 160] {
                 let mut buffer = Buffer::empty(area);

@@ -29,12 +29,16 @@ impl PaintView for RootLayer<'_> {
         inputs.observe(&(self.full, self.search));
         inputs.observe(&app.ambient_reveal.progress());
         let ambient_cfg = env.config.ambient();
-        if app.ambient_reveal.active() && (*ambient_cfg.enabled() || !app.ambient.settled_at_base())
-        {
+        let background = app.ambient_reveal.active()
+            && (*ambient_cfg.enabled() || !app.ambient.settled_at_base());
+        if background {
             inputs.observe(app.ambient);
-            if *ambient_cfg.pulse().enabled() {
-                inputs.observe(&app.ambient_pulse.level_permille(ambient_cfg.pulse()));
-            }
+        }
+        let glow = env.config.cover().glow();
+        let reactive_cover =
+            self.full && *glow.enabled() && *glow.fullscreen().enabled() && *glow.pulse().enabled();
+        if (background && *ambient_cfg.pulse().enabled()) || reactive_cover {
+            inputs.observe(&app.ambient_pulse.level_permille(ambient_cfg.pulse()));
         }
         if self.full {
             inputs.optional(app.playing);

@@ -42,7 +42,7 @@ impl crate::components::lifecycle::Prepare for NowPlaying {
         let Some([cover_area, kv, _]) = super::main_cover::sections(area) else {
             return;
         };
-        let cover_area = images.ready().main_cover_area(cover_area);
+        let cover_area = images.ready().browse_cover_area(cover_area);
         if !input.switch.at_min()
             && let Some(entry) = input.track
         {
@@ -61,11 +61,12 @@ impl crate::components::lifecycle::Prepare for NowPlaying {
             View::Collections => from,
             View::Tracks => to,
         };
+        let glow = cx.frame.config.cover().glow().browse();
         images.ready().prepare_glow(
             &mut self.glow,
             cover_area,
             selected,
-            *cx.frame.config.ambient().browse_glow_fade_ms(),
+            glow.enabled().then_some(*glow.fade_ms()),
             cx.advance,
         );
         if cover_in_flight {
@@ -93,6 +94,12 @@ impl crate::components::lifecycle::Prepare for NowPlaying {
                 images.display(Some(url), cover_area, ImageRenderPhase::Resizing);
                 images.prewarm(url, cover_area);
             }
+            images.cover_fade(
+                from.map(|url| (url, cover_area)),
+                to.map(|url| (url, cover_area)),
+                images.ready().square_area(cover_area),
+                input.switch.eased_in_out(),
+            );
         }
     }
 }

@@ -5,17 +5,8 @@ use mineral_config_macros::config_section;
 /// 氛围背景配置。
 #[config_section]
 pub struct AmbientConfig {
-    /// 是否启用氛围背景和封面边缘光
+    /// 是否启用全屏氛围背景
     enabled: bool,
-
-    /// 在曲库和全屏主封面周围显示边缘光；全屏时跟随 pulse
-    cover_glow: bool,
-
-    /// 曲库选中项的边缘光渐变时长，单位毫秒；0 表示立即切换
-    browse_glow_fade_ms: u32,
-
-    /// 全屏切歌时边缘光的渐变时长，单位毫秒；0 表示立即切换
-    fullscreen_glow_fade_ms: u32,
 
     /// 渐变场浓度 0-1:0 = 纯主题底色
     intensity: f32,

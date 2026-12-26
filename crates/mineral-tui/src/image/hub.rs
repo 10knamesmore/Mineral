@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::config::{AmbientConfig, CoverCellFit};
+use crate::config::{CoverCellFit, CoverGlowConfig};
 use image::{DynamicImage, RgbaImage};
 use mineral_model::MediaUrl;
 use mineral_model::SourceKind;
@@ -15,11 +15,13 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use tokio::sync::oneshot;
 
 use super::cache::{CoverCache, ImageCache};
+use super::edge::EdgeFilter;
 use super::graphics::{GraphicsProtocol, TerminalGraphics, window_cell_pixels};
 use super::halfblock::HalfblockImage;
 #[cfg(test)]
 use super::key::PixelSize;
 use super::key::{ImageIdentity, PreviewTarget, TerminalImageKey};
+use super::motion::CoverMotion;
 use super::prepared_image::PreparedImage;
 use crate::image::CoverFingerprint;
 use crate::image::encode::{
@@ -44,7 +46,7 @@ pub struct ImageEngine {
     cfg: Arc<crate::config::TuiConfig>,
 
     /// 图片引擎与编码 worker 共享的本次会话输出能力。
-    graphics: Arc<TerminalGraphics>,
+    pub(super) graphics: Arc<TerminalGraphics>,
 
     /// 主循环维护的字符像素宽高；编码请求携带提交时的目标尺寸。
     cell_pixels: (u16, u16),
@@ -81,6 +83,9 @@ pub struct ImageEngine {
 
     /// 本次准备要求的行内图片 placement；输出提交时生成协议指令。
     pub(super) graphics_placements: Vec<(TerminalImageKey, ratatui::layout::Rect)>,
+
+    /// 同一帧只有一个主封面转场，临时图片不进入稳态 LRU。
+    pub(super) motion: CoverMotion,
 
     /// 由图片引擎独占的下载与终端成品编码 worker。
     workers: ImageWorkers,
@@ -183,6 +188,7 @@ impl ImageEngine {
             preview_images: ImageCache::new(preview_budget),
             terminal_images: ImageCache::new(protocol_budget),
             graphics_placements: Vec::new(),
+            motion: CoverMotion::default(),
             workers: ImageWorkers { fetcher, encoder },
             encode_pending: FxHashSet::default(),
             encode_failures: FxHashMap::default(),
@@ -290,8 +296,12 @@ impl ImageEngine {
         *self.cfg.cover().cell_fit()
     }
 
-    pub(super) fn ambient(&self) -> &AmbientConfig {
-        self.cfg.ambient()
+    pub(super) fn edge_filter(&self) -> Option<EdgeFilter> {
+        EdgeFilter::from_config(self.cfg.cover().edge())
+    }
+
+    pub(super) fn glow_config(&self) -> &CoverGlowConfig {
+        self.cfg.cover().glow()
     }
 
     pub(super) fn frame_tick_ms(&self) -> u64 {
@@ -311,6 +321,7 @@ impl ImageEngine {
             PixelSize::from_cells(cells, self.cell_pixels()),
             cells,
             self.cell_fit(),
+            self.edge_filter(),
         );
         self.terminal_images
             .insert(&key, PreparedImage::test_halfblock(), /*bytes*/ 1);
@@ -456,10 +467,12 @@ impl ImageEngine {
     /// 开始收集本次显示所需的协议 placement，尚不向终端发送。
     pub(crate) fn begin_preparation(&mut self) {
         self.graphics_placements.clear();
+        self.motion.begin();
     }
 
     /// 发布本次显示的资源集合；即使不绘制也完成保活和需求调度。
     pub(crate) fn finish_preparation(&mut self) {
+        self.motion.finish();
         for url in self.cache.advance_frame() {
             self.discard_derived(&url);
         }
@@ -488,6 +501,7 @@ impl ImageEngine {
             (area.width, area.height),
             self.cell_pixels(),
             self.cell_fit(),
+            self.edge_filter(),
         )
         .key(ImageIdentity::Url(url.clone()))
     }
@@ -643,6 +657,7 @@ mod tests {
             PixelSize::from_cells(/*cells*/ (4, 4), /*cell_pixels*/ (8, 16)),
             (4, 4),
             crate::config::CoverCellFit::Crop,
+            None,
         );
         CoverPreviewReady {
             url: url.clone(),

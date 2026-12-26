@@ -19,11 +19,13 @@ use crate::image::resize;
 use crate::render::color::lerp_byte;
 
 use super::ImageEngine;
+use super::edge::EdgeFilter;
 use super::geometry::{fitted_area, square_subarea};
 use super::graphics::GraphicsProtocol;
 use super::halfblock::{render_pixels, sample_pixels};
 use super::key::{ImageIdentity, PixelSize, PreviewTarget, TerminalImageKey};
 use super::kitty::KittyImage;
+use super::motion::MotionRequest;
 use super::prepared_image::PreparedImage;
 
 /// 双图合成方式。
@@ -33,7 +35,13 @@ pub(crate) enum BlendStyle {
     Fade,
 
     /// 旧图左移退场，新图从右侧进入。
-    Slide,
+    Slide {
+        /// 两个画布之间保留的列数。
+        gap: u16,
+
+        /// Kitty 成品就绪时允许逐列滑动。
+        high_resolution: bool,
+    },
 
     /// 旧图放大退场，新图缩小落定。
     Zoom {
@@ -45,7 +53,10 @@ pub(crate) enum BlendStyle {
 impl From<&CoverTransitionConfig> for BlendStyle {
     fn from(config: &CoverTransitionConfig) -> Self {
         match config.style() {
-            CoverTransitionStyle::Slide => Self::Slide,
+            CoverTransitionStyle::Slide => Self::Slide {
+                gap: *config.slide().gap(),
+                high_resolution: *config.slide().high_resolution(),
+            },
             CoverTransitionStyle::Zoom => Self::Zoom {
                 scale: *config.zoom().scale(),
             },
@@ -186,7 +197,7 @@ impl ImageEngine {
         self.prepare_image(ImageIdentity::Url(url.clone()), image, target);
     }
 
-    /// 根据内容、稳定尺寸和显示阶段协调资源；不生成像素或终端输出。
+    /// 准备本帧所需的成品和转场像素，终端指令在提交时发送。
     pub(crate) fn prepare_display(
         &mut self,
         content: ImageContent<'_>,
@@ -199,11 +210,34 @@ impl ImageEngine {
         match content {
             ImageContent::Display { url } => self.prepare_single(url, area, phase),
             ImageContent::Blend {
-                from, to, style, ..
-            } if self.kitty_slide(style, phase) => {
-                // 两端按各自的稳态尺寸保活和提交，滑动窗口不参与编码或 placement。
+                from,
+                to,
+                style,
+                progress,
+                advance,
+            } if phase == ImageRenderPhase::Stable
+                && self.graphics_protocol() == GraphicsProtocol::Kitty
+                && !matches!(
+                    style,
+                    BlendStyle::Slide {
+                        high_resolution: false,
+                        ..
+                    }
+                ) =>
+            {
+                // 稳态图按两端尺寸保活，移动中的窗口不进入缓存。
                 self.prepare_single(Some(from), area, phase);
                 self.prepare_single(Some(to), area, phase);
+                if self.edge_filter().is_some() || !matches!(style, BlendStyle::Slide { .. }) {
+                    self.prepare_motion(MotionRequest {
+                        from: Some((from.clone(), area)),
+                        to: Some((to.clone(), area)),
+                        viewport: self.square_area(area),
+                        progress,
+                        style,
+                        advance,
+                    });
+                }
             }
             ImageContent::Blend { from, to, .. } => {
                 self.cache.observe_visible(from);
@@ -234,6 +268,7 @@ impl ImageEngine {
                     (target.width, target.height),
                     self.cell_pixels(),
                     self.cell_fit(),
+                    self.edge_filter(),
                 ),
             );
         }
@@ -310,23 +345,36 @@ impl ImageEngine {
         };
         if matches!(
             phase,
-            ImageRenderPhase::Resizing | ImageRenderPhase::Offscreen
-        ) {
-            render_halfblock_to(buf, target, &image, self.cell_pixels(), self.cell_fit());
-            return;
-        }
-        let key = self.terminal_key(identity.clone(), target);
-        if let Some(terminal_image) = self.terminal_images.get(&key) {
+            ImageRenderPhase::Stable | ImageRenderPhase::Scrolling
+        ) && let Some(terminal_image) = self
+            .terminal_images
+            .get(&self.terminal_key(identity, target))
+        {
             terminal_image.render(target, buf);
             return;
         }
-        render_halfblock_to(buf, target, &image, self.cell_pixels(), self.cell_fit());
+        render_halfblock_to(
+            buf,
+            target,
+            &image,
+            self.cell_pixels(),
+            self.cell_fit(),
+            self.edge_filter(),
+        );
     }
 
-    fn kitty_slide(&self, style: BlendStyle, phase: ImageRenderPhase) -> bool {
-        style == BlendStyle::Slide
-            && phase == ImageRenderPhase::Stable
-            && self.graphics_protocol() == GraphicsProtocol::Kitty
+    fn kitty_slide_gap(&self, style: BlendStyle, phase: ImageRenderPhase) -> Option<u16> {
+        match style {
+            BlendStyle::Slide {
+                gap,
+                high_resolution: true,
+            } if phase == ImageRenderPhase::Stable
+                && self.graphics_protocol() == GraphicsProtocol::Kitty =>
+            {
+                Some(gap)
+            }
+            _ => None,
+        }
     }
 
     fn kitty_cover(
@@ -351,24 +399,28 @@ impl ImageEngine {
         buf: &mut Buffer,
         phase: ImageRenderPhase,
     ) {
-        let (Some(from_image), Some(to_image)) =
-            (self.cache.get(content.from), self.cache.get(content.to))
-        else {
-            self.render_display(Some(content.to), area, buf, phase);
-            return;
-        };
         let target = match phase {
             ImageRenderPhase::Resizing => area,
             ImageRenderPhase::Offscreen
             | ImageRenderPhase::Stable
             | ImageRenderPhase::Scrolling => square_subarea(area, self.cell_pixels()),
         };
-        if self.kitty_slide(content.style, phase)
+        if self.render_motion(target, buf) {
+            return;
+        }
+        let (Some(from_image), Some(to_image)) =
+            (self.cache.get(content.from), self.cache.get(content.to))
+        else {
+            self.render_display(Some(content.to), area, buf, phase);
+            return;
+        };
+        if self.edge_filter().is_none()
+            && let Some(gap) = self.kitty_slide_gap(content.style, phase)
             && let Some((old, old_area)) = self.kitty_cover(content.from, from_image, target)
             && let Some((new, new_area)) = self.kitty_cover(content.to, to_image, target)
         {
             let (outgoing, incoming) =
-                slide_offsets(target.width, content.progress, content.advance);
+                slide_offsets(target.width, gap, content.progress, content.advance);
             old.render_shifted(old_area, target, outgoing, buf);
             new.render_shifted(new_area, target, incoming, buf);
             return;
@@ -380,6 +432,7 @@ impl ImageEngine {
             px_h: u32::from(target.height).saturating_mul(2),
             cell_pixels: self.cell_pixels(),
             cell_fit: self.cell_fit(),
+            edge: self.edge_filter(),
             style: content.style,
             progress_permille: content.progress,
             advance: content.advance,
@@ -416,17 +469,18 @@ impl ImageEngine {
     }
 
     /// Kitty 原样模式复用源图；其余成品按目标像素和格边策略分别缓存。
-    fn terminal_key(&self, identity: ImageIdentity, target: Rect) -> TerminalImageKey {
+    pub(super) fn terminal_key(&self, identity: ImageIdentity, target: Rect) -> TerminalImageKey {
         if self.graphics_protocol() == GraphicsProtocol::Kitty
             && self.cell_fit() == CoverCellFit::Contain
         {
-            TerminalImageKey::source(identity)
+            TerminalImageKey::source(identity, self.edge_filter())
         } else {
             TerminalImageKey::rasterized(
                 identity,
                 PixelSize::from_cells((target.width, target.height), self.cell_pixels()),
                 (target.width, target.height),
                 self.cell_fit(),
+                self.edge_filter(),
             )
         }
     }
@@ -475,6 +529,8 @@ struct BlendFrame<'a> {
     /// 两端封面都在各自的最小字符外框内应用该策略。
     cell_fit: CoverCellFit,
 
+    edge: Option<EdgeFilter>,
+
     /// 合成方式。
     style: BlendStyle,
 
@@ -486,8 +542,13 @@ struct BlendFrame<'a> {
 }
 
 /// 两张图共享同一段行程；编码完成时从 halfblock 切到 Kitty 也保持列位置。
-fn slide_offsets(width: u16, progress: u16, advance: Option<AdvanceKind>) -> (i32, i32) {
-    let gap = width.saturating_sub(1).min(2);
+pub(super) fn slide_offsets(
+    width: u16,
+    gap: u16,
+    progress: u16,
+    advance: Option<AdvanceKind>,
+) -> (i32, i32) {
+    let gap = width.saturating_sub(1).min(gap);
     let distance = i32::from(width) + i32::from(gap);
     let shift = (distance * i32::from(progress.min(1000)) + 500) / 1000;
     if matches!(advance, Some(AdvanceKind::Prev)) {
@@ -509,6 +570,7 @@ fn compose_transition(frame: BlendFrame<'_>) -> Result<RgbaImage, resize::Error>
         px_h,
         cell_pixels,
         cell_fit,
+        edge,
         style,
         progress_permille,
         advance,
@@ -517,33 +579,55 @@ fn compose_transition(frame: BlendFrame<'_>) -> Result<RgbaImage, resize::Error>
         u16::try_from(px_w).unwrap_or(u16::MAX),
         u16::try_from(px_h / 2).unwrap_or(u16::MAX),
     );
-    let old = sample_pixels(from, cells, cell_pixels, cell_fit)?;
-    let new = sample_pixels(to, cells, cell_pixels, cell_fit)?;
+    let sample = |source, dx| sample_pixels(source, cells, cell_pixels, cell_fit, edge, dx);
+    if let BlendStyle::Slide { gap, .. } = style {
+        let (outgoing, incoming) = slide_offsets(cells.0, gap, progress_permille, advance);
+        let mut pixels = RgbaImage::new(px_w, px_h);
+        replace(
+            &mut pixels,
+            &sample(from, outgoing)?,
+            i64::from(outgoing),
+            0,
+        );
+        replace(&mut pixels, &sample(to, incoming)?, i64::from(incoming), 0);
+        return Ok(pixels);
+    }
+    Ok(blend_layers(
+        sample(from, 0)?,
+        &sample(to, 0)?,
+        style,
+        progress_permille,
+        advance,
+    ))
+}
+
+/// 两端已放在同一尺寸的透明画布上，Kitty 和半块字符共享缩放与透明度插值。
+pub(super) fn blend_layers(
+    mut old: RgbaImage,
+    new: &RgbaImage,
+    style: BlendStyle,
+    progress_permille: u16,
+    advance: Option<AdvanceKind>,
+) -> RgbaImage {
     let p = u64::from(progress_permille.min(1000));
-    Ok(match style {
-        BlendStyle::Slide => {
-            let (outgoing, incoming) = slide_offsets(cells.0, progress_permille, advance);
-            let mut pixels = RgbaImage::new(px_w, px_h);
-            replace(&mut pixels, &old, i64::from(outgoing), 0);
-            replace(&mut pixels, &new, i64::from(incoming), 0);
-            pixels
+    if let BlendStyle::Zoom { scale } = style {
+        let (px_w, px_h) = old.dimensions();
+        // 旧图从静止尺寸出发、新图落定回静止尺寸,透明度随进度交叉。
+        let (old_scale, new_scale) =
+            zoom_scales(advance, progress_permille, permille_of_scale(scale));
+        RgbaImage::from_fn(px_w, px_h, |x, y| {
+            blend_pixel(
+                sample_zoomed(&old, x, y, old_scale),
+                sample_zoomed(new, x, y, new_scale),
+                p,
+            )
+        })
+    } else {
+        for (pixel, next) in old.pixels_mut().zip(new.pixels()) {
+            *pixel = blend_pixel(*pixel, *next, p);
         }
-        BlendStyle::Zoom { scale } => {
-            // 旧图从静止尺寸出发、新图落定回静止尺寸,透明度随进度交叉。
-            let (old_scale, new_scale) =
-                zoom_scales(advance, progress_permille, permille_of_scale(scale));
-            RgbaImage::from_fn(px_w, px_h, |x, y| {
-                blend_pixel(
-                    sample_zoomed(&old, x, y, old_scale),
-                    sample_zoomed(&new, x, y, new_scale),
-                    p,
-                )
-            })
-        }
-        BlendStyle::Fade => RgbaImage::from_fn(px_w, px_h, |x, y| {
-            blend_pixel(pixel_at(&old, x, y), pixel_at(&new, x, y), p)
-        }),
-    })
+        old
+    }
 }
 
 /// [`BlendStyle::Zoom`] 在进度 `progress_permille`(‰)下给退场图 / 进场图的采样缩放(千分比)。
@@ -638,11 +722,19 @@ fn render_halfblock_to(
     image: &DynamicImage,
     cell_pixels: (u16, u16),
     cell_fit: CoverCellFit,
+    edge: Option<EdgeFilter>,
 ) {
     if area.is_empty() {
         return;
     }
-    match sample_pixels(image, (area.width, area.height), cell_pixels, cell_fit) {
+    match sample_pixels(
+        image,
+        (area.width, area.height),
+        cell_pixels,
+        cell_fit,
+        edge,
+        0,
+    ) {
         Ok(pixels) => render_pixels(&pixels, area, buf),
         Err(error) => {
             mineral_log::warn!(target: "cover", error = mineral_log::chain(&error), "cover halfblock sampling failed")
@@ -796,6 +888,7 @@ mod tests {
             &image,
             (8, 16),
             crate::config::CoverCellFit::Contain,
+            None,
         );
 
         for y in 0..2u16 {
@@ -841,6 +934,7 @@ mod tests {
             &image,
             (4, 16),
             crate::config::CoverCellFit::Contain,
+            None,
         );
 
         let top = buf.cell((0, 0)).ok_or_else(|| eyre!("顶 cell 越界"))?;

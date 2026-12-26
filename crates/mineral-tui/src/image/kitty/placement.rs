@@ -3,7 +3,7 @@
 use compact_str::CompactString;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 
 /// Kitty unicode placeholder codepoint。
 const PLACEHOLDER: char = '\u{10EEEE}';
@@ -54,8 +54,10 @@ pub(super) fn render_shifted(
                 symbol.push(diacritic(column));
                 symbol.push(diacritic(u16::from(high)));
                 cell.set_symbol(symbol.as_str());
+                // 下划线颜色承载 placement id。飞过选中行时，不能把文字装饰画到图片上。
                 cell.set_style(
                     Style::new()
+                        .remove_modifier(Modifier::all())
                         .fg(Color::Rgb(red, green, blue))
                         .underline_color(Color::Rgb(
                             placement_red,

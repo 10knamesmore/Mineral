@@ -16,6 +16,12 @@ pub struct CoverConfig {
     /// 主封面边缘与字符格的适配；不改变横图、竖图的整体外框，不影响行内缩略图
     cell_fit: CoverCellFit,
 
+    /// 主图的圆角、模糊与透明羽化，不影响行内缩略图
+    edge: CoverEdgeConfig,
+
+    /// 曲库和全屏主封面的边缘光
+    glow: CoverGlowConfig,
+
     /// 封面下载超时
     http_timeout_secs: u64,
 
@@ -36,6 +42,107 @@ pub struct CoverConfig {
 
     /// 封面缓存容量
     cache: CoverCacheConfig,
+}
+
+/// 边缘尺寸均按图片短边的百分比填写，5.2 表示 5.2%。
+#[config_section]
+pub struct CoverEdgeConfig {
+    /// 关闭时同时去掉圆角、模糊和羽化
+    enabled: bool,
+
+    /// 边缘滤镜；none 仍可保留圆角
+    mode: CoverEdgeMode,
+
+    /// 从轮廓向内的处理宽度（%）
+    width_pct: f32,
+
+    /// 模糊半径（%）
+    blur_pct: f32,
+
+    /// 圆角半径（%），0 为直角
+    radius_pct: f32,
+}
+
+/// 主图边缘滤镜
+#[lua_enum]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoverEdgeMode {
+    /// 保留轮廓内的原始像素
+    None,
+
+    /// 柔化边缘细节
+    Blur,
+
+    /// 沿轮廓向外渐隐
+    Feather,
+
+    /// 柔化边缘并向外渐隐
+    BlurFeather,
+}
+
+/// 局部边缘光可独立于 ambient 背景启用。
+#[config_section]
+pub struct CoverGlowConfig {
+    /// 总开关
+    enabled: bool,
+
+    /// 贴近边缘时的混色强度（0–1）
+    intensity: f32,
+
+    /// 扩散距离相对封面短边的比例
+    sigma: f32,
+
+    /// 每侧留白占可用短边的比例（0–0.5）
+    padding: f32,
+
+    /// 将泛光延伸到图下，透过圆角和羽化边缘显示
+    under_cover: bool,
+
+    /// 曲库选中项
+    browse: CoverGlowPageConfig,
+
+    /// 全屏在播项
+    fullscreen: CoverGlowPageConfig,
+
+    /// 全屏边缘光的音乐响应
+    pulse: CoverGlowPulseConfig,
+
+    /// 进退全屏时跟随封面移动的泛光
+    flight: CoverGlowFlightConfig,
+}
+
+/// 页面上的封面边缘光
+#[config_section]
+pub struct CoverGlowPageConfig {
+    /// 是否启用本页泛光及留白
+    enabled: bool,
+
+    /// 换图时的光色渐变时长（毫秒），0 表示立即切换
+    fade_ms: u32,
+}
+
+/// 与 ambient.pulse 共用音频包络，单独控制泛光响应。
+#[config_section]
+pub struct CoverGlowPulseConfig {
+    /// 是否随音乐响度变化
+    enabled: bool,
+
+    /// 最大强度增量
+    intensity: f32,
+
+    /// 最大扩散半径增幅，0.25 表示增加 25%
+    sigma: f32,
+}
+
+/// 全屏切换动画中的边缘光
+#[config_section]
+pub struct CoverGlowFlightConfig {
+    /// 是否在移动中绘制泛光
+    enabled: bool,
+
+    /// 移动至中点时的扩散半径倍数，两端平滑回到 1
+    spread: f32,
 }
 
 /// 解码目标尺寸；保持比例，小图不放大
@@ -115,8 +222,21 @@ pub struct CoverTransitionConfig {
     /// 转场时长
     duration_ms: u32,
 
+    /// 滑动转场参数
+    slide: SlideConfig,
+
     /// 缩放转场参数
     zoom: ZoomConfig,
+}
+
+/// 全屏切歌滑动
+#[config_section]
+pub struct SlideConfig {
+    /// 两个封面画布的间隔（列）
+    gap: u16,
+
+    /// Kitty 两张图就绪时使用高清滑动，关闭后使用半块字符
+    high_resolution: bool,
 }
 
 /// 缩放转场

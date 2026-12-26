@@ -54,7 +54,7 @@ fn fullscreen_end(full: &Areas, state: &AppState) -> Option<FlightEnd> {
         });
     };
     let url = track.cover_url.clone()?;
-    let target = state.resources.images.ready().main_cover_area(area);
+    let target = state.resources.images.ready().fullscreen_cover_area(area);
     resolve_end(target, url, state)
 }
 
@@ -63,7 +63,7 @@ fn browse_end(normal: &Areas, state: &AppState) -> Option<FlightEnd> {
     let panel = normal.right?;
     let [cover_area, _, _] = main_cover::sections(panel)?;
     let url = crate::view::now_playing::url(state)?;
-    let target = state.resources.images.ready().main_cover_area(cover_area);
+    let target = state.resources.images.ready().browse_cover_area(cover_area);
     resolve_end(target, url, state)
 }
 

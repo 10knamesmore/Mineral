@@ -1,4 +1,4 @@
-//! 页面形变的封面飞行层：在两端位置之间移动，并以 halfblock 交叉渐变。
+//! 页面形变的封面飞行层：沿两端位置移动，复用高清封面或合成半块字符。
 //! 未播放时，全屏端采用实时旋转的待机唱片；真实封面按稳态尺寸预热终端图片。
 //!
 //! 搜索形变允许单端图片收放；全屏形变要求两端内容就绪，否则沿用面板自己的预览或
@@ -12,6 +12,7 @@ use ratatui::style::Color;
 
 use crate::components::layout::shared::transform::{lerp_rect, zero_center};
 use crate::components::layout::shared::vinyl;
+use crate::image::square_cells;
 use crate::image::{BlendStyle, ImageContent, ImageNeeds, ImageRenderPhase, ReadyImages};
 use crate::render::blit;
 use crate::render::color::lerp_color;
@@ -44,6 +45,35 @@ pub(crate) struct FlightPlan {
     pub(crate) to: Option<FlightEnd>,
 }
 
+impl FlightEnd {
+    fn square(&self, images: ReadyImages<'_>) -> Rect {
+        match self.content {
+            FlightContent::Cover(_) => images.square_area(self.area),
+            FlightContent::Vinyl => square_cells(self.area),
+        }
+    }
+
+    fn cover(&self) -> Option<(&MediaUrl, Rect)> {
+        match &self.content {
+            FlightContent::Cover(url) => Some((url, self.area)),
+            FlightContent::Vinyl => None,
+        }
+    }
+}
+
+impl FlightPlan {
+    fn viewport(&self, images: ReadyImages<'_>, progress: u16) -> Option<Rect> {
+        let from = self.from.as_ref().map(|end| end.square(images));
+        let to = self.to.as_ref().map(|end| end.square(images));
+        match (from, to) {
+            (Some(a), Some(b)) => Some(lerp_rect(a, b, progress)),
+            (Some(a), None) => Some(lerp_rect(a, zero_center(a), progress)),
+            (None, Some(b)) => Some(lerp_rect(zero_center(b), b, progress)),
+            (None, None) => None,
+        }
+    }
+}
+
 /// 画一帧飞行层(叠在面板之上):双端 fade 合成、单端独图收放，读取准备阶段保留的图片。
 ///
 /// # Params:
@@ -59,16 +89,25 @@ pub(crate) fn render(
     spin: &vinyl::VinylSpin,
     theme: &Theme,
 ) {
-    let square = |end: &FlightEnd| match &end.content {
-        FlightContent::Cover(_) => images.square_area(end.area),
-        FlightContent::Vinyl => crate::image::square_cells(end.area),
+    let Some(viewport) = plan.viewport(images, progress) else {
+        return;
     };
+    if let Some(FlightEnd {
+        content: FlightContent::Vinyl,
+        ..
+    }) = &plan.to
+        && images.has_motion(viewport)
+    {
+        vinyl::render_to(frame.buffer_mut(), viewport, spin, theme);
+    }
+    if images.render_motion(viewport, frame.buffer_mut()) {
+        return;
+    }
     match (&plan.from, &plan.to) {
         (Some(from), Some(to)) => {
             if let (FlightContent::Cover(from_url), FlightContent::Cover(to_url)) =
                 (&from.content, &to.content)
             {
-                let rect = lerp_rect(square(from), square(to), progress);
                 images.render(
                     ImageContent::Blend {
                         from: from_url,
@@ -77,7 +116,7 @@ pub(crate) fn render(
                         style: BlendStyle::Fade,
                         advance: None,
                     },
-                    rect,
+                    viewport,
                     frame.buffer_mut(),
                     ImageRenderPhase::Resizing,
                 );
@@ -95,25 +134,45 @@ pub(crate) fn render(
         }
         // 单端:图沿自身中心收缩 / 生长(与消失面板的 collapse 语义同款),不强行合成。
         (Some(from), None) => {
-            let sq = square(from);
-            let rect = lerp_rect(sq, zero_center(sq), progress);
-            render_end(frame.buffer_mut(), rect, &from.content, images, spin, theme);
+            render_end(
+                frame.buffer_mut(),
+                viewport,
+                &from.content,
+                images,
+                spin,
+                theme,
+            );
         }
         (None, Some(to)) => {
-            let sq = square(to);
-            let rect = lerp_rect(zero_center(sq), sq, progress);
-            render_end(frame.buffer_mut(), rect, &to.content, images, spin, theme);
+            render_end(
+                frame.buffer_mut(),
+                viewport,
+                &to.content,
+                images,
+                spin,
+                theme,
+            );
         }
         (None, None) => {}
     }
 }
 
 /// 飞行两端的图片在准备阶段保活，并按各自稳定尺寸预编码。
-pub(crate) fn prepare(plan: &FlightPlan, images: &mut ImageNeeds<'_>) {
+pub(crate) fn prepare(plan: &FlightPlan, images: &mut ImageNeeds<'_>, progress: u16) {
     for end in [plan.from.as_ref(), plan.to.as_ref()].into_iter().flatten() {
         if let FlightContent::Cover(url) = &end.content {
             images.display(Some(url), end.area, ImageRenderPhase::Resizing);
             images.prewarm(url, end.area);
+        }
+    }
+    if let Some(viewport) = plan.viewport(images.ready(), progress) {
+        let from = plan.from.as_ref().and_then(FlightEnd::cover);
+        let to = plan.to.as_ref().and_then(FlightEnd::cover);
+        if plan.from.is_none() || plan.to.is_none() {
+            let cover = from.or(to);
+            images.cover_fade(cover, cover, viewport, progress);
+        } else {
+            images.cover_fade(from, to, viewport, progress);
         }
     }
 }

@@ -5,6 +5,7 @@
 pub(crate) mod collage;
 pub(crate) mod colors;
 mod decode;
+mod edge;
 mod encode;
 pub(crate) mod fetch;
 mod geometry;
@@ -17,6 +18,7 @@ mod fingerprint;
 mod hub;
 mod key;
 mod kitty;
+mod motion;
 mod prepared_image;
 mod presentation;
 mod render;

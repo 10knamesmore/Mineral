@@ -3,7 +3,8 @@
 use mineral_model::MediaUrl;
 use ratatui::{buffer::Buffer, layout::Rect};
 
-use super::{GlowFade, ImageContent, ImageEngine, ImageRenderPhase, InlineImage};
+use super::motion::MotionRequest;
+use super::{BlendStyle, GlowFade, ImageContent, ImageEngine, ImageRenderPhase, InlineImage};
 
 /// 只读借用本次已就绪资源，不提供调度、预算或输出提交能力。
 #[derive(Clone, Copy)]
@@ -67,8 +68,14 @@ impl ReadyImages<'_> {
         self.engine.same_picture(from, to)
     }
 
-    pub(crate) fn main_cover_area(self, slot: Rect) -> Rect {
-        self.engine.main_cover_area(slot)
+    pub(crate) fn browse_cover_area(self, slot: Rect) -> Rect {
+        self.engine
+            .main_cover_area(slot, self.engine.glow_config().browse())
+    }
+
+    pub(crate) fn fullscreen_cover_area(self, slot: Rect) -> Rect {
+        self.engine
+            .main_cover_area(slot, self.engine.glow_config().fullscreen())
     }
 
     pub(crate) fn prepare_glow(
@@ -76,20 +83,21 @@ impl ReadyImages<'_> {
         glow: &mut GlowFade,
         area: Rect,
         url: Option<&MediaUrl>,
-        duration_ms: u32,
+        duration_ms: Option<u32>,
         advance: bool,
     ) {
         glow.prepare(self.engine, area, url, duration_ms, advance);
     }
 
-    pub(crate) fn paint_transition_glow(
+    pub(crate) fn paint_glow(
         self,
         glow: &GlowFade,
         slot: Rect,
         target: &mut Buffer,
         pulse: Option<u16>,
+        spread: f32,
     ) {
-        self.engine.paint_glow(glow, slot, true, target, pulse);
+        self.engine.paint_glow(glow, slot, target, pulse, spread);
     }
 
     /// 曲库选中项使用静态光，全屏在播封面传入当前响度千分比。
@@ -102,15 +110,34 @@ impl ReadyImages<'_> {
         glow: &GlowFade,
         pulse: Option<u16>,
     ) {
-        let area = self.main_cover_area(slot);
-        let blending = matches!(content, ImageContent::Blend { .. });
-        self.engine.paint_glow(glow, slot, blending, target, pulse);
+        let area = if pulse.is_some() {
+            self.fullscreen_cover_area(slot)
+        } else {
+            self.browse_cover_area(slot)
+        };
+        if phase != ImageRenderPhase::Resizing || *self.engine.glow_config().flight().enabled() {
+            self.paint_glow(glow, slot, target, pulse, 1.0);
+        }
+        if phase == ImageRenderPhase::Resizing
+            && pulse.is_some()
+            && self.render_motion(self.square_area(area), target)
+        {
+            return;
+        }
         self.render(content, area, target, phase);
     }
 
     /// 按当前终端比例求封面的方形区域。
     pub(crate) fn square_area(self, area: Rect) -> Rect {
         self.engine.square_area(area)
+    }
+
+    pub(crate) fn render_motion(self, area: Rect, buf: &mut Buffer) -> bool {
+        self.engine.render_motion(area, buf)
+    }
+
+    pub(crate) fn has_motion(self, area: Rect) -> bool {
+        self.engine.motion.has_frame(area)
     }
 
     /// 是否已有完整解码像素，用于选择已完成的合成封面。
@@ -160,6 +187,8 @@ pub(crate) enum ImageRequest {
     /// 按稳定尺寸预热已解码的图片。
     Prewarm(MediaUrl, Rect),
 
+    Motion(MotionRequest),
+
     /// 过渡仍在使用的源图片。
     Visible(MediaUrl),
 
@@ -207,6 +236,24 @@ impl<'a> ImageNeeds<'a> {
         self.requests.push(ImageRequest::Prewarm(url.clone(), area));
     }
 
+    pub(crate) fn cover_fade(
+        &mut self,
+        from: Option<(&MediaUrl, Rect)>,
+        to: Option<(&MediaUrl, Rect)>,
+        viewport: Rect,
+        progress: u16,
+    ) {
+        let owned = |(url, area): (&MediaUrl, Rect)| (url.clone(), area);
+        self.requests.push(ImageRequest::Motion(MotionRequest {
+            from: from.map(owned),
+            to: to.map(owned),
+            viewport,
+            progress,
+            style: BlendStyle::Fade,
+            advance: None,
+        }));
+    }
+
     /// 声明过渡仍需要该源图片。
     pub(crate) fn visible(&mut self, url: &MediaUrl) {
         self.requests.push(ImageRequest::Visible(url.clone()));
@@ -251,6 +298,7 @@ impl ImageEngine {
                     self.prepare_display(ImageContent::Display { url: url.as_ref() }, area, phase)
                 }
                 ImageRequest::Prewarm(url, area) => self.prepare(&url, area),
+                ImageRequest::Motion(request) => self.prepare_motion(request),
                 ImageRequest::Visible(url) => self.observe_visible(&url),
                 ImageRequest::Thumbnail { url, area, phase } => {
                     self.prepare_thumbnail(url.as_ref(), area, phase)

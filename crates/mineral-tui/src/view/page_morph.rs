@@ -154,6 +154,10 @@ fn fullscreen_glow(
     app: &FrameView<'_>,
     progress: u16,
 ) {
+    let settings = app.env.config.cover().glow().flight();
+    if !*settings.enabled() {
+        return;
+    }
     let (Some([from, _, _]), Some(to)) = (normal.right.and_then(main_cover::sections), full.cover)
     else {
         return;
@@ -161,19 +165,28 @@ fn fullscreen_glow(
     // 离开面板后放宽裁切，让光晕在屏幕上自然衰减；两端仍与面板边界重合。
     let slot = transform::lerp_rect(from, to, progress);
     let clip = transform::lerp_rect(slot, frame.area(), progress.min(1000 - progress));
+    let source = app.images.square_area(app.images.browse_cover_area(from));
+    let destination = if app.playing.is_some() {
+        app.images.square_area(app.images.fullscreen_cover_area(to))
+    } else {
+        square_cells(to)
+    };
     let glow = app
         .selected
         .panel
         .glow
-        .flight(app.cover_glow, square_cells(to), progress);
+        .flight(app.cover_glow, source, destination, progress);
+    let t = f32::from(progress) / 1000.0;
+    let spread = 1.0 + (settings.spread().max(0.0) - 1.0) * 4.0 * t * (1.0 - t);
     let pulse = app
         .ambient_pulse
         .level_permille(app.env.config.ambient().pulse());
-    app.images.paint_transition_glow(
+    app.images.paint_glow(
         &glow,
         clip,
         frame.buffer_mut(),
         Some(lerp_u16(0, pulse, progress)),
+        spread,
     );
 }
 

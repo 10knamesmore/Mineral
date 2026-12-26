@@ -135,6 +135,9 @@ impl ImageEngine {
     /// 消费本次实际提交所需的协议指令；重复绘制不会调用此入口。
     pub(crate) fn take_graphics_commands(&mut self) -> String {
         let mut commands = String::new();
+        if let Some(command) = self.motion.placement_command() {
+            commands.push_str(&command);
+        }
         for (key, area) in &self.graphics_placements {
             if let Some(command) = self
                 .terminal_images

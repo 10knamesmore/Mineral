@@ -6,7 +6,7 @@ use crate::components::layout::flight;
 use crate::components::layout::shared::compute::{compute, compute_fullscreen, compute_search};
 use crate::components::layout::shared::transform;
 use crate::components::lifecycle::{Component, ComponentView};
-use crate::image::{GlowFade, ImageContent, ImageRenderPhase};
+use crate::image::{GlowFade, ImageContent, ImageNeeds, ImageRenderPhase};
 use crate::render::ambient::{self, AmbientField};
 use crate::runtime::state::{AppState, CoverTransition};
 use ratatui::layout::{Position, Rect};
@@ -163,9 +163,12 @@ impl App {
                     if let Some(slot) = full.cover {
                         prepare_fullscreen_glow(slot, &mut self.state, advance);
                     }
-                    let mut images =
-                        crate::image::ImageNeeds::new(self.state.resources.images.ready());
-                    flight::prepare(&plan, &mut images);
+                    let mut images = ImageNeeds::new(self.state.resources.images.ready());
+                    flight::prepare(
+                        &plan,
+                        &mut images,
+                        self.state.ui.browse.fullscreen.eased_in_out(),
+                    );
                     self.state.resources.images.reconcile(images.finish());
                 } else if let Some(cover) = current.cover {
                     prepare_fullscreen_cover(cover, full.cover, &mut self.state, advance);
@@ -228,8 +231,12 @@ impl App {
                 advance,
             );
             if let Some(plan) = flight {
-                let mut images = crate::image::ImageNeeds::new(self.state.resources.images.ready());
-                flight::prepare(&plan, &mut images);
+                let mut images = ImageNeeds::new(self.state.resources.images.ready());
+                flight::prepare(
+                    &plan,
+                    &mut images,
+                    self.state.ui.channel_search.active.eased_in_out(),
+                );
                 self.state.resources.images.reconcile(images.finish());
             }
             let current = transform::morph_search(
@@ -270,7 +277,7 @@ impl App {
                 theme: &self.theme,
                 now,
             },
-            images: crate::image::ImageNeeds::new(self.state.resources.images.ready()),
+            images: ImageNeeds::new(self.state.resources.images.ready()),
             motion: crate::runtime::scroll::list::ScrollMotion::Frozen,
             image_phase: self.state.image_render_phase(),
             advance,
@@ -359,21 +366,28 @@ fn prepare_fullscreen_glow(slot: Rect, state: &mut AppState, advance: bool) {
         .as_ref()
         .and_then(|track| track.cover_url.as_ref());
     let fullscreen = state.ui.browse.fullscreen.at_max();
+    let settings = state.cfg.cover().glow().fullscreen();
     let glow = &mut state.ui.cover.glow;
     let duration = if fullscreen || (glow.progress().is_some() && url.is_some()) {
-        *state.cfg.ambient().fullscreen_glow_fade_ms()
+        *settings.fade_ms()
     } else {
         0
     };
-    images.prepare_glow(glow, images.main_cover_area(slot), url, duration, advance);
+    images.prepare_glow(
+        glow,
+        images.fullscreen_cover_area(slot),
+        url,
+        settings.enabled().then_some(duration),
+        advance,
+    );
 }
 
 /// 全屏封面准备：实际显示保活与稳定尺寸预热分别声明。
 fn prepare_fullscreen_cover(area: Rect, steady: Option<Rect>, state: &mut AppState, advance: bool) {
     prepare_fullscreen_glow(area, state, advance);
     let images = state.resources.images.ready();
-    let area = images.main_cover_area(area);
-    let steady = steady.map(|slot| images.main_cover_area(slot));
+    let area = images.fullscreen_cover_area(area);
+    let steady = steady.map(|slot| images.fullscreen_cover_area(slot));
     let url = state
         .models
         .playback
@@ -410,10 +424,19 @@ fn prepare_fullscreen_cover(area: Rect, steady: Option<Rect>, state: &mut AppSta
             .resources
             .images
             .prepare_display(display, area, ImageRenderPhase::Resizing);
-        if state.ui.browse.fullscreen.on()
-            && let (Some(url), Some(steady)) = (url, steady)
-        {
-            state.resources.images.prepare(url, steady);
+        if let (Some(url), Some(steady)) = (url, steady) {
+            let mut images = ImageNeeds::new(state.resources.images.ready());
+            if state.ui.browse.fullscreen.on() {
+                images.prewarm(url, steady);
+            }
+            let end = Some((url, steady));
+            images.cover_fade(
+                end,
+                end,
+                images.ready().square_area(area),
+                state.ui.browse.fullscreen.eased_in_out(),
+            );
+            state.resources.images.reconcile(images.finish());
         }
     }
 }

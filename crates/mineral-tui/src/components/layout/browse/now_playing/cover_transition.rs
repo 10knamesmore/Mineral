@@ -72,9 +72,12 @@ pub(super) fn draw(
         // 并让没有可用像素的一端渐变到当前背景。
         state
             .images
-            .paint_transition_glow(&state.panel.glow, cover_area, frame.buffer_mut(), None);
-        let cover_area = state.images.main_cover_area(cover_area);
+            .paint_glow(&state.panel.glow, cover_area, frame.buffer_mut(), None, 1.0);
+        let cover_area = state.images.browse_cover_area(cover_area);
         let square = state.images.square_area(cover_area);
+        if state.images.render_motion(square, frame.buffer_mut()) {
+            return;
+        }
         let from = cover_cells(state, cover_area, from.as_ref());
         let to = cover_cells(state, cover_area, to);
         fade_available_cells(frame.buffer_mut(), square, &from, &to, progress, theme);

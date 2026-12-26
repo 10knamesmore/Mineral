@@ -181,6 +181,7 @@ mod tests {
             PixelSize::from_cells((target.width, target.height), (8, 16)),
             (target.width, target.height),
             crate::config::CoverCellFit::Contain,
+            None,
         );
         encoder.request(EncodeRequest {
             identity: EncodeIdentity {
@@ -225,9 +226,8 @@ mod tests {
         let source = image::DynamicImage::ImageRgb8(image::RgbImage::new(3000, 3000));
         let mut keys = Vec::new();
         for title in ["swiss-army-romance", "places-you-have-come-to-fear"] {
-            let key = TerminalImageKey::source(ImageIdentity::Url(MediaUrl::remote(&format!(
-                "https://example.com/{title}.jpg"
-            ))?));
+            let url = MediaUrl::remote(&format!("https://example.com/{title}.jpg"))?;
+            let key = TerminalImageKey::source(ImageIdentity::Url(url), None);
             let image = PreparedImage::Kitty(KittyImage::encode(&source, &graphics)?);
             let bytes = image.resident_bytes();
             assert!(
