@@ -14,6 +14,10 @@ Mineral 是一个多源, C-S 架构音乐播放器(tui as a client)
 
 **版本号只由 CI release workflow 更新， 禁止手改版本**
 
+## TUI 终端适配
+
+Rex 和 Kitty 是 Mineral 优先适配的终端。设计 TUI 功能时，主动调研并利用两者提供的终端特性。按具体能力分别核对协议和实机表现；其他终端保留可用的基础体验。
+
 ## 规范
 
 `mineral-model` 的设计原则是"平铺合并":模型不应放 source-specific 字段。任何 channel 实现都把网络/本地原始数据先映射到 `mineral-model` 的类型,再交给上层
