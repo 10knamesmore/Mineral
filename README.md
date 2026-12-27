@@ -217,7 +217,8 @@ cargo run --release                      # run TUI
 
 Copyright (C) 2025-2026 wanger
 
-[AGPL-3.0-or-later][license]
+[AGPL-3.0-or-later][license] with the [EndSerenading Exception][exception]
 
 [license-badge]: https://img.shields.io/badge/license-AGPL--3.0--or--later-blue?style=flat-square
 [license]: LICENSE
+[exception]: LICENSE#L665

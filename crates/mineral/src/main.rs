@@ -1,3 +1,4 @@
+// See LICENSE for the EndSerenading Exception.
 //! `mineral` 二进制入口。
 
 use std::process::ExitCode;
