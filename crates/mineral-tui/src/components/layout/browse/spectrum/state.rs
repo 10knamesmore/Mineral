@@ -269,6 +269,9 @@ struct TerrainHistory {
 /// 是显示位置(弹簧追目标)。SPRING_PEAK=false 时 peak_pos 直接锁到 peaks。
 #[derive(Clone, Debug)]
 pub struct SpectrumState {
+    /// 与本帧柱数一起确定，边框完全消失时频谱占满整个区域。
+    pub(super) border_opacity: u16,
+
     /// 当前布局是否有可绘制的内区。隐藏时保留已准备的柱条和峰值。
     visible: bool,
 
@@ -329,6 +332,7 @@ impl crate::components::lifecycle::PaintView for SpectrumState {
         _env: crate::components::frame::FrameEnv<'_>,
         inputs: &mut crate::render::memo::Dependencies<'_>,
     ) {
+        inputs.observe(&self.border_opacity);
         inputs.observe(&self.cfg);
         inputs.observe(&(self.timing.hue_cycle_ticks, self.timing.fade_ticks));
         inputs.observe(&self.bars);
@@ -362,6 +366,7 @@ impl SpectrumState {
     pub fn new(cfg: crate::config::SpectrumConfig, frame_tick_ms: u64) -> Self {
         let timing = Timing::derive(&cfg, frame_tick_ms);
         Self {
+            border_opacity: 1000,
             visible: false,
             bars: Vec::new(),
             peaks: Vec::new(),

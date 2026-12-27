@@ -162,9 +162,14 @@ fn fullscreen_glow(
     else {
         return;
     };
-    // 离开面板后放宽裁切，让光晕在屏幕上自然衰减；两端仍与面板边界重合。
+    // 无边框全屏允许光晕跨过封面区域，延伸到歌词和播放栏下方。
     let slot = transform::lerp_rect(from, to, progress);
-    let clip = transform::lerp_rect(slot, frame.area(), progress.min(1000 - progress));
+    let reveal = if *app.env.config.layout().fs_borderless() {
+        progress
+    } else {
+        progress.min(1000 - progress)
+    };
+    let clip = transform::lerp_rect(slot, frame.area(), reveal);
     let source = app.images.square_area(app.images.browse_cover_area(from));
     let destination = if app.playing.is_some() {
         app.images.square_area(app.images.fullscreen_cover_area(to))

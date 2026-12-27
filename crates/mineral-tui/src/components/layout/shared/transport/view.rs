@@ -11,6 +11,9 @@ use ratatui::{Frame, layout::Rect, style::Color};
 pub(crate) struct TransportInput<'a> {
     /// 当前播放、缓冲与包络信息。
     pub(crate) playback: &'a Playback,
+
+    /// 当前布局中边框、标题和时间标签的不透明度（千分比）。
+    pub(crate) border_opacity: u16,
 }
 
 /// 播放栏在这一帧的只读状态。
@@ -93,6 +96,7 @@ impl TransportView<'_> {
         let env = self.environment;
         let pb = self.input.playback;
         inputs.observe(&sample_background);
+        inputs.observe(&self.input.border_opacity);
         inputs.observe(&pb.track);
         inputs.observe(&pb.position_ms);
         inputs.observe(&(pb.playing, pb.volume_pct, pb.mode));
@@ -117,13 +121,6 @@ impl TransportView<'_> {
             env.theme,
             fade_to,
         );
-        super::paint::draw(
-            frame,
-            area,
-            self.input.playback,
-            self.component,
-            &marquee,
-            env,
-        );
+        super::paint::draw(frame, area, self.input, self.component, &marquee, env);
     }
 }

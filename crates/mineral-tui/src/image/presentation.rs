@@ -226,7 +226,7 @@ impl ReadyImages<'_> {
         self.engine.paint_glow(glow, slot, target, pulse, spread);
     }
 
-    /// 曲库和全屏共享浮光，全屏在播封面叠加当前响度千分比。
+    /// 全屏传入响度千分比和光晕可扩散的区域，封面本身始终按 `slot` 排版。
     pub(crate) fn render_main_cover(
         self,
         content: ImageContent<'_>,
@@ -234,15 +234,14 @@ impl ReadyImages<'_> {
         target: &mut Buffer,
         phase: ImageRenderPhase,
         glow: &GlowFade,
-        pulse: Option<u16>,
+        fullscreen: Option<(u16, Rect)>,
     ) {
-        let area = if pulse.is_some() {
-            self.fullscreen_cover_area(slot)
-        } else {
-            self.browse_cover_area(slot)
+        let (area, pulse, clip) = match fullscreen {
+            Some((pulse, clip)) => (self.fullscreen_cover_area(slot), Some(pulse), clip),
+            None => (self.browse_cover_area(slot), None, slot),
         };
         if phase != ImageRenderPhase::Resizing || *self.engine.glow_config().flight().enabled() {
-            self.paint_glow(glow, slot, target, pulse, 1.0);
+            self.paint_glow(glow, clip, target, pulse, 1.0);
         }
         if matches!(content, ImageContent::Display { .. })
             && self.render_motion(self.square_area(area), target)

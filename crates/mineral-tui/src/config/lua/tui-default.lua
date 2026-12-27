@@ -403,6 +403,7 @@ return {
   layout = {
     min_full_width = 80,
     min_full_height = 24,
+    fs_borderless = true,
     fs_left_pct = 44,
     fs_spectrum = { pct = 28, min = 10, max = 22 },
     transport_height = 5,

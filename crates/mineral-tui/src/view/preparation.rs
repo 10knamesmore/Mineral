@@ -292,7 +292,8 @@ impl App {
             advance,
         };
         if let Some(area) = spectrum_area {
-            self.state.ui.spectrum.prepare(area, (), &mut cx);
+            let fullscreen = self.state.ui.browse.fullscreen.eased_in_out();
+            self.state.ui.spectrum.prepare(area, fullscreen, &mut cx);
         } else {
             self.state.ui.spectrum.hide();
         }

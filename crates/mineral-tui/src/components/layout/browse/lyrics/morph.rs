@@ -43,7 +43,13 @@ pub(crate) fn draw_transition(
         to,
         ease_in_out(raw_progress),
     );
-    transition::panel(
+    let composite = if *state.frame.config.layout().fs_borderless() {
+        transition::clear_symbols(frame.buffer_mut(), area);
+        transition::content
+    } else {
+        transition::panel
+    };
+    composite(
         frame,
         from_buffer.as_ref(),
         Some(&to_buffer),

@@ -40,7 +40,27 @@ pub fn draw(
     theme: &Theme,
     motion: LyricMode,
 ) {
-    let window = WindowLayout::for_panel(area, state, motion);
+    let inner = Block::new().borders(Borders::ALL).inner(area);
+    let ink = theme.ink_over(center_bg(frame, area));
+    if motion == LyricMode::Compact || !*state.frame.config.layout().fs_borderless() {
+        draw_frame(frame, area, state, theme, ink);
+    }
+    if inner.is_empty() {
+        return;
+    }
+    let Some(window) = WindowLayout::for_panel(area, state, motion) else {
+        draw_fallback(frame, inner, ink);
+        return;
+    };
+    let lyric_paint =
+        state
+            .panel
+            .colors
+            .begin(state.frame.config.lyrics(), motion, state.frame.now);
+    paint_window(frame, inner, &window, theme, &lyric_paint);
+}
+
+fn draw_frame(frame: &mut Frame<'_>, area: Rect, state: &LyricsView<'_>, theme: &Theme, ink: Ink) {
     let lines = state
         .input
         .lyrics
@@ -49,9 +69,6 @@ pub fn draw(
     let extra = state.active_extra();
     let trust = state.input.trust;
 
-    // 面板 chrome(边框 / 标题弱化色)按实际背景现算:氛围场上贴场色;无人铺 bg 采到
-    // Reset 按 base 混合,ANSI 主题回落静态 token(回落链见 Theme::text_over)。
-    let ink = theme.ink_over(center_bg(frame, area));
     let press_strength = state.panel.extra_press.strength();
     let press_bg = (press_strength > 0).then(|| {
         let key_area = Rect::new(area.right().saturating_sub(4).max(area.x), area.y, 1, 1);
@@ -78,23 +95,7 @@ pub fn draw(
             ))
             .right_aligned(),
         );
-    let inner = block.inner(area);
     frame.render_widget(block, area);
-
-    if inner.height == 0 || inner.width == 0 {
-        return;
-    }
-
-    let Some(window) = window.as_ref() else {
-        draw_fallback(frame, inner, ink);
-        return;
-    };
-    let lyric_paint =
-        state
-            .panel
-            .colors
-            .begin(state.frame.config.lyrics(), motion, state.frame.now);
-    paint_window(frame, inner, window, theme, &lyric_paint);
 }
 
 /// 歌词准备所需的播放输入、显示模式和只读背景采样。

@@ -16,6 +16,9 @@ pub struct LayoutConfig {
     /// 完整布局最小行数
     min_full_height: u16,
 
+    /// 全屏时隐藏面板边框、标题和时间标签，保留进度条与波形
+    fs_borderless: bool,
+
     /// 全屏左栏宽度百分比
     fs_left_pct: u16,
 
@@ -30,6 +33,17 @@ pub struct LayoutConfig {
 
     /// 菜单横向对齐
     menu_align: MenuAlign,
+}
+
+impl LayoutConfig {
+    /// 切换全屏时，播放栏和频谱的边框随布局进度淡出。
+    pub(crate) fn border_opacity(&self, fullscreen: u16) -> u16 {
+        if self.fs_borderless {
+            1000 - fullscreen
+        } else {
+            1000
+        }
+    }
 }
 
 /// 频谱按屏高百分比计算，再限制行数

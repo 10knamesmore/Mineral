@@ -283,6 +283,9 @@ fn search_focus_rect(areas: &Areas, focus: SearchFocus) -> Option<Rect> {
 /// 全屏稳态：频谱、播放栏、封面与沉浸歌词。
 fn paint_fullscreen(frame: &mut Frame<'_>, areas: &Areas, app: &FrameView<'_>) {
     let theme = app.env.theme;
+    if let Some(c) = areas.cover.and_then(nonempty) {
+        draw_fullscreen_cover(frame, c, app);
+    }
     if let Some(spec) = areas.spectrum.and_then(nonempty) {
         spectrum::draw(frame, spec, app.spectrum, theme);
     }
@@ -294,9 +297,6 @@ fn paint_fullscreen(frame: &mut Frame<'_>, areas: &Areas, app: &FrameView<'_>) {
             _ => theme.base,
         };
     app.transport.paint(frame, areas.transport, marquee_fade_to);
-    if let Some(c) = areas.cover.and_then(nonempty) {
-        draw_fullscreen_cover(frame, c, app);
-    }
     if let Some(lyr) = areas.lyrics.and_then(nonempty) {
         lyrics::draw(frame, lyr, &app.lyrics, theme, lyrics::LyricMode::Immersive);
     }
@@ -381,13 +381,18 @@ pub(super) fn draw_fullscreen_cover(frame: &mut Frame<'_>, area: Rect, app: &Fra
     let pulse = app
         .ambient_pulse
         .level_permille(app.env.config.ambient().pulse());
+    let clip = if *app.env.config.layout().fs_borderless() {
+        frame.area()
+    } else {
+        area
+    };
     app.images.render_main_cover(
         content,
         area,
         frame.buffer_mut(),
         phase,
         app.cover_glow,
-        Some(pulse),
+        Some((pulse, clip)),
     );
 }
 

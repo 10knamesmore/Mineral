@@ -20,6 +20,10 @@ pub(super) fn view<'a>(
         bar.view(
             TransportInput {
                 playback: &state.models.playback,
+                border_opacity: state
+                    .cfg
+                    .layout()
+                    .border_opacity(state.ui.browse.fullscreen.eased_in_out()),
             },
             env,
         )

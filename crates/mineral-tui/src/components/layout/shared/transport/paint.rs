@@ -2,6 +2,7 @@
 
 use super::feedback::{ButtonAppearance, ControlButton, Heading, TransportBar};
 use super::progress;
+use super::view::TransportInput;
 
 use mineral_model::AudioFormat;
 use ratatui::Frame;
@@ -48,28 +49,38 @@ impl crate::components::lifecycle::Prepare for TransportBar {
 pub(crate) fn draw(
     frame: &mut Frame<'_>,
     area: Rect,
-    pb: &Playback,
+    input: TransportInput<'_>,
     feedback: &TransportBar,
     marquee: &MarqueeCtx<'_>,
     env: FrameEnv<'_>,
 ) {
+    let pb = input.playback;
     let theme = env.theme;
     if area.width == 0 || area.height == 0 {
         return;
     }
     // 弱化色阶按实际背景现算:氛围场上贴场色保持成比例对比;无人铺 bg 的面采到
     // Reset 按 base 混合(text_alpha 不依赖氛围背景),ANSI 主题回落静态 token。
-    let ink = theme.ink_over(center_bg(frame, area));
+    let bg = center_bg(frame, area);
+    let ink = theme.ink_over(bg);
+    let border = lerp_color(
+        fade_background(bg, theme),
+        ink.faint,
+        u64::from(input.border_opacity),
+        1000,
+    );
     let block = Block::new()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(ink.faint));
+        .border_style(Style::new().fg(border));
     let inner = block.inner(area);
-    frame.render_widget(block, area);
+    if input.border_opacity > 0 {
+        frame.render_widget(block, area);
+    }
 
-    paint_heading(frame, area, pb, feedback, theme, ink);
+    paint_heading(frame, area, input, feedback, theme, ink);
     if area.height >= 2 {
-        let control_bounds = paint_footer(frame, area, pb, feedback, theme, ink);
+        let control_bounds = paint_footer(frame, area, input, feedback, theme, ink);
         paint_controls(frame, area, pb, feedback, control_bounds, theme, ink);
     }
 
@@ -115,19 +126,32 @@ fn clip_label(text: &str, limit: u16) -> String {
 fn paint_heading(
     frame: &mut Frame<'_>,
     area: Rect,
-    pb: &Playback,
+    input: TransportInput<'_>,
     feedback: &TransportBar,
     theme: &Theme,
     ink: Ink,
 ) {
+    let pb = input.playback;
     let available = area.width.saturating_sub(2);
     if available == 0 {
         return;
     }
     let (heading, opacity) = feedback.heading();
-    let heading_text = match heading {
-        Heading::Transport => " transport ".to_owned(),
-        Heading::Volume => format!(" vol {:>3}% ", pb.volume_pct),
+    let volume_opacity = if heading == Heading::Volume {
+        opacity
+    } else {
+        0
+    };
+    let info_opacity = input
+        .border_opacity
+        .max(feedback.controls_opacity())
+        .max(volume_opacity);
+    if info_opacity == 0 {
+        return;
+    }
+    let (heading_text, opacity) = match heading {
+        Heading::Transport => (" transport ".to_owned(), opacity.min(input.border_opacity)),
+        Heading::Volume => (format!(" vol {:>3}% ", pb.volume_pct), opacity),
     };
     let (badge, badge_color) = pb.play_origin.map_or(("fmt", ink.muted), |origin| {
         origin_badge(origin, theme, ink)
@@ -137,7 +161,7 @@ fn paint_heading(
     let minimum_right = badge_width + 1;
     let heading_width =
         display_width(" transport ").min(available.saturating_sub(minimum_right + 1));
-    if heading_width > 0 {
+    if heading_width > 0 && opacity > 0 {
         let heading_area = Rect::new(area.x.saturating_add(1), area.y, heading_width, 1);
         let bg = fade_background(center_bg(frame, heading_area), theme);
         frame.render_widget(
@@ -154,15 +178,18 @@ fn paint_heading(
     }
     let trailing = u16::from(right_width > badge_width + 1);
     let spec_width = right_width.saturating_sub(badge_width + 1 + trailing);
+    let right_area = Rect::new(area.right() - 1 - right_width, area.y, right_width, 1);
+    let bg = fade_background(center_bg(frame, right_area), theme);
+    let style = |fg| Style::new().fg(lerp_color(bg, fg, u64::from(info_opacity), 1000));
     let right = Line::from(vec![
-        Span::styled(badge, Style::new().fg(badge_color)),
+        Span::styled(badge, style(badge_color)),
         Span::raw(" "),
-        Span::styled(clip_label(&spec, spec_width), Style::new().fg(spec_color)),
+        Span::styled(clip_label(&spec, spec_width), style(spec_color)),
         Span::raw(" ".repeat(usize::from(trailing))),
     ]);
     frame.render_widget(
         Paragraph::new(right).alignment(Alignment::Right),
-        Rect::new(area.right() - 1 - right_width, area.y, right_width, 1),
+        right_area,
     );
 }
 
@@ -220,15 +247,19 @@ fn paint_meta(frame: &mut Frame<'_>, area: Rect, pb: &Playback, ink: Ink) {
     frame.render_widget(Paragraph::new(line).alignment(Alignment::Center), area);
 }
 
-/// 底边框时间和预取状态独立于控件显隐；返回控件可用的中间列区间。
+/// 时间和预取状态随边框淡出，空出的列可供播放控件使用。
 fn paint_footer(
     frame: &mut Frame<'_>,
     area: Rect,
-    pb: &Playback,
+    input: TransportInput<'_>,
     feedback: &TransportBar,
     theme: &Theme,
     ink: Ink,
 ) -> Option<(u16, u16)> {
+    if input.border_opacity == 0 {
+        return None;
+    }
+    let pb = input.playback;
     let elapsed = format!(" {} ", format_ms(pb.position_ms));
     let total = format!(" {} ", format_ms_opt(pb.duration_ms()));
     let left_width = u16::try_from(elapsed.len()).ok()?;
@@ -240,7 +271,12 @@ fn paint_footer(
     let bottom = area.bottom() - 1;
     let right_start = area.width - 1 - right_width;
     let elapsed_area = Rect::new(area.x + 1, bottom, left_width, 1);
-    let mut elapsed_style = Style::new().fg(theme.accent);
+    let opacity = u64::from(input.border_opacity);
+    let tint = |frame: &mut Frame<'_>, rect, fg| {
+        let bg = fade_background(center_bg(frame, rect), theme);
+        Style::new().fg(lerp_color(bg, fg, opacity, 1000))
+    };
+    let mut elapsed_style = tint(frame, elapsed_area, theme.accent);
     let press_strength = feedback.elapsed_press_strength();
     if press_strength > 0 {
         elapsed_style = elapsed_style.bg(button_background(
@@ -250,10 +286,9 @@ fn paint_footer(
         ));
     }
     frame.render_widget(Paragraph::new(elapsed).style(elapsed_style), elapsed_area);
-    frame.render_widget(
-        Paragraph::new(total).style(Style::new().fg(ink.strong)),
-        Rect::new(area.x + right_start, bottom, right_width, 1),
-    );
+    let total_area = Rect::new(area.x + right_start, bottom, right_width, 1);
+    let total_style = tint(frame, total_area, ink.strong);
+    frame.render_widget(Paragraph::new(total).style(total_style), total_area);
     let mut left_limit = 1 + left_width + 1;
     let right_limit = right_start.saturating_sub(1);
     if let Some((glyph, color)) = prefetch_marker(pb.prefetch.stage(), theme, ink) {
@@ -261,10 +296,9 @@ fn paint_footer(
         let width = display_width(glyph) + 1;
         // 图标和尾随空格不占用居中播放键；两侧导航键按剩余空间显示。
         if play_start.saturating_sub(left_limit) >= width {
-            frame.render_widget(
-                Paragraph::new(format!("{glyph} ")).style(Style::new().fg(color)),
-                Rect::new(area.x + left_limit, bottom, width, 1),
-            );
+            let marker = Rect::new(area.x + left_limit, bottom, width, 1);
+            let style = tint(frame, marker, color);
+            frame.render_widget(Paragraph::new(format!("{glyph} ")).style(style), marker);
             left_limit += width;
         }
     }
@@ -308,7 +342,6 @@ fn paint_controls(
             Rect::new(area.x + center, bottom, 1, 1),
             Line::from(play_glyph),
             feedback.button(ControlButton::PlayPause),
-            ink,
             theme,
         );
         return;
@@ -319,7 +352,6 @@ fn paint_controls(
             frame,
             Rect::new(area.x + play_start - 1, bottom, 1, 1),
             opacity,
-            ink,
             theme,
         );
     }
@@ -328,7 +360,6 @@ fn paint_controls(
             frame,
             Rect::new(area.x + play_start + 3, bottom, 1, 1),
             opacity,
-            ink,
             theme,
         );
     }
@@ -337,7 +368,6 @@ fn paint_controls(
         Rect::new(area.x + play_start, bottom, 3, 1),
         Line::from(format!("[{play_glyph}]")),
         feedback.button(ControlButton::PlayPause),
-        ink,
         theme,
     );
 
@@ -360,7 +390,6 @@ fn paint_controls(
             frame,
             Rect::new(area.x + prev_start - 1, bottom, 1, 1),
             opacity,
-            ink,
             theme,
         );
     }
@@ -368,14 +397,12 @@ fn paint_controls(
         frame,
         Rect::new(area.x + prev_start + 3, bottom, gap, 1),
         opacity,
-        ink,
         theme,
     );
     paint_gap(
         frame,
         Rect::new(area.x + play_start + 3, bottom, gap, 1),
         opacity,
-        ink,
         theme,
     );
     for (start, label, button) in [
@@ -387,7 +414,6 @@ fn paint_controls(
             Rect::new(area.x + start, bottom, 3, 1),
             Line::from(Span::styled(label, Style::new().fg(ink.strong))),
             feedback.button(button),
-            ink,
             theme,
         );
     }
@@ -402,7 +428,6 @@ fn paint_controls(
                 1,
             ),
             opacity,
-            ink,
             theme,
         );
     }
@@ -424,7 +449,6 @@ fn paint_controls(
             frame,
             Rect::new(mode_area.right(), bottom, 1, 1),
             opacity,
-            ink,
             theme,
         );
     }
@@ -454,11 +478,11 @@ fn paint_controls(
     }
     spans.push(Span::raw(" ".repeat(usize::from(columns - used))));
     spans.push(Span::raw("]"));
-    paint_button(frame, mode_area, Line::from(spans), appearance, ink, theme);
+    paint_button(frame, mode_area, Line::from(spans), appearance, theme);
 }
 
 /// 空白间隔与按钮共享显隐相位，覆盖底线但不改变整体宽度。
-fn paint_gap(frame: &mut Frame<'_>, area: Rect, opacity: u16, ink: Ink, theme: &Theme) {
+fn paint_gap(frame: &mut Frame<'_>, area: Rect, opacity: u16, theme: &Theme) {
     let bg = fade_background(center_bg(frame, area), theme);
     paint_button(
         frame,
@@ -471,7 +495,6 @@ fn paint_gap(frame: &mut Frame<'_>, area: Rect, opacity: u16, ink: Ink, theme: &
             opacity,
             press_strength: 0,
         },
-        ink,
         theme,
     );
 }
@@ -482,34 +505,34 @@ fn paint_button(
     area: Rect,
     line: Line<'_>,
     appearance: ButtonAppearance,
-    ink: Ink,
     theme: &Theme,
 ) {
     let sampled_bg = center_bg(frame, area);
     let bg = fade_background(sampled_bg, theme);
     let opacity = appearance.opacity;
-    let line = if opacity <= 500 {
-        Line::from(Span::styled(
-            "─".repeat(usize::from(area.width)),
-            Style::new().fg(lerp_color(ink.faint, bg, u64::from(opacity) * 2, 1000)),
-        ))
-    } else {
-        Line::from(
-            line.spans
-                .into_iter()
-                .map(|span| {
-                    let fg = span.style.fg.unwrap_or(theme.text);
-                    Span::styled(
-                        span.content,
-                        span.style
-                            .fg(lerp_color(bg, fg, u64::from(opacity - 500) * 2, 1000)),
-                    )
-                })
-                .collect::<Vec<_>>(),
-        )
-    };
+    if opacity <= 500 {
+        for x in area.left()..area.right() {
+            if let Some(cell) = frame.buffer_mut().cell_mut((x, area.y)) {
+                cell.set_fg(lerp_color(cell.fg, bg, u64::from(opacity) * 2, 1000));
+            }
+        }
+        return;
+    }
+    let line = Line::from(
+        line.spans
+            .into_iter()
+            .map(|span| {
+                let fg = span.style.fg.unwrap_or(theme.text);
+                Span::styled(
+                    span.content,
+                    span.style
+                        .fg(lerp_color(bg, fg, u64::from(opacity - 500) * 2, 1000)),
+                )
+            })
+            .collect::<Vec<_>>(),
+    );
     let mut paragraph = Paragraph::new(line);
-    if appearance.press_strength > 0 && opacity > 500 {
+    if appearance.press_strength > 0 {
         let pressed_bg = button_background(sampled_bg, appearance.press_strength, theme);
         paragraph = paragraph.style(Style::new().bg(lerp_color(
             bg,
