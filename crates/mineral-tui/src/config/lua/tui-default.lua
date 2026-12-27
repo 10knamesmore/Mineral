@@ -405,6 +405,7 @@ return {
     min_full_height = 24,
     fs_borderless = true,
     fs_left_pct = 44,
+    fs_center_without_lyrics = true,
     fs_spectrum = { pct = 28, min = 10, max = 22 },
     transport_height = 5,
     dock_w_pct = 36,

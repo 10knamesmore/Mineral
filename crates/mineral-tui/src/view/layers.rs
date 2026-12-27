@@ -41,6 +41,7 @@ impl PaintView for RootLayer<'_> {
             inputs.observe(&app.ambient_pulse.level_permille(ambient_cfg.pulse()));
         }
         if self.full {
+            inputs.observe(&self.areas.cover);
             inputs.optional(app.playing);
             inputs.optional(app.cover_transition);
             inputs.observe(&app.fullscreen_cover.progress());

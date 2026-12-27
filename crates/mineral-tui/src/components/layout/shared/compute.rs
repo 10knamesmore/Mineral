@@ -1,6 +1,8 @@
-//! 主界面布局计算 — 完全响应式,不写死字符尺寸。
+//! 主界面各页面与动画端点的布局计算。
 
 use ratatui::layout::{Constraint, Layout, Rect};
+
+use crate::config::LayoutConfig;
 
 /// 当前布局模式。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10,6 +12,17 @@ pub enum LayoutMode {
 
     /// 紧凑模式(终端过小):仅 top status / left / transport / status bar。
     Compact,
+}
+
+/// 全屏播放时封面、播放栏与歌词的排列方式。
+#[derive(Clone, Copy)]
+pub(crate) enum FullscreenLayout {
+    Lyrics,
+
+    /// 等待歌词时保留左栏位置，右侧留空。
+    PendingLyrics,
+
+    Album,
 }
 
 /// 主界面所有面板的位置矩形。
@@ -32,16 +45,16 @@ pub struct Areas {
     pub search_prompt: Option<Rect>,
 
     /// 独立封面面板矩形。常规 Full/Compact 由 now_playing 内部画封面,此处仅作**全屏形变的
-    /// 起点锚点**(封面从此格脱出);全屏布局为左列上方(transport 在其下)。Compact 无锚点为 `None`。
+    /// 起点锚点**(封面从此格脱出);全屏布局中位于播放栏上方。Compact 无锚点为 `None`。
     pub cover: Option<Rect>,
 
-    /// 底部左半:lyrics 面板,占满 bottom 全高 — Compact 模式下为 `None`。
+    /// 浏览页左下或全屏右侧的歌词面板。没有面板时为 `None`。
     pub lyrics: Option<Rect>,
 
-    /// 底部右半上:spectrum 可视化 — Compact 模式下为 `None`。
+    /// 浏览页右下方或全屏底部通栏的频谱。
     pub spectrum: Option<Rect>,
 
-    /// 底部右半下(Full)/ 底部全宽(Compact):transport 进度条。
+    /// 全屏封面下方或其他页面底部的播放栏。
     pub transport: Rect,
 }
 
@@ -50,7 +63,7 @@ pub struct Areas {
 /// # Params:
 ///   - `area`: 可用区域
 ///   - `cfg`: 布局段(完整布局门槛与播放栏高度，配置 `layout`)
-pub fn compute(area: Rect, cfg: &crate::config::LayoutConfig) -> Areas {
+pub fn compute(area: Rect, cfg: &LayoutConfig) -> Areas {
     if area.width < *cfg.min_full_width() || area.height < *cfg.min_full_height() {
         compute_compact(area, cfg)
     } else {
@@ -59,7 +72,7 @@ pub fn compute(area: Rect, cfg: &crate::config::LayoutConfig) -> Areas {
 }
 
 /// Full 布局:顶部 1 行状态 + 中部 60/40 主-下,主区 68/32 左-右,下方 50/50 歌词-(频谱+transport)。
-fn compute_full(area: Rect, cfg: &crate::config::LayoutConfig) -> Areas {
+fn compute_full(area: Rect, cfg: &LayoutConfig) -> Areas {
     let [top_status, body] =
         Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
 
@@ -97,7 +110,7 @@ fn compute_full(area: Rect, cfg: &crate::config::LayoutConfig) -> Areas {
 }
 
 /// Compact 布局(窄/矮终端):顶部 1 行，播放栏从底部占配置高度，其余归左栏。
-fn compute_compact(area: Rect, cfg: &crate::config::LayoutConfig) -> Areas {
+fn compute_compact(area: Rect, cfg: &LayoutConfig) -> Areas {
     let [top_status, body] =
         Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
 
@@ -120,34 +133,42 @@ fn compute_compact(area: Rect, cfg: &crate::config::LayoutConfig) -> Areas {
     }
 }
 
-/// 全屏播放布局:左列上 cover、下 transport;右列 lyrics 通 body 全高;spectrum 全宽贴底
-/// (略高)。消失面板(top_status / left / right)退化为零面积端点(形变退场用)。
-///
-/// ```text
-/// [ cover    ][        ]
-/// [----------][ lyrics ]
-/// [ transport][        ]
-/// [     spectrum       ]
-/// ```
-pub fn compute_fullscreen(area: Rect, cfg: &crate::config::LayoutConfig) -> Areas {
+/// 全屏底部保留全宽频谱。专辑布局让封面在整个上方区域按终端像素比例居中。
+pub(crate) fn compute_fullscreen(
+    area: Rect,
+    cfg: &LayoutConfig,
+    layout: FullscreenLayout,
+) -> Areas {
     let [body, spectrum] = Layout::vertical([
         Constraint::Min(0),
         Constraint::Length(cfg.fs_spectrum().resolve(area.height)),
     ])
     .areas(area);
 
-    let left_pct = (*cfg.fs_left_pct()).min(100);
-    let [left_col, lyrics] = Layout::horizontal([
-        Constraint::Percentage(left_pct),
-        Constraint::Percentage(100 - left_pct),
-    ])
-    .areas(body);
-
-    let [cover, transport] = Layout::vertical([
+    let (column, lyrics) = match layout {
+        FullscreenLayout::Lyrics | FullscreenLayout::PendingLyrics => {
+            let left_pct = (*cfg.fs_left_pct()).min(100);
+            let [left, right] = Layout::horizontal([
+                Constraint::Percentage(left_pct),
+                Constraint::Percentage(100 - left_pct),
+            ])
+            .areas(body);
+            let lyrics = matches!(layout, FullscreenLayout::Lyrics).then_some(right);
+            (left, lyrics)
+        }
+        FullscreenLayout::Album => (body, None),
+    };
+    let [cover, mut transport] = Layout::vertical([
         Constraint::Min(0),
         Constraint::Length(*cfg.transport_height()),
     ])
-    .areas(left_col);
+    .areas(column);
+    if let FullscreenLayout::Album = layout {
+        // 60 列可容纳播放控件的最宽间距，窄屏则用满可用宽度。
+        let width = (body.width / 2).max(60).min(body.width);
+        transport.x += (body.width - width) / 2;
+        transport.width = width;
+    }
 
     let zero = Rect::new(area.x, area.y, 0, 0);
     Areas {
@@ -157,7 +178,7 @@ pub fn compute_fullscreen(area: Rect, cfg: &crate::config::LayoutConfig) -> Area
         right: Some(zero),
         search_prompt: None,
         cover: Some(cover),
-        lyrics: Some(lyrics),
+        lyrics,
         spectrum: Some(spectrum),
         transport,
     }
@@ -171,7 +192,7 @@ pub fn compute_fullscreen(area: Rect, cfg: &crate::config::LayoutConfig) -> Area
 /// # Params:
 ///   - `area`: 可用区域
 ///   - `cfg`: 布局段，播放栏高度与其他布局计算函数共用
-pub fn compute_search(area: Rect, cfg: &crate::config::LayoutConfig) -> Areas {
+pub fn compute_search(area: Rect, cfg: &LayoutConfig) -> Areas {
     // search 态顶行被 prompt 接管:不留 status bar,prompt 紧贴 area 顶。
     let [search_prompt, body] =
         Layout::vertical([Constraint::Length(3), Constraint::Min(0)]).areas(area);
@@ -204,7 +225,7 @@ pub fn compute_search(area: Rect, cfg: &crate::config::LayoutConfig) -> Areas {
 mod tests {
     use ratatui::layout::Rect;
 
-    use super::{compute, compute_fullscreen, compute_search};
+    use super::{FullscreenLayout, compute, compute_fullscreen, compute_search};
 
     /// 造一个左上角原点、给定宽高的 area。
     fn area(w: u16, h: u16) -> Rect {
@@ -224,7 +245,7 @@ mod tests {
             let parent = Rect::new(3, 2, width, height);
             for panels in [
                 compute(parent, &cfg),
-                compute_fullscreen(parent, &cfg),
+                compute_fullscreen(parent, &cfg, FullscreenLayout::Lyrics),
                 compute_search(parent, &cfg),
             ] {
                 for rect in [
@@ -291,7 +312,7 @@ mod tests {
                 return Err(proptest::test_runner::TestCaseError::fail("defaults 不可用"));
             };
             let parent = area(w, h);
-            let a = compute_fullscreen(parent, &cfg);
+            let a = compute_fullscreen(parent, &cfg, FullscreenLayout::Lyrics);
             let fits = |c: Rect| {
                 c.x >= parent.x
                     && c.y >= parent.y

@@ -40,18 +40,7 @@ pub(super) fn search(frame: &mut Frame<'_>, normal: &Areas, search: &Areas, app:
         });
         transition::panel(frame, None, Some(&target), current, raw, app.env.theme);
     }
-    if let (Some(endpoint), Some(current)) = (normal.lyrics, areas.lyrics) {
-        let source = transition::capture(frame, endpoint, |frame| {
-            lyrics::draw(
-                frame,
-                endpoint,
-                &app.lyrics,
-                app.env.theme,
-                lyrics::LyricMode::Compact,
-            );
-        });
-        transition::panel(frame, Some(&source), None, current, raw, app.env.theme);
-    }
+    disappearing_lyrics(frame, normal, &areas, raw, app);
     if let (Some(endpoint), Some(current)) = (normal.spectrum, areas.spectrum) {
         let source = transition::capture(frame, endpoint, |frame| {
             spectrum::draw(frame, endpoint, app.spectrum, app.env.theme);
@@ -119,7 +108,7 @@ fn search_columns(
     }
 }
 
-/// 浏览与全屏：列表固定排版退场，完整歌词面板按两端行距淡化交接。
+/// 浏览与全屏：列表固定排版退场，歌词面板在专辑布局中随列表收起。
 pub(super) fn fullscreen(frame: &mut Frame<'_>, normal: &Areas, full: &Areas, app: &FrameView<'_>) {
     let active = app.fullscreen;
     let raw = active.raw();
@@ -132,6 +121,8 @@ pub(super) fn fullscreen(frame: &mut Frame<'_>, normal: &Areas, full: &Areas, ap
     }
     if let Some(to) = full.lyrics {
         lyrics::draw_transition(frame, normal.lyrics, to, &app.lyrics, app.env.theme, raw);
+    } else {
+        disappearing_lyrics(frame, normal, &areas, raw, app);
     }
     match cover {
         Some(cover) => {
@@ -217,6 +208,27 @@ fn disappearing_browse(
                 &app.selected,
                 app.env.theme,
                 cover_in_flight,
+            );
+        });
+        transition::panel(frame, Some(&source), None, area, raw, app.env.theme);
+    }
+}
+
+fn disappearing_lyrics(
+    frame: &mut Frame<'_>,
+    normal: &Areas,
+    current: &Areas,
+    raw: u16,
+    app: &FrameView<'_>,
+) {
+    if let (Some(endpoint), Some(area)) = (normal.lyrics, current.lyrics) {
+        let source = transition::capture(frame, endpoint, |frame| {
+            lyrics::draw(
+                frame,
+                endpoint,
+                &app.lyrics,
+                app.env.theme,
+                lyrics::LyricMode::Compact,
             );
         });
         transition::panel(frame, Some(&source), None, area, raw, app.env.theme);

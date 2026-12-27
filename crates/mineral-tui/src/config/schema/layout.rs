@@ -22,6 +22,9 @@ pub struct LayoutConfig {
     /// 全屏左栏宽度百分比
     fs_left_pct: u16,
 
+    /// 全屏曲目没有歌词时，将封面和播放栏移到中央
+    fs_center_without_lyrics: bool,
+
     /// 全屏频谱高度
     fs_spectrum: FsSpectrumConfig,
 

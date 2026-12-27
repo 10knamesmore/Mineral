@@ -103,7 +103,7 @@ fn fill_bg(frame: &mut Frame<'_>, rect: Rect, color: Color) {
 
 /// 在常规与全屏两套 [`Areas`] 间按进度 `t`(eased_in_out 千分比 `0..=1000`)逐 rect 插值,
 /// 得到形变中途的布局。各面板语义:
-///   - 消失面板(`top_status` / `left` / `right`):朝自身中心收缩到零面积(原地收掉);
+///   - 消失面板(`top_status` / `left` / `right` 及全屏端缺席的歌词):朝自身中心收缩到零面积;
 ///   - `cover` / `lyrics` / `spectrum`:常规位 → 全屏位(常规缺位则从全屏位收缩到零,即「从无长出」);
 ///   - `transport`:常规位 → 全屏位。
 ///
@@ -130,7 +130,7 @@ pub fn morph_areas(normal: &Areas, full: &Areas, t: u16) -> Areas {
         // fullscreen 形变无 token prompt 行(仅 search 端点有),两端皆 None。
         search_prompt: None,
         cover: grow(normal.cover, full.cover),
-        lyrics: grow(normal.lyrics, full.lyrics),
+        lyrics: grow(normal.lyrics, full.lyrics).or_else(|| normal.lyrics.map(collapse)),
         spectrum: grow(normal.spectrum, full.spectrum),
         transport: lerp_rect(normal.transport, full.transport, t),
     }

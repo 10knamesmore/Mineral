@@ -3,7 +3,9 @@
 use crate::app::App;
 use crate::components::layout::browse::lyrics;
 use crate::components::layout::flight;
-use crate::components::layout::shared::compute::{compute, compute_fullscreen, compute_search};
+use crate::components::layout::shared::compute::{
+    Areas, FullscreenLayout, compute, compute_fullscreen, compute_search,
+};
 use crate::components::layout::shared::transform;
 use crate::components::lifecycle::{Component, ComponentView};
 use crate::image::{CoverSlot, GlowFade, ImageContent, ImageNeeds, ImageRenderPhase};
@@ -45,6 +47,9 @@ pub(crate) struct FrameView<'a> {
 
     /// 全屏页面过渡。
     pub(super) fullscreen: &'a crate::render::anim::Toggle,
+
+    /// 全屏稳态、页面形变和封面飞行共用的布局端点。
+    pub(super) fullscreen_areas: Areas,
 
     /// 氛围背景的揭示进度。
     pub(super) ambient_reveal: &'a crate::render::anim::TrailingToggle,
@@ -112,7 +117,7 @@ impl App {
         }
         let layout = self.state.cfg.layout();
         let normal = compute(area, layout);
-        let full = compute_fullscreen(area, layout);
+        self.state.ui.browse.fullscreen_layout = fullscreen_layout(&self.state);
         let search = compute_search(area, layout);
         let ambient_cfg = self.state.cfg.ambient();
         let field = (self.state.ui.browse.ambient_reveal.active()
@@ -136,6 +141,7 @@ impl App {
             })
         };
         let (spectrum_area, transport_area) = if !self.state.ui.browse.fullscreen.at_min() {
+            let full = compute_fullscreen(area, layout, self.state.ui.browse.fullscreen_layout);
             if self.state.ui.browse.fullscreen.at_max() {
                 if let Some(cover) = full.cover {
                     prepare_fullscreen_cover(cover, full.cover, &mut self.state, advance);
@@ -314,6 +320,11 @@ impl App {
         let state = &self.state;
         let theme = &self.theme;
         let normal = compute(state.ui.frame_area, state.cfg.layout());
+        let fullscreen_areas = compute_fullscreen(
+            state.ui.frame_area,
+            state.cfg.layout(),
+            state.ui.browse.fullscreen_layout,
+        );
         let env = crate::components::frame::FrameEnv {
             config: &state.cfg,
             theme,
@@ -330,6 +341,7 @@ impl App {
             status: super::status::input(state),
             spectrum: &state.ui.spectrum,
             fullscreen: &state.ui.browse.fullscreen,
+            fullscreen_areas,
             ambient_reveal: &state.ui.browse.ambient_reveal,
             images: state.resources.images.ready(),
             playing: state.models.playback.track.as_ref(),
@@ -347,13 +359,7 @@ impl App {
                 })
                 .flatten(),
             fullscreen_flight: (!state.ui.browse.fullscreen.settled())
-                .then(|| {
-                    super::flight::plan_fullscreen(
-                        &normal,
-                        &compute_fullscreen(state.ui.frame_area, state.cfg.layout()),
-                        state,
-                    )
-                })
+                .then(|| super::flight::plan_fullscreen(&normal, &fullscreen_areas, state))
                 .flatten(),
             overlay_inputs: crate::app::overlays::input::all(state),
             ambient: &self.ambient,
@@ -364,6 +370,22 @@ impl App {
             transition: &self.transition,
             launch_anchor: self.launch_anchor,
         })
+    }
+}
+
+/// 空行集确认无歌词；新曲尚未返回歌词时，维持全屏封面的位置。
+fn fullscreen_layout(state: &AppState) -> FullscreenLayout {
+    let browse = &state.ui.browse;
+    if !*state.cfg.layout().fs_center_without_lyrics()
+        || browse.fullscreen.at_min()
+        || state.models.playback.track.is_none()
+    {
+        return FullscreenLayout::Lyrics;
+    }
+    match (state.current_lines(), browse.fullscreen_layout) {
+        (Some([]), _) | (None, FullscreenLayout::Album) => FullscreenLayout::Album,
+        (Some(_), _) => FullscreenLayout::Lyrics,
+        (None, _) => FullscreenLayout::PendingLyrics,
     }
 }
 

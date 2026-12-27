@@ -21,6 +21,7 @@ use super::track_filter::FilteredTracks;
 use super::view_switch::ViewSwitch;
 use crate::components::layout::browse::lyrics::LyricsPanel;
 use crate::components::layout::browse::sidebar::{collections::CollectionList, library::TrackList};
+use crate::components::layout::shared::compute::FullscreenLayout;
 use crate::components::lifecycle::Component;
 
 /// Browse 视图逻辑所需的只读模型借用:歌曲库 + 配置——过滤 / 深度搜索 / 选中都读它,
@@ -56,6 +57,9 @@ pub struct BrowsePage {
     /// `on()` = 全屏、`eased_in_out()` = 形变位置。
     pub fullscreen: Toggle,
 
+    /// 全屏切歌时保留当前布局，直到新曲的歌词返回。
+    pub(crate) fullscreen_layout: FullscreenLayout,
+
     /// 全屏氛围背景的滞后跟随:逻辑态跟随 `fullscreen`,但渲染进度慢半拍(follow-through)——
     /// 背景色落在几何形变后面淡入 / 淡出。`progress()` 给背景浓度、`active()` 决定是否铺场
     /// (退出时几何已回列表、背景仍越过列表慢褪,故需独立存活判定)。
@@ -86,6 +90,7 @@ impl BrowsePage {
             now_playing: Default::default(),
             view: ViewSwitch::new(ticks16_from_ms(*anim.sweep_ms(), tick_ms)),
             fullscreen: Toggle::new(ticks16_from_ms(*anim.fullscreen_ms(), tick_ms)),
+            fullscreen_layout: FullscreenLayout::Lyrics,
             ambient_reveal: TrailingToggle::new(
                 trail_leg(trail.enter(), tick_ms),
                 trail_leg(trail.exit(), tick_ms),

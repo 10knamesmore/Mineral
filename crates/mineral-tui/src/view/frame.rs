@@ -14,9 +14,7 @@ use super::layers::{RootLayer, SearchLayer};
 use super::preparation::FrameView;
 use crate::components::layout::browse::{lyrics, spectrum};
 use crate::components::layout::search::panel;
-use crate::components::layout::shared::compute::{
-    Areas, compute, compute_fullscreen, compute_search,
-};
+use crate::components::layout::shared::compute::{Areas, compute, compute_search};
 use crate::components::layout::shared::{transform, vinyl};
 use crate::components::lifecycle::ComponentView;
 use crate::image::{ImageContent, ImageRenderPhase};
@@ -45,7 +43,7 @@ pub(crate) fn plan<'a>(
     let full = app.fullscreen.at_max();
     let search = app.search.page.active.at_max();
     let areas = if full {
-        compute_fullscreen(area, layout_cfg)
+        app.fullscreen_areas
     } else if search {
         compute_search(area, layout_cfg)
     } else {
@@ -124,11 +122,11 @@ fn draw_uncached(frame: &mut Frame<'_>, app: &FrameView<'_>) {
 
     // 互斥保证 fullscreen / search 两个 Toggle 同时只一个离开 at_min,故顺序判即可。
     if !app.fullscreen.at_min() {
-        let full = compute_fullscreen(frame.area(), layout_cfg);
+        let full = &app.fullscreen_areas;
         if app.fullscreen.at_max() {
-            paint_fullscreen(frame, &full, app);
+            paint_fullscreen(frame, full, app);
         } else {
-            page_morph::fullscreen(frame, &normal, &full, app);
+            page_morph::fullscreen(frame, &normal, full, app);
         }
     } else if !app.search.page.active.at_min() {
         let search = compute_search(frame.area(), layout_cfg);
