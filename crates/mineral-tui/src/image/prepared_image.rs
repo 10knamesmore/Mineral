@@ -11,7 +11,7 @@ use crate::config::CoverCellFit;
 use crate::image::graphics::{GraphicsProtocol, TerminalGraphics};
 use crate::image::key::TerminalImageKey;
 use crate::image::kitty::shared_memory;
-use crate::image::kitty::{CoverRaster, KittyImage, KittyImageHandle};
+use crate::image::kitty::{KittyImage, KittyImageHandle};
 use crate::image::resize::{self, PixelFit, scale_to_pixels, thumbnail};
 
 /// 终端图片编码失败。
@@ -52,7 +52,7 @@ impl PreparedImage {
         key: &TerminalImageKey,
         graphics: &TerminalGraphics,
     ) -> Result<Self, Error> {
-        let (fitted, edge) = match key {
+        let (mut fitted, edge) = match key {
             TerminalImageKey::Source(_, None) => {
                 return Ok(Self::Kitty(KittyImage::encode(source, graphics)?));
             }
@@ -84,18 +84,12 @@ impl PreparedImage {
                 (image, *edge)
             }
         };
-        let blurred = edge.and_then(|filter| filter.blurred(&fitted));
+        if let Some(filter) = edge {
+            filter.apply(&mut fitted);
+        }
         let image = DynamicImage::ImageRgba8(fitted);
-        let display = edge.map(|filter| {
-            let mut pixels = image.to_rgba8();
-            filter.apply_visible(&mut pixels, blurred.as_ref(), 0, image.width());
-            DynamicImage::ImageRgba8(pixels)
-        });
-        let mut kitty = KittyImage::encode(display.as_ref().unwrap_or(&image), graphics)?;
-        kitty.raster = Some(CoverRaster {
-            fitted: image.into_rgba8(),
-            blurred,
-        });
+        let mut kitty = KittyImage::encode(&image, graphics)?;
+        kitty.raster = Some(image);
         Ok(Self::Kitty(kitty))
     }
 
@@ -119,6 +113,14 @@ impl PreparedImage {
         match self {
             Self::Kitty(image) => image.render_inline(area, buffer),
             Self::Halfblock(image) => image.render(area, buffer),
+        }
+    }
+
+    /// 平移整张成品，窗口只决定哪些列可见。
+    pub(super) fn render_shifted(&self, area: Rect, viewport: Rect, dx: i32, buffer: &mut Buffer) {
+        match self {
+            Self::Kitty(image) => image.render_shifted(area, viewport, dx, buffer),
+            Self::Halfblock(image) => image.render_shifted(area, viewport, dx, buffer),
         }
     }
 

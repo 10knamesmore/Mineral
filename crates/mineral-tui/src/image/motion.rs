@@ -1,4 +1,4 @@
-//! Kitty 主图转场复用两端的稳态成品。单图只变更 placement，合成帧只保留到下一帧提交。
+//! 主图转场复用两端的稳态成品。滑动只改变可见列，Kitty 合成帧只保留到下一帧提交。
 
 use image::imageops::replace;
 use image::{DynamicImage, RgbaImage};
@@ -6,16 +6,17 @@ use mineral_common::revision::Revision;
 use mineral_model::MediaUrl;
 use mineral_protocol::AdvanceKind;
 use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 
 use super::geometry::fitted_area;
 use super::graphics::GraphicsProtocol;
 use super::key::{ImageIdentity, PixelSize, TerminalImageKey};
 use super::kitty::KittyImage;
 use super::prepared_image::{self, PreparedImage};
-use super::render::{blend_layers, slide_offsets};
+use super::render::blend_layers;
 use super::resize::{self, resize_transparent};
 use super::{BlendStyle, ImageEngine};
+use crate::render::anim::lerp_u16;
 
 #[derive(PartialEq)]
 pub(crate) struct MotionRequest {
@@ -44,7 +45,60 @@ struct Endpoint {
 enum Picture {
     Cached(TerminalImageKey, Rect),
 
+    Slide([SlidePart; 2]),
+
     Composite(KittyImage),
+}
+
+struct SlidePart {
+    key: TerminalImageKey,
+
+    area: Rect,
+
+    dx: i32,
+
+    visible: Rect,
+}
+
+impl SlidePart {
+    fn new(end: &Endpoint, dx: i32, left: u16, right: u16) -> Self {
+        let area = end.rect;
+        let clip = |x: u16| {
+            u16::try_from((i32::from(x) + dx).clamp(i32::from(left), i32::from(right)))
+                .unwrap_or(right)
+        };
+        let x = clip(area.left());
+        Self {
+            key: end.key.clone(),
+            area,
+            dx,
+            visible: Rect::new(x, area.y, clip(area.right()) - x, area.height),
+        }
+    }
+}
+
+/// 从两端真实图框量行程，避免把居中留白算进间距。不同宽度的图片共用移动的裁切窗口。
+fn slide_parts(
+    from: &Endpoint,
+    to: &Endpoint,
+    gap: u16,
+    request: &MotionRequest,
+) -> [SlidePart; 2] {
+    let (a, b) = (from.rect, to.rect);
+    let progress = request.progress.min(1000);
+    let left = lerp_u16(a.left(), b.left(), progress);
+    let right = lerp_u16(a.right(), b.right(), progress);
+    let gap = i32::from(gap.min(a.width.min(b.width).saturating_sub(1)));
+    let travel = if matches!(request.advance, Some(AdvanceKind::Prev)) {
+        i32::from(b.right()) - i32::from(a.left()) + gap
+    } else {
+        i32::from(b.left()) - i32::from(a.right()) - gap
+    };
+    let offset = (travel.abs() * i32::from(progress) + 500) / 1000 * travel.signum();
+    [
+        SlidePart::new(from, offset, left, right),
+        SlidePart::new(to, offset - travel, left, right),
+    ]
 }
 
 struct Frame {
@@ -63,6 +117,13 @@ pub(super) struct CoverMotion {
 }
 
 impl CoverMotion {
+    pub(super) fn covers(&self, pos: Position, steady: Rect) -> bool {
+        match self.frame.as_ref().map(|frame| &frame.picture) {
+            Some(Picture::Slide(parts)) => parts.iter().any(|part| part.visible.contains(pos)),
+            _ => steady.contains(pos),
+        }
+    }
+
     pub(super) fn begin(&mut self) {
         self.requested = false;
     }
@@ -77,7 +138,7 @@ impl CoverMotion {
         let frame = self.frame.as_mut()?;
         match &mut frame.picture {
             Picture::Composite(image) => image.placement_command(frame.request.viewport),
-            Picture::Cached(..) => None,
+            Picture::Cached(..) | Picture::Slide(_) => None,
         }
     }
 }
@@ -100,7 +161,10 @@ impl ImageEngine {
 
     pub(super) fn prepare_motion(&mut self, request: MotionRequest) {
         let viewport = request.viewport;
-        if self.graphics_protocol() != GraphicsProtocol::Kitty || viewport.is_empty() {
+        if viewport.is_empty()
+            || (self.graphics_protocol() != GraphicsProtocol::Kitty
+                && !matches!(request.style, BlendStyle::Slide { .. }))
+        {
             return;
         }
         let from = request
@@ -121,17 +185,20 @@ impl ImageEngine {
             .as_ref()
             .is_some_and(|frame| frame.request == request && frame.revisions == revisions);
         if !reusable {
-            let picture = match (&from, &to) {
-                (None, None) => return,
-                (Some(end), None) | (None, Some(end))
+            let picture = match (&from, &to, request.style) {
+                (None, None, _) => return,
+                (Some(end), None, _) | (None, Some(end), _)
                     if request.from.is_some() && request.to.is_some() =>
                 {
                     // 另一端还在编码时让就绪端跟随窗口移动。
                     Picture::Cached(end.key.clone(), end.rect)
                 }
-                (Some(a), Some(b)) if a.key.identity() == b.key.identity() => {
+                (Some(a), Some(b), _) if a.key.identity() == b.key.identity() => {
                     let end = if request.progress < 500 { a } else { b };
                     Picture::Cached(end.key.clone(), end.rect)
+                }
+                (Some(a), Some(b), BlendStyle::Slide { gap }) => {
+                    Picture::Slide(slide_parts(a, b, gap, &request))
                 }
                 _ => match self.compose_motion(&request, from.as_ref(), to.as_ref()) {
                     Ok(image) => Picture::Composite(image),
@@ -166,6 +233,13 @@ impl ImageEngine {
         }
         match &frame.picture {
             Picture::Composite(image) => image.render_inline(viewport, buf),
+            Picture::Slide(parts) => {
+                for part in parts {
+                    if let Some(image) = self.terminal_images.get(&part.key) {
+                        image.render_shifted(part.area, part.visible, part.dx, buf);
+                    }
+                }
+            }
             Picture::Cached(key, rect) => {
                 let Some(image) = self.terminal_images.get(key) else {
                     return false;
@@ -181,31 +255,16 @@ impl ImageEngine {
         dst: &mut RgbaImage,
         view: Rect,
         end: &Endpoint,
-        dx: i32,
     ) -> Result<(), resize::Error> {
         let (cw, ch) = self.cell_pixels();
-        let x = (i64::from(end.rect.x - view.x) + i64::from(dx)) * i64::from(cw);
+        let x = i64::from(end.rect.x - view.x) * i64::from(cw);
         let y = i64::from(end.rect.y - view.y) * i64::from(ch);
         let bounds = PixelSize::from_cells((end.rect.width, end.rect.height), (cw, ch));
-        if x >= i64::from(dst.width()) || x + i64::from(bounds.width()) <= 0 {
-            return Ok(());
-        }
         let Some(PreparedImage::Kitty(kitty)) = self.terminal_images.get(&end.key) else {
             return Ok(());
         };
-        let fitted;
         let source = if let Some(raster) = &kitty.raster {
-            let mut pixels = raster.fitted.clone();
-            if let Some(edge) = self.edge_filter() {
-                // contain 的成品保留原始分辨率，裁切窗口也要换算到同一像素坐标系。
-                let to_source = |v: i64| v * i64::from(pixels.width()) / i64::from(bounds.width());
-                let offset = to_source(x);
-                let width =
-                    u32::try_from(to_source(i64::from(dst.width()))).unwrap_or(pixels.width());
-                edge.apply_visible(&mut pixels, raster.blurred.as_ref(), offset, width);
-            }
-            fitted = DynamicImage::ImageRgba8(pixels);
-            &fitted
+            raster
         } else {
             let ImageIdentity::Url(url) = end.key.identity();
             let Some(image) = self.cache.get(url) else {
@@ -239,32 +298,27 @@ impl ImageEngine {
         let size = PixelSize::from_cells((view.width, view.height), (cw, ch));
         let canvas = || RgbaImage::new(size.width(), size.height());
         let mut pixels = canvas();
-        let paint = |dst: &mut RgbaImage, end: Option<&Endpoint>, dx| {
-            end.map_or(Ok(()), |end| self.paint_endpoint(dst, view, end, dx))
-        };
-        match request.style {
-            BlendStyle::Slide { gap } => {
-                let (a, b) = slide_offsets(view.width, gap, request.progress, request.advance);
-                paint(&mut pixels, from, a)?;
-                paint(&mut pixels, to, b)?;
-            }
-            BlendStyle::Fade if from.is_none() || to.is_none() => {
-                paint(&mut pixels, from.or(to), 0)?;
-                let opacity = if from.is_none() {
-                    request.progress
-                } else {
-                    1000 - request.progress
-                };
-                for pixel in pixels.pixels_mut() {
-                    let alpha = (u32::from(pixel[3]) * u32::from(opacity) + 500) / 1000;
-                    pixel[3] = u8::try_from(alpha).unwrap_or(u8::MAX);
-                }
-            }
-            style => {
-                let mut next = canvas();
-                paint(&mut pixels, from, 0)?;
-                paint(&mut next, to, 0)?;
-                pixels = blend_layers(pixels, &next, style, request.progress, request.advance);
+        if let (Some(old), Some(new)) = (from, to) {
+            let mut next = canvas();
+            self.paint_endpoint(&mut pixels, view, old)?;
+            self.paint_endpoint(&mut next, view, new)?;
+            pixels = blend_layers(
+                pixels,
+                &next,
+                request.style,
+                request.progress,
+                request.advance,
+            );
+        } else if let Some(end) = from.or(to) {
+            self.paint_endpoint(&mut pixels, view, end)?;
+            let opacity = if from.is_none() {
+                request.progress
+            } else {
+                1000 - request.progress
+            };
+            for pixel in pixels.pixels_mut() {
+                let alpha = (u32::from(pixel[3]) * u32::from(opacity) + 500) / 1000;
+                pixel[3] = u8::try_from(alpha).unwrap_or(u8::MAX);
             }
         }
         Ok(KittyImage::encode(

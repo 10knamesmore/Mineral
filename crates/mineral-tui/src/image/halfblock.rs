@@ -36,17 +36,6 @@ impl HalfblockImage {
         cell_fit: CoverCellFit,
         edge: Option<EdgeFilter>,
     ) -> Result<Self, Error> {
-        Self::encode_shifted(source, target_pixels, cells, cell_fit, edge, 0)
-    }
-
-    fn encode_shifted(
-        source: &DynamicImage,
-        target_pixels: PixelSize,
-        cells: (u16, u16),
-        cell_fit: CoverCellFit,
-        edge: Option<EdgeFilter>,
-        dx: i32,
-    ) -> Result<Self, Error> {
         if cells.0 == 0
             || cells.1 == 0
             || target_pixels.width() == 0
@@ -85,13 +74,7 @@ impl HalfblockImage {
         )?
         .into_rgba8();
         if let Some(edge) = edge {
-            let blurred = edge.blurred(&fitted);
-            edge.apply_visible(
-                &mut fitted,
-                blurred.as_ref(),
-                i64::from(area.x) + i64::from(dx),
-                width,
-            );
+            edge.apply(&mut fitted);
         }
         image::imageops::overlay(
             &mut pixels,
@@ -112,6 +95,10 @@ impl HalfblockImage {
     /// 把 halfblock 像素网格写入 ratatui buffer。
     pub(super) fn render(&self, area: Rect, buffer: &mut Buffer) {
         render_pixels(&self.pixels, area, buffer);
+    }
+
+    pub(super) fn render_shifted(&self, area: Rect, viewport: Rect, dx: i32, buffer: &mut Buffer) {
+        draw_columns(&self.pixels, area, viewport, dx, buffer);
     }
 
     /// 借用已采样的低清像素，供行内 Kitty 封面复用，避免重新解码原图。
@@ -195,25 +182,33 @@ pub(in crate::image) fn sample_pixels(
     cell_pixels: (u16, u16),
     cell_fit: CoverCellFit,
     edge: Option<EdgeFilter>,
-    dx: i32,
 ) -> Result<RgbaImage, Error> {
-    HalfblockImage::encode_shifted(
+    HalfblockImage::encode(
         source,
         PixelSize::from_cells(cells, cell_pixels),
         cells,
         cell_fit,
         edge,
-        dx,
     )
     .map(|image| image.pixels)
 }
 
 /// 将透明网格叠到本帧背景；完全留白的 cell 保留原内容。
 pub(in crate::image) fn render_pixels(pixels: &RgbaImage, area: Rect, buffer: &mut Buffer) {
-    let visible = area.intersection(buffer.area);
-    for y in visible.top()..visible.bottom() {
-        for x in visible.left()..visible.right() {
-            let column = u32::from(x - area.x);
+    draw_columns(pixels, area, area, 0, buffer);
+}
+
+fn draw_columns(pixels: &RgbaImage, area: Rect, viewport: Rect, dx: i32, buffer: &mut Buffer) {
+    let visible = viewport.intersection(buffer.area);
+    for column in 0..area.width {
+        let Ok(x) = u16::try_from(i32::from(area.x) + dx + i32::from(column)) else {
+            continue;
+        };
+        if !(visible.left()..visible.right()).contains(&x) {
+            continue;
+        }
+        let column = u32::from(column);
+        for y in area.top().max(visible.top())..area.bottom().min(visible.bottom()) {
             let row = u32::from(y - area.y) * 2;
             let (Some(top), Some(bottom)) = (
                 pixels.get_pixel_checked(column, row),

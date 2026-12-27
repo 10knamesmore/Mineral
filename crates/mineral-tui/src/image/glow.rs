@@ -341,7 +341,7 @@ impl ImageEngine {
             .and_then(|fade| fade.to.as_ref())
             .map_or(frame.rect, |target| target.rect);
         for pos in slot.intersection(buf.area).positions() {
-            if !*cfg.under_cover() && cover_rect.contains(pos) {
+            if !*cfg.under_cover() && self.motion.covers(pos, cover_rect) {
                 continue;
             }
             let Some(cell) = buf.cell_mut(pos) else {

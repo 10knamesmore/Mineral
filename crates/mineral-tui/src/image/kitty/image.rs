@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use image::{DynamicImage, RgbaImage};
+use image::DynamicImage;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
@@ -26,17 +26,11 @@ pub(crate) struct KittyImage {
     /// shared memory 资源句柄，保留到终端读取或缓存成品逐出。
     resource: SharedMemory,
 
-    /// 主封面保留合成输入。缩略图和一次性动画帧不需要回读像素。
-    pub(in crate::image) raster: Option<CoverRaster>,
+    /// 淡化和缩放复用与上传内容相同的成品像素。
+    pub(in crate::image) raster: Option<DynamicImage>,
 
     /// 图形控制序列的终端 relay 形态。
     relay: TerminalRelay,
-}
-
-pub(in crate::image) struct CoverRaster {
-    pub(in crate::image) fitted: RgbaImage,
-
-    pub(in crate::image) blurred: Option<RgbaImage>,
 }
 
 impl KittyImage {
@@ -131,14 +125,8 @@ impl KittyImage {
 
     /// 统计共享内存、转场输入和待发送的控制序列。
     pub(crate) fn resident_bytes(&self) -> u64 {
-        let raster = self.raster.as_ref().map_or(0, |raster| {
-            let bytes = raster.fitted.as_raw().len().saturating_add(
-                raster
-                    .blurred
-                    .as_ref()
-                    .map_or(0, |blur| blur.as_raw().len()),
-            );
-            u64::try_from(bytes).unwrap_or(u64::MAX)
+        let raster = self.raster.as_ref().map_or(0, |image| {
+            u64::try_from(image.as_bytes().len()).unwrap_or(u64::MAX)
         });
         self.resource
             .resident_bytes()
