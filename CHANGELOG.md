@@ -1,4 +1,75 @@
 # Changelog
+## [0.6.3] — 2026-12-29
+
+### Breaking Changes
+
+- Simplify TUI playback state and queue synchronization ([`18deec1`](https://github.com/10knamesmore/Mineral/commit/18deec1b88e7f46b95bf4bd5981b304cfb1259a3))
+
+- Deduplicate requests by TaskKind ([`688c6b6`](https://github.com/10knamesmore/Mineral/commit/688c6b6894c13086b64ad43bce6cd43bb2603179))
+
+- Validate daemon intervals and audio granularity at load time ([`4055fd1`](https://github.com/10knamesmore/Mineral/commit/4055fd17186f150f5f399b31bb3c2235e83214b3))
+
+- Remove unused account and playback callbacks ([`c6d50d5`](https://github.com/10knamesmore/Mineral/commit/c6d50d59fab713cfbe3ebdcbe5411127d680cb0f))
+
+- Scope terminal state to IPC connections and replay library snapshots ([`384fbb5`](https://github.com/10knamesmore/Mineral/commit/384fbb5ba9731a41db752203600648d7165b8811))
+
+- Commit playback and queue changes together ([`71430b2`](https://github.com/10knamesmore/Mineral/commit/71430b2029cf4a2a6e83e26e4a46a7045ab2286c))
+
+- Reuse snapshots and batch metadata and favorites ([`46ef437`](https://github.com/10knamesmore/Mineral/commit/46ef437b0210c177798e6ad42648da3018fbb5b8))
+
+- Decouple client playback data and skip stale spectrum work ([`32f9718`](https://github.com/10knamesmore/Mineral/commit/32f97184314e761cd9cecc86a4274cecd4e4d7e6))
+
+- Fold command dispatch and source setup into mineral ([`18e646e`](https://github.com/10knamesmore/Mineral/commit/18e646eb00c9a23ca9c8f2081fa517a4b6016a5f))
+
+- Replace generic tasks with source reads and scoped subscriptions ([`54d2105`](https://github.com/10knamesmore/Mineral/commit/54d2105b1302c94c3753b8970efd53310eec00e8))
+
+- Show cached durations before selecting a playlist or album ([`0d4b865`](https://github.com/10knamesmore/Mineral/commit/0d4b86555c772cdbcc0ec66238f3792a47f32579))
+
+### Features
+
+- Support macOS spatial audio in the standalone CLI ([`a697eaa`](https://github.com/10knamesmore/Mineral/commit/a697eaa55b62407d410673a6da8d615adfd79a3b))
+
+- Add reactive cover glow and high-resolution Kitty slides ([`bdb3b57`](https://github.com/10knamesmore/Mineral/commit/bdb3b57ece6f0aaead5c48f7e2f4c95459f004d9))
+
+- Preserve configurable cover edges across high-resolution transitions ([`5bace2d`](https://github.com/10knamesmore/Mineral/commit/5bace2d72f89053aa91f496310f89ee67074b8bf))
+
+- Add configurable drift to album cover glow ([`133de65`](https://github.com/10knamesmore/Mineral/commit/133de6580495797de8dd95fce54d0af4b668119c))
+
+- Own host executors and name tasks, blocking jobs and threads ([`98b71be`](https://github.com/10knamesmore/Mineral/commit/98b71bebf7a1b0af203e5ec7ff2ac12428d1d340))
+
+- Reject direct Tokio and thread spawning in business code ([`0200f9f`](https://github.com/10knamesmore/Mineral/commit/0200f9ffbb53af658a74fc083453c582ab782d29))
+
+- Fade panel borders and time labels in fullscreen ([`961db93`](https://github.com/10knamesmore/Mineral/commit/961db933a5d211f1f5e2f9841173e4ee46963361))
+
+- Center fullscreen artwork and transport for tracks without lyrics ([`8502a3c`](https://github.com/10knamesmore/Mineral/commit/8502a3c1a7536c3d4155328619aeae37798a4808))
+
+- Fade fullscreen lyrics and spectrum during the outro ([`fc132ca`](https://github.com/10knamesmore/Mineral/commit/fc132caf462a200e84999d71925b3d73852478b4))
+
+### Bug Fixes
+
+- Isolate startup and local audio parsing failures ([`0035598`](https://github.com/10knamesmore/Mineral/commit/0035598b18cb883821ea88fcdcdc00af271d36ee))
+
+- Leave mouse selection and scrolling to the terminal ([`8fa14eb`](https://github.com/10knamesmore/Mineral/commit/8fa14ebcd96fb80529d9adb4a8bb64d79f02d598))
+
+- Keep batched download fragments within the socket frame limit ([`3920589`](https://github.com/10knamesmore/Mineral/commit/3920589fe95880593196d3d3fabe15cc9d5ca2ac))
+
+- Tag private media before publishing exports and cache entries ([`6075b72`](https://github.com/10knamesmore/Mineral/commit/6075b723af40338ccb39a5c90d846bfb36fd971f))
+
+- Move playlist definitions before the test module ([`68272ad`](https://github.com/10knamesmore/Mineral/commit/68272ad4f70d721347794dab8d638aca01125a73))
+
+- Prevent Kitty covers from falling back to halfblocks ([`1aba16e`](https://github.com/10knamesmore/Mineral/commit/1aba16e3f0d6a2273421bf471d70fcec35b6eb9d))
+
+- Include the runtime crate in workspace releases ([`9122f7d`](https://github.com/10knamesmore/Mineral/commit/9122f7d332a6226310681bc7e0b4f8ca71331118))
+
+- Align cached cover slides and fill the gap with glow ([`fec754b`](https://github.com/10knamesmore/Mineral/commit/fec754b7c3001c4813d4fe82266ae9a0abdc8d72))
+
+### Performance
+
+- Rebuild download rows only when the detail mirror changes ([`a128e15`](https://github.com/10knamesmore/Mineral/commit/a128e1576fc2845a57ab794a981765ee86fc6182))
+
+- Avoid rescanning events for each expired session ([`dcc2b00`](https://github.com/10knamesmore/Mineral/commit/dcc2b00ea7a90453ee8b7e6bbb932cb8e3570c6b))
+
+- Reuse filtered rows and load visible covers on demand ([`3c18732`](https://github.com/10knamesmore/Mineral/commit/3c18732701c27ccb454d027a93bd9a2ff77b29f5))
 ## [0.6.2] — 2026-12-20
 
 ### Bug Fixes
