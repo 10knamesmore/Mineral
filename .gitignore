@@ -5,6 +5,7 @@ TODO.md
 .todo.md
 specs/
 imgs/
+/assets/screenshot-*.png
 logs/
 .DS_Store
 # 脚本/bin 生成的、可丢的中间物(perf.data / 火焰图 svg / samply 产物等)

@@ -13,13 +13,13 @@
 
 名字取自 [Mineral](<https://en.wikipedia.org/wiki/Mineral_(band)>) —— 90s emo / post hardcore 乐队。
 
-<img src="https://raw.githubusercontent.com/10knamesmore/Mineral/main/assets/screenshot-library.png" alt="Mineral 曲库视图:歌单 / 封面 / 歌词 / 频谱" width="800"/>
+<img src="https://github.com/user-attachments/assets/98f5e3bb-ada8-407e-8241-021557bf4073" alt="Mineral 曲库视图:歌单 / 封面 / 歌词 / 频谱" width="800"/>
 
-<img src="https://raw.githubusercontent.com/10knamesmore/Mineral/main/assets/screenshot-search.png" alt="Mineral 搜索:来源过滤 / 艺人 / 单曲 / 专辑" width="800"/>
+<img src="https://github.com/user-attachments/assets/de1ba054-c913-4387-bcf2-8fe4461c98a8" alt="Mineral 搜索:来源过滤 / 艺人 / 单曲 / 专辑" width="800"/>
 
-<img src="https://raw.githubusercontent.com/10knamesmore/Mineral/main/assets/screenshot-fuzzy-search.png" alt="Mineral 模糊搜索:拼音命中 / 歌单内命中高亮" width="800"/>
+<img src="https://github.com/user-attachments/assets/c80eaf83-010b-4c2a-a72c-9951486a5acb" alt="Mineral 模糊搜索:拼音命中 / 歌单内命中高亮" width="800"/>
 
-<img src="https://raw.githubusercontent.com/10knamesmore/Mineral/main/assets/screenshot-immersive.png" alt="Mineral 全屏沉浸态:封面 / 逐字歌词 / 频谱" width="800"/>
+<img src="https://github.com/user-attachments/assets/fce33557-67f4-433f-b54f-16201cbf2c1d" alt="Mineral 全屏沉浸态:封面 / 逐字歌词 / 频谱" width="800"/>
 
 </div>
 
