@@ -263,6 +263,13 @@ struct TerrainHistory {
     push_phase: usize,
 }
 
+/// 本帧的全屏过渡进度与频谱显示幅度，均为千分比。
+pub(crate) struct SpectrumPreparation {
+    pub(crate) fullscreen: u16,
+
+    pub(crate) outro_gain: u16,
+}
+
 /// 频谱状态:每根条的当前高度 + peak target/hold/弹簧 pos+vel + 色相相位。
 ///
 /// peak 拆两层:`peaks[i]` 是 hold/fall 状态机算出的"目标"高度,`peak_pos[i]`
@@ -271,6 +278,9 @@ struct TerrainHistory {
 pub struct SpectrumState {
     /// 与本帧柱数一起确定，边框完全消失时频谱占满整个区域。
     pub(super) border_opacity: u16,
+
+    /// 显示幅度千分比。尾奏只缩放绘制结果，保留音频历史和峰值。
+    pub(super) outro_gain: u16,
 
     /// 当前布局是否有可绘制的内区。隐藏时保留已准备的柱条和峰值。
     visible: bool,
@@ -332,7 +342,7 @@ impl crate::components::lifecycle::PaintView for SpectrumState {
         _env: crate::components::frame::FrameEnv<'_>,
         inputs: &mut crate::render::memo::Dependencies<'_>,
     ) {
-        inputs.observe(&self.border_opacity);
+        inputs.observe(&(self.border_opacity, self.outro_gain));
         inputs.observe(&self.cfg);
         inputs.observe(&(self.timing.hue_cycle_ticks, self.timing.fade_ticks));
         inputs.observe(&self.bars);
@@ -367,6 +377,7 @@ impl SpectrumState {
         let timing = Timing::derive(&cfg, frame_tick_ms);
         Self {
             border_opacity: 1000,
+            outro_gain: 1000,
             visible: false,
             bars: Vec::new(),
             peaks: Vec::new(),

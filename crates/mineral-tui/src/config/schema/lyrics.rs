@@ -20,6 +20,9 @@ pub struct LyricsConfig {
     /// 全屏歌词空行数；0 时滚动直接跳转
     fullscreen_line_gap: usize,
 
+    /// 全屏尾奏：末字结束或末尾定时空行之后，歌词和频谱逐渐减弱
+    outro: OutroConfig,
+
     /// 紧凑歌词空行数
     compact_line_gap: usize,
 
@@ -34,6 +37,25 @@ pub struct LyricsConfig {
 
     /// 回弹上限（千分之一行）；0 为关闭
     overshoot_max_permille: u32,
+}
+
+/// 仅在歌词结束时间与曲目时长都可确定时生效。
+#[config_section]
+pub struct OutroConfig {
+    /// 启用全屏尾奏效果
+    enabled: bool,
+
+    /// 歌词降到尾奏亮度的时长（毫秒）
+    dim_ms: u64,
+
+    /// 尾奏保留的歌词不透明度比例（0–1）
+    text_alpha: f32,
+
+    /// 曲终前歌词完全淡出的时长（毫秒），最长为尾奏长度
+    fade_ms: u64,
+
+    /// 曲终时保留的频谱幅度比例（0–1），仅影响画面
+    spectrum_gain: f32,
 }
 
 /// 歌词原文对实际背景的不透明度，范围 0–1；正在唱单独使用提亮的强调色。

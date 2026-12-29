@@ -56,7 +56,9 @@ pub(super) fn paint(frame: &mut Frame<'_>, area: Rect, state: &SpectrumState, th
         dim_anchor: theme.ink_over(bg).faint,
         point_w,
         point_h,
-        amplitude: point_h as f32 * (*state.cfg().terrain().amplitude()).clamp(0.0, 1.0),
+        amplitude: point_h as f32
+            * (*state.cfg().terrain().amplitude()).clamp(0.0, 1.0)
+            * (f32::from(state.outro_gain) / 1000.0),
         layers_f: layers as f32,
         fade_floor: (*state.cfg().terrain().fade_floor()).clamp(0.0, 1.0),
     };

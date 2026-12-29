@@ -8,13 +8,13 @@ use super::schema::{
     CoverProtocolMode, CoverTransitionConfig, CoverTransitionStyle, DeepSearchConfig, DeepWeights,
     DriftConfig, DynamicThemeConfig, FilterPlayScope, FsSpectrumConfig, KeysConfig, KmeansConfig,
     LayoutConfig, LyricTextAlphaConfig, LyricsConfig, MarqueeBounceConfig, MarqueeConfig,
-    MarqueeLoopConfig, MarqueeMode, MenuReveal, MinimapConfig, PlayheadConfig, PrefetchConfig,
-    ProgressConfig, ProgressTrackConfig, PulseConfig, PulseDepthConfig, PunchConfig, RevealConfig,
-    RotateConfig, ScopeConfig, SearchConfig, SearchFocusTransition, SearchHitConfig, SlideConfig,
-    SpectrumConfig, SpectrumStyle, SweepStyle, TerrainConfig, TextAlphaConfig, TextStyle,
-    ThemeConfig, ThemeDefaults, TitleField, TitleIcons, ToastConfig, TrackPosMemory,
-    TrailTimingConfig, TransportFeedbackConfig, TuiConfig, TuiScriptConfig, VignetteConfig,
-    WaterfallConfig, WaveformConfig, WindowTitleConfig, ZoomConfig,
+    MarqueeLoopConfig, MarqueeMode, MenuReveal, MinimapConfig, OutroConfig, PlayheadConfig,
+    PrefetchConfig, ProgressConfig, ProgressTrackConfig, PulseConfig, PulseDepthConfig,
+    PunchConfig, RevealConfig, RotateConfig, ScopeConfig, SearchConfig, SearchFocusTransition,
+    SearchHitConfig, SlideConfig, SpectrumConfig, SpectrumStyle, SweepStyle, TerrainConfig,
+    TextAlphaConfig, TextStyle, ThemeConfig, ThemeDefaults, TitleField, TitleIcons, ToastConfig,
+    TrackPosMemory, TrailTimingConfig, TransportFeedbackConfig, TuiConfig, TuiScriptConfig,
+    VignetteConfig, WaterfallConfig, WaveformConfig, WindowTitleConfig, ZoomConfig,
 };
 
 /// LuaLS 文件头与使用说明。
@@ -90,6 +90,7 @@ pub(super) fn meta_config_lua() -> String {
         ChannelSearchConfig::LUA_STUB,
         LyricsConfig::LUA_STUB,
         LyricTextAlphaConfig::LUA_STUB,
+        OutroConfig::LUA_STUB,
         AnimationConfig::LUA_STUB,
         TransportFeedbackConfig::LUA_STUB,
         AmbientTrailConfig::LUA_STUB,

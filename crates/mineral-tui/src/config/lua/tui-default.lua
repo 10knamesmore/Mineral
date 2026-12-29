@@ -328,6 +328,13 @@ return {
       distant = 0,
     },
     fullscreen_line_gap = 1,
+    outro = {
+      enabled = true,
+      dim_ms = 1750,
+      text_alpha = 0.26,
+      fade_ms = 2600,
+      spectrum_gain = 0.05,
+    },
     compact_line_gap = 0,
     scroll_ms = 280,
     reattach_ms = 4000,

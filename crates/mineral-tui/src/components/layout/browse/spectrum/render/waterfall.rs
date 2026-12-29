@@ -13,6 +13,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 
 use super::super::state::{SPECTRUM_RES, SpectrumState};
+use crate::render::anim::lerp_u16;
 use crate::render::color::lerp_color;
 use crate::render::palette::ColumnColors;
 use crate::render::theme::Theme;
@@ -37,8 +38,9 @@ pub(super) fn paint(frame: &mut Frame<'_>, area: Rect, state: &SpectrumState, th
             break; // 历史尽头,更下方全空
         }
         for (x, column) in endpoints.iter().enumerate() {
-            let v_up = up.map_or(0, |row| sample_row(row, x, cols));
-            let v_down = down.map_or(0, |row| sample_row(row, x, cols));
+            let level = |row: &[u16]| lerp_u16(0, sample_row(row, x, cols), state.outro_gain);
+            let v_up = up.map_or(0, level);
+            let v_down = down.map_or(0, level);
             let cx = area.x + u16::try_from(x).unwrap_or(0);
             let cy = area.y + y;
             // 三态:双帧有声画双色 ▀;单侧有声画对应半块,另一半留面板原底。

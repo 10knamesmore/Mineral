@@ -23,7 +23,7 @@ pub(super) fn paint(frame: &mut Frame<'_>, area: Rect, state: &SpectrumState, th
     // 总宽除不尽时把剩余空格平分到两边,让 spectrum 视觉上居中,避免「左密右稀 / 右密左稀」。
     let pad_left = area.width.saturating_sub(total_w) / 2;
     let render_count = bar_count.min(state.bar_count());
-    let max_units = u32::from(area.height) * 8;
+    let max_units = u32::from(area.height) * 8 * u32::from(state.outro_gain) / 1000;
     // 渐变跨度。0 → accent(底)、span → accent_2(顶)。area.height-1 给最顶格 100% accent_2。
     let grad_span = u64::from(area.height.saturating_sub(1)).max(1);
     let buf = frame.buffer_mut();

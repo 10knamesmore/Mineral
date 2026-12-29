@@ -2,6 +2,7 @@
 
 use crate::app::App;
 use crate::components::layout::browse::lyrics;
+use crate::components::layout::browse::spectrum::SpectrumPreparation;
 use crate::components::layout::flight;
 use crate::components::layout::shared::compute::{
     Areas, FullscreenLayout, compute, compute_fullscreen, compute_search,
@@ -10,6 +11,7 @@ use crate::components::layout::shared::transform;
 use crate::components::lifecycle::{Component, ComponentView};
 use crate::image::{CoverSlot, GlowFade, ImageContent, ImageNeeds, ImageRenderPhase};
 use crate::render::ambient::{self, AmbientField};
+use crate::render::anim::lerp_u16;
 use crate::runtime::state::{AppState, CoverTransition};
 use ratatui::layout::{Position, Rect};
 use std::time::Instant;
@@ -299,7 +301,23 @@ impl App {
         };
         if let Some(area) = spectrum_area {
             let fullscreen = self.state.ui.browse.fullscreen.eased_in_out();
-            self.state.ui.spectrum.prepare(area, fullscreen, &mut cx);
+            let outro_gain = if fullscreen > 0 {
+                super::lyrics::input(&self.state.models.playback, &self.state.models.library)
+                    .outro(self.state.cfg.lyrics())
+                    .map_or(1000, |outro| {
+                        lerp_u16(1000, outro.spectrum_gain, fullscreen)
+                    })
+            } else {
+                1000
+            };
+            self.state.ui.spectrum.prepare(
+                area,
+                SpectrumPreparation {
+                    fullscreen,
+                    outro_gain,
+                },
+                &mut cx,
+            );
         } else {
             self.state.ui.spectrum.hide();
         }

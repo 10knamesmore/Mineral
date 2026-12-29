@@ -58,6 +58,25 @@ pub fn draw(
             .colors
             .begin(state.frame.config.lyrics(), motion, state.frame.now);
     paint_window(frame, inner, &window, theme, &lyric_paint);
+    if motion == LyricMode::Immersive
+        && state.manual_anchor().is_none()
+        && let Some(outro) = state.input.outro(state.frame.config.lyrics())
+    {
+        for row in &window.rows {
+            for pos in row.area.positions() {
+                if let Some(cell) = frame.buffer_mut().cell_mut(pos)
+                    && cell.symbol() != " "
+                {
+                    let bg = if cell.bg == Color::Reset {
+                        theme.base
+                    } else {
+                        cell.bg
+                    };
+                    cell.set_fg(lerp_color(bg, cell.fg, u64::from(outro.text_alpha), 1000));
+                }
+            }
+        }
+    }
 }
 
 fn draw_frame(frame: &mut Frame<'_>, area: Rect, state: &LyricsView<'_>, theme: &Theme, ink: Ink) {
@@ -314,16 +333,8 @@ pub enum LyricMode {
 /// 进度满值(千分比),与 [`crate::render::anim`] 同范式定点。
 const SCROLL_FULL: u16 = 1000;
 
-/// 当前行已激活时长 `elapsed_ms` 占过渡窗口 `window_ms` 的千分比,`elapsed >= window` 饱和到
-/// 满值。`window_ms == 0` 视作已满(不除零)。
-///
-/// # Params:
-///   - `elapsed_ms`: `position_ms - 当前行起始时间`
-///   - `window_ms`: 过渡窗口时长
-///
-/// # Return:
-///   线性进度千分比,`0..=1000`。
-fn scroll_progress(elapsed_ms: u64, window_ms: u64) -> u16 {
+/// 歌词过渡的线性进度（千分比），零时长或已到期时返回满值。
+pub(super) fn elapsed_permille(elapsed_ms: u64, window_ms: u64) -> u16 {
     if window_ms == 0 || elapsed_ms >= window_ms {
         return SCROLL_FULL;
     }
@@ -562,7 +573,7 @@ fn layout_window(inner: Rect, input: WindowInput<'_>) -> WindowLayout<'_> {
             let elapsed = cur.map_or(0, |c| {
                 position_ms.saturating_sub(lines.get(c).and_then(|l| l.time_ms).unwrap_or(0))
             });
-            let eased = ease_in_out(scroll_progress(elapsed, scroll_ms));
+            let eased = ease_in_out(elapsed_permille(elapsed, scroll_ms));
             (eased, cur.filter(|&c| c > 0).map(|c| c - 1))
         }
     };

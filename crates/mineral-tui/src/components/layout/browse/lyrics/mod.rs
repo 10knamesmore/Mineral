@@ -1,6 +1,7 @@
 //! 歌词窗口绘制与布局转场。
 
 mod morph;
+mod outro;
 mod panel;
 mod state;
 mod sweep;

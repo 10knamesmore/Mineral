@@ -40,7 +40,7 @@ pub use cover::{
 };
 pub use keys::{KeyBinding, KeysConfig};
 pub use layout::{FsSpectrumConfig, LayoutConfig, MenuAlign};
-pub use lyrics::{LyricTextAlphaConfig, LyricsConfig};
+pub use lyrics::{LyricTextAlphaConfig, LyricsConfig, OutroConfig};
 pub use minimap::MinimapConfig;
 pub use prefetch::PrefetchConfig;
 pub use progress::{PlayheadConfig, ProgressConfig, ProgressTrackConfig};

@@ -25,7 +25,7 @@ pub(super) fn paint(frame: &mut Frame<'_>, area: Rect, state: &SpectrumState, th
     let point_w = cols * 2;
     let point_h = usize::from(area.height) * 4;
     let center = point_h as f32 / 2.0;
-    let amplitude = (center - 2.0).max(1.0);
+    let amplitude = (center - 2.0).max(1.0) * (f32::from(state.outro_gain) / 1000.0);
     // 端点色每字符列算一次:深包络下逐点算是每帧几千次端点计算(封面过渡期尤重),
     // 同列端点本就相同,hoist 无视觉差。亮度保底:氛围背景与谱色同源(同一封面调色板),
     // 撞色时细小盲文点会融进场里,按实际背景**向亮平滑提亮**(只提不压,不造近黑)。
@@ -62,7 +62,7 @@ pub(super) fn paint(frame: &mut Frame<'_>, area: Rect, state: &SpectrumState, th
                 continue;
             }
             // 离中线越远越亮:中线贴列底色、峰顶贴列顶色(与条形的垂直渐变同构)。
-            let deviation = ((py as f32 - center).abs() / amplitude).clamp(0.0, 1.0);
+            let deviation = ((py as f32 - center).abs() / amplitude.max(1.0)).clamp(0.0, 1.0);
             let permille = (deviation * 1000.0) as u64;
             let color = lerp_color(column.bottom, column.top, permille, 1000);
             grid.set(px, py, color);

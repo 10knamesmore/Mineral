@@ -19,6 +19,7 @@ pub(crate) fn input<'a>(
         song,
         lyrics: song.and_then(|song| library.lyrics.get(song)),
         position_ms: playback.position_ms,
+        duration_ms: playback.duration_ms(),
         trust: playback.sync_trust(),
     }
 }

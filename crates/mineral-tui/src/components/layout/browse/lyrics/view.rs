@@ -18,6 +18,9 @@ pub(crate) struct LyricsInput<'a> {
     /// 当前播放位置，单位毫秒。
     pub(crate) position_ms: u64,
 
+    /// 计算尾奏剩余时间所用的曲目总时长。
+    pub(crate) duration_ms: Option<u64>,
+
     /// 歌词时间轴是否可以跟随播放。
     pub(crate) trust: SyncTrust,
 }
@@ -67,7 +70,11 @@ impl LyricsView<'_> {
         inputs.observe(&motion);
         inputs.optional(self.input.song);
         inputs.optional(self.input.lyrics);
-        inputs.observe(&(self.input.position_ms, self.input.trust));
+        inputs.observe(&(
+            self.input.position_ms,
+            self.input.duration_ms,
+            self.input.trust,
+        ));
         inputs.observe(&self.panel.extra);
         inputs.observe(&self.panel.extra_press.strength());
         inputs.observe(&(self.manual_anchor(), self.manual_focus()));
