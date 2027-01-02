@@ -55,6 +55,54 @@
 paru -S mineral   # 或 yay -S mineral
 ```
 
+### Nix
+
+<details>
+<summary><b>直接试用</b></summary>
+
+无需写任何配置, 临时运行一次:
+
+```bash
+nix run github:10knamesmore/Mineral
+```
+
+也可以装进 profile, 之后像普通命令一样启动:
+
+```bash
+nix profile install github:10knamesmore/Mineral
+```
+
+</details>
+
+<details>
+<summary><b>声明式安装</b></summary>
+
+把本仓库加入 flake 输入:
+
+```nix
+{
+  inputs.mineral.url = "github:10knamesmore/Mineral";
+}
+```
+
+NixOS:
+
+```nix
+{
+  environment.systemPackages = [ inputs.mineral.packages.${pkgs.stdenv.hostPlatform.system}.default ];
+}
+```
+
+home-manager:
+
+```nix
+{
+  home.packages = [ inputs.mineral.packages.${pkgs.stdenv.hostPlatform.system}.default ];
+}
+```
+
+</details>
+
 ### Cargo(Linux / macOS,从源码安装)
 
 ```bash
