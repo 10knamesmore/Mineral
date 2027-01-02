@@ -1,4 +1,6 @@
 **/target
+# nix build result
+result
 .vscode
 .nvim.lua
 TODO.md
